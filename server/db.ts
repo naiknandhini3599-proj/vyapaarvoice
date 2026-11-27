@@ -1,0 +1,1462 @@
+import type { SupabaseClient, User } from '@supabase/supabase-js';
+import type {
+  AuditLogRecord,
+  BusinessCardRecord,
+  BusinessProfile,
+  BusinessReminderRecord,
+  BusinessWorkspaceSnapshot,
+  CreditTransactionRecord,
+  CustomerRecord,
+  ExpenseRecord,
+  FeedbackRequestRecord,
+  IssueReportRecord,
+  LanguageCode,
+  PaymentRecord,
+  ProductRecord,
+  SaleItemRecord,
+  SaleRecord,
+  SalesReturnRecord,
+  StockMovementRecord,
+} from '../shared/types.ts';
+import {
+  calculateLineTotal,
+  detectAccountingIssues,
+  roundCurrency,
+  roundQty,
+} from '../shared/finance.ts';
+import { getSupabaseAdminClient } from './supabase.ts';
+import { buildSnapshotFromRaw, type CreateSaleInput } from './demoStore.ts';
+
+function requireAdmin(): SupabaseClient {
+  const admin = getSupabaseAdminClient();
+  if (!admin) {
+    throw new Error('Supabase server admin client is not configured (SUPABASE_SERVICE_ROLE_KEY missing).');
+  }
+  return admin;
+}
+
+function makeSlug(name: string, idSuffix: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32);
+  return `${base || 'vyapaar-store'}-${idSuffix.slice(0, 6)}`;
+}
+
+function num(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export async function ensureUserBusiness(user: User): Promise<BusinessProfile> {
+  const admin = requireAdmin();
+  const meta = (user.user_metadata || {}) as Record<string, unknown>;
+  const fullName = String(meta.full_name || meta.name || 'Shop Owner').trim();
+  const mobile = String(meta.mobile_number || '').trim();
+  const prefLang = (['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'].includes(String(meta.preferred_language))
+    ? String(meta.preferred_language)
+    : 'en') as LanguageCode;
+
+  // Ensure profile row exists
+  const { error: profErr } = await admin.from('profiles').upsert(
+    {
+      id: user.id,
+      full_name: fullName,
+      email: user.email || '',
+      mobile_number: mobile,
+      preferred_language: prefLang,
+    },
+    { onConflict: 'id', ignoreDuplicates: true }
+  );
+  if (profErr) {
+    throw new Error(`Database error checking profile: ${profErr.message}`);
+  }
+
+  // Check business_members first
+  const { data: membership, error: memErr } = await admin
+    .from('business_members')
+    .select('business_id')
+    .eq('user_id', user.id)
+    .limit(1)
+    .maybeSingle();
+
+  if (memErr) {
+    throw new Error(`Database error checking business membership: ${memErr.message}`);
+  }
+
+  let businessId = membership?.business_id as string | undefined;
+
+  if (!businessId) {
+    // Check if user owns a business directly
+    const { data: ownedBiz } = await admin
+      .from('businesses')
+      .select('id')
+      .eq('owner_id', user.id)
+      .limit(1)
+      .maybeSingle();
+
+    if (ownedBiz?.id) {
+      businessId = ownedBiz.id as string;
+      await admin
+        .from('business_members')
+        .upsert({ business_id: businessId, user_id: user.id, role: 'owner' }, { onConflict: 'business_id,user_id' });
+    } else {
+      const bizName = String(meta.business_name || `${fullName.split(' ')[0]}'s Store`).trim();
+      const bizType = String(meta.business_type || 'Kirana & General Store').trim();
+      const bizLoc = String(meta.business_location || '').trim();
+      const slug = makeSlug(bizName, user.id);
+
+      const { data: createdBiz, error: createErr } = await admin
+        .from('businesses')
+        .insert({
+          owner_id: user.id,
+          name: bizName,
+          owner_name: fullName,
+          business_type: bizType,
+          location: bizLoc,
+          address: '',
+          phone: mobile,
+          logo_url: '',
+          currency: 'INR',
+          preferred_language: prefLang,
+          slug,
+        })
+        .select('*')
+        .single();
+
+      if (createErr || !createdBiz) {
+        throw new Error(`Unable to initialize business profile: ${createErr?.message || 'Unknown error'}`);
+      }
+      businessId = createdBiz.id as string;
+
+      await admin.from('business_members').insert({
+        business_id: businessId,
+        user_id: user.id,
+        role: 'owner',
+      });
+
+      await admin.from('business_cards').insert({
+        business_id: businessId,
+        template_id: 'golden-3d',
+        primary_color: '#EA580C',
+        accent_color: '#F59E0B',
+        tagline: `Welcome to ${bizName}`,
+        description: '',
+        opening_hours: '9:00 AM - 9:00 PM',
+        address: bizLoc,
+        contact_number: mobile,
+        is_published: false,
+        public_slug: slug,
+      });
+    }
+  }
+
+  const { data: bizRow, error: bizErr } = await admin
+    .from('businesses')
+    .select('*')
+    .eq('id', businessId)
+    .single();
+
+  if (bizErr || !bizRow) {
+    throw new Error(`Unable to load business profile: ${bizErr?.message || 'Not found'}`);
+  }
+
+  return {
+    id: bizRow.id,
+    ownerId: bizRow.owner_id,
+    name: bizRow.name,
+    ownerName: bizRow.owner_name || fullName,
+    businessType: bizRow.business_type || 'Kirana & General Store',
+    location: bizRow.location || '',
+    address: bizRow.address || '',
+    phone: bizRow.phone || '',
+    preferredLanguage: (bizRow.preferred_language || prefLang) as LanguageCode,
+    currency: bizRow.currency || 'INR',
+    gstRegistered: Boolean(bizRow.gst_registered),
+    gstin: bizRow.gstin || '',
+    logoUrl: bizRow.logo_url || '',
+    slug: bizRow.slug || makeSlug(bizRow.name, bizRow.id),
+  };
+}
+
+export async function fetchWorkspaceSnapshot(user: User): Promise<BusinessWorkspaceSnapshot> {
+  const admin = requireAdmin();
+  const business = await ensureUserBusiness(user);
+  const bizId = business.id;
+
+  const [
+    customersRes,
+    productsRes,
+    salesRes,
+    saleItemsRes,
+    expensesRes,
+    creditRes,
+    paymentsRes,
+    returnsRes,
+    movementsRes,
+    remindersRes,
+    cardRes,
+    feedbackRes,
+    issuesRes,
+    auditRes,
+  ] = await Promise.all([
+    admin.from('customers').select('*').eq('business_id', bizId).order('updated_at', { ascending: false }),
+    admin.from('products').select('*').eq('business_id', bizId).order('updated_at', { ascending: false }),
+    admin.from('sales').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(250),
+    admin.from('sale_items').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(1000),
+    admin.from('expenses').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(250),
+    admin.from('credit_transactions').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(250),
+    admin.from('payments').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(250),
+    admin.from('sales_returns').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(200),
+    admin.from('stock_movements').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(250),
+    admin.from('business_reminders').select('*').eq('business_id', bizId).order('due_date', { ascending: true }),
+    admin.from('business_cards').select('*').eq('business_id', bizId).maybeSingle(),
+    admin.from('feedback_requests').select('*').eq('user_id', user.id).order('created_at', { ascending: false }),
+    admin.from('issue_reports').select('*').eq('user_id', user.id).order('created_at', { ascending: false }),
+    admin.from('audit_logs').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(120),
+  ]);
+
+  const queryResults = [
+    customersRes,
+    productsRes,
+    salesRes,
+    saleItemsRes,
+    expensesRes,
+    creditRes,
+    paymentsRes,
+    returnsRes,
+    movementsRes,
+    remindersRes,
+    cardRes,
+    feedbackRes,
+    issuesRes,
+    auditRes,
+  ];
+  const failedQuery = queryResults.find((r) => r.error);
+  if (failedQuery?.error) {
+    throw new Error(`Database query failed: ${failedQuery.error.message}`);
+  }
+
+  const customers: CustomerRecord[] = (customersRes.data || []).map((c) => ({
+    id: c.id,
+    businessId: c.business_id,
+    name: c.name,
+    phone: c.phone || '',
+    address: c.address || '',
+    notes: c.notes || '',
+    totalCredit: num(c.total_credit),
+    totalPaid: num(c.total_paid),
+    totalAdjustments: num(c.total_adjustments),
+    outstandingBalance: num(c.outstanding_balance),
+    createdAt: c.created_at,
+    updatedAt: c.updated_at,
+  }));
+
+  const customerNameMap = new Map(customers.map((c) => [c.id, c.name]));
+
+  const products: ProductRecord[] = (productsRes.data || []).map((p) => ({
+    id: p.id,
+    businessId: p.business_id,
+    name: p.name,
+    aliases: Array.isArray(p.aliases) ? p.aliases : [],
+    category: p.category || 'General Groceries',
+    unit: p.unit || 'pcs',
+    purchasePrice: num(p.purchase_price),
+    sellingPrice: num(p.selling_price),
+    openingStock: num(p.opening_stock),
+    availableStock: num(p.available_stock),
+    minStockLevel: num(p.min_stock_level),
+    isActive: p.is_active !== false,
+    updatedAt: p.updated_at,
+  }));
+
+  const productNameMap = new Map(products.map((p) => [p.id, p.name]));
+
+  const itemsBySale = new Map<string, SaleItemRecord[]>();
+  for (const si of saleItemsRes.data || []) {
+    const arr = itemsBySale.get(si.sale_id) || [];
+    arr.push({
+      id: si.id,
+      saleId: si.sale_id,
+      productId: si.product_id,
+      productName: si.product_name,
+      quantity: num(si.quantity),
+      returnedQuantity: num(si.returned_quantity),
+      unit: si.unit || 'pcs',
+      unitPrice: num(si.unit_price),
+      costPriceSnapshot: num(si.cost_price_snapshot),
+      discountAmount: num(si.discount_amount),
+      lineTotal: num(si.line_total),
+    });
+    itemsBySale.set(si.sale_id, arr);
+  }
+
+  const sales: SaleRecord[] = (salesRes.data || []).map((s) => ({
+    id: s.id,
+    businessId: s.business_id,
+    customerId: s.customer_id,
+    customerName: s.customer_id ? customerNameMap.get(s.customer_id) || 'Customer' : 'Walk-in Customer',
+    invoiceNumber: s.invoice_number,
+    saleDate: s.sale_date,
+    grossAmount: num(s.gross_amount),
+    discountAmount: num(s.discount_amount),
+    taxAmount: num(s.tax_amount),
+    netAmount: num(s.net_amount),
+    paidAmount: num(s.paid_amount),
+    paymentMode: s.payment_mode,
+    status: s.status,
+    source: s.source,
+    voiceTranscript: s.voice_transcript || undefined,
+    notes: s.notes || '',
+    items: itemsBySale.get(s.id) || [],
+    createdAt: s.created_at,
+  }));
+
+  const saleInvoiceMap = new Map(sales.map((s) => [s.id, s.invoiceNumber]));
+
+  const expenses: ExpenseRecord[] = (expensesRes.data || []).map((e) => ({
+    id: e.id,
+    businessId: e.business_id,
+    title: e.title,
+    category: e.category || 'Operating Expense',
+    expenseDate: e.expense_date,
+    amount: num(e.amount),
+    paymentMode: e.payment_mode,
+    notes: e.notes || '',
+    source: e.source,
+    voiceTranscript: e.voice_transcript || undefined,
+    status: e.status,
+    createdAt: e.created_at,
+  }));
+
+  const creditTransactions: CreditTransactionRecord[] = (creditRes.data || []).map((ct) => ({
+    id: ct.id,
+    businessId: ct.business_id,
+    customerId: ct.customer_id,
+    customerName: customerNameMap.get(ct.customer_id) || 'Customer',
+    saleId: ct.sale_id,
+    entryType: ct.entry_type,
+    amount: num(ct.amount),
+    transactionDate: ct.transaction_date,
+    note: ct.note || '',
+    source: ct.source,
+    createdAt: ct.created_at,
+  }));
+
+  const payments: PaymentRecord[] = (paymentsRes.data || []).map((p) => ({
+    id: p.id,
+    businessId: p.business_id,
+    customerId: p.customer_id,
+    customerName: p.customer_id ? customerNameMap.get(p.customer_id) : undefined,
+    saleId: p.sale_id,
+    invoiceNumber: p.sale_id ? saleInvoiceMap.get(p.sale_id) : undefined,
+    paymentDirection: p.payment_direction,
+    amount: num(p.amount),
+    paymentMode: p.payment_mode,
+    paymentDate: p.payment_date,
+    referenceNumber: p.reference_number || '',
+    note: p.note || '',
+    source: p.source,
+    createdAt: p.created_at,
+  }));
+
+  const salesReturns: SalesReturnRecord[] = (returnsRes.data || []).map((r) => ({
+    id: r.id,
+    businessId: r.business_id,
+    saleId: r.sale_id,
+    invoiceNumber: saleInvoiceMap.get(r.sale_id),
+    saleItemId: r.sale_item_id,
+    productId: r.product_id,
+    productName: r.product_id ? productNameMap.get(r.product_id) : undefined,
+    customerId: r.customer_id,
+    returnedQuantity: num(r.returned_quantity),
+    returnAmount: num(r.return_amount),
+    refundMode: r.refund_mode,
+    reason: r.reason || '',
+    returnDate: r.return_date,
+    createdAt: r.created_at,
+  }));
+
+  const stockMovements: StockMovementRecord[] = (movementsRes.data || []).map((m) => ({
+    id: m.id,
+    businessId: m.business_id,
+    productId: m.product_id,
+    productName: productNameMap.get(m.product_id) || 'Item',
+    movementType: m.movement_type,
+    quantityDelta: num(m.quantity_delta),
+    balanceAfter: num(m.balance_after),
+    referenceType: m.reference_type || undefined,
+    referenceId: m.reference_id || undefined,
+    note: m.note || '',
+    createdAt: m.created_at,
+  }));
+
+  const reminders: BusinessReminderRecord[] = (remindersRes.data || []).map((r) => ({
+    id: r.id,
+    businessId: r.business_id,
+    title: r.title,
+    category: r.category,
+    dueDate: r.due_date,
+    dueTime: r.due_time || undefined,
+    customerId: r.customer_id,
+    isCompleted: Boolean(r.is_completed),
+    source: r.source,
+    createdAt: r.created_at,
+  }));
+
+  const cardRow = cardRes.data;
+  const businessCard: BusinessCardRecord = cardRow
+    ? {
+        id: cardRow.id,
+        businessId: cardRow.business_id,
+        templateId: (cardRow.template_id || 'golden-3d') as BusinessCardRecord['templateId'],
+        primaryColor: cardRow.primary_color || '#EA580C',
+        accentColor: cardRow.accent_color || '#F59E0B',
+        tagline: cardRow.tagline || '',
+        description: cardRow.description || '',
+        openingHours: cardRow.opening_hours || '9:00 AM - 9:00 PM',
+        address: cardRow.address || business.address || business.location,
+        contactNumber: cardRow.contact_number || business.phone,
+        websiteUrl: cardRow.website_url || '',
+        categories: Array.isArray(cardRow.categories) ? cardRow.categories : [],
+        isPublished: Boolean(cardRow.is_published),
+        publicSlug: cardRow.public_slug || business.slug,
+      }
+    : {
+        businessId: bizId,
+        templateId: 'golden-3d',
+        primaryColor: '#EA580C',
+        accentColor: '#F59E0B',
+        tagline: '',
+        description: '',
+        openingHours: '9:00 AM - 9:00 PM',
+        address: business.address || business.location,
+        contactNumber: business.phone,
+        websiteUrl: '',
+        categories: [],
+        isPublished: false,
+        publicSlug: business.slug,
+      };
+
+  const feedbackRequests: FeedbackRequestRecord[] = (feedbackRes.data || []).map((f) => ({
+    id: f.id,
+    businessId: f.business_id,
+    userId: f.user_id,
+    title: f.title,
+    description: f.description,
+    status: f.status,
+    adminResponse: f.admin_response,
+    createdAt: f.created_at,
+  }));
+
+  const issueReports: IssueReportRecord[] = (issuesRes.data || []).map((i) => ({
+    id: i.id,
+    businessId: i.business_id,
+    userId: i.user_id,
+    title: i.title,
+    severity: i.severity,
+    description: i.description,
+    status: i.status,
+    adminResponse: i.admin_response,
+    createdAt: i.created_at,
+  }));
+
+  const auditLogs: AuditLogRecord[] = (auditRes.data || []).map((a) => ({
+    id: a.id,
+    businessId: a.business_id,
+    entityType: a.entity_type,
+    entityId: a.entity_id,
+    action: a.action,
+    beforeData: a.before_data,
+    afterData: a.after_data,
+    createdAt: a.created_at,
+  }));
+
+  return buildSnapshotFromRaw('supabase', {
+    business,
+    customers,
+    products,
+    sales,
+    expenses,
+    creditTransactions,
+    payments,
+    salesReturns,
+    stockMovements,
+    reminders,
+    businessCard,
+    feedbackRequests,
+    issueReports,
+    auditLogs,
+  });
+}
+
+async function logAudit(
+  bizId: string,
+  userId: string,
+  entityType: string,
+  entityId: string | null,
+  action: string,
+  beforeData?: unknown,
+  afterData?: unknown
+) {
+  const admin = requireAdmin();
+  await admin.from('audit_logs').insert({
+    business_id: bizId,
+    actor_user_id: userId,
+    entity_type: entityType,
+    entity_id: entityId,
+    action,
+    before_data: beforeData ?? null,
+    after_data: afterData ?? null,
+  });
+}
+
+export async function dbUpdateBusiness(user: User, patch: Partial<BusinessProfile>) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const updates: Record<string, unknown> = {};
+  if (patch.name?.trim()) updates.name = patch.name.trim();
+  if (patch.ownerName !== undefined) updates.owner_name = patch.ownerName.trim();
+  if (patch.businessType?.trim()) updates.business_type = patch.businessType.trim();
+  if (patch.location !== undefined) updates.location = patch.location.trim();
+  if (patch.address !== undefined) updates.address = patch.address.trim();
+  if (patch.phone !== undefined) updates.phone = patch.phone.trim();
+  if (patch.preferredLanguage) updates.preferred_language = patch.preferredLanguage;
+  if (typeof patch.gstRegistered === 'boolean') updates.gst_registered = patch.gstRegistered;
+  if (patch.gstin !== undefined) updates.gstin = patch.gstin.trim();
+  if (patch.logoUrl !== undefined) updates.logo_url = patch.logoUrl;
+
+  if (Object.keys(updates).length > 0) {
+    const { error } = await admin.from('businesses').update(updates).eq('id', biz.id);
+    if (error) throw new Error(error.message);
+  }
+  if (patch.preferredLanguage || patch.ownerName) {
+    const profUpdates: Record<string, unknown> = {};
+    if (patch.preferredLanguage) profUpdates.preferred_language = patch.preferredLanguage;
+    if (patch.ownerName) profUpdates.full_name = patch.ownerName.trim();
+    await admin.from('profiles').update(profUpdates).eq('id', user.id);
+  }
+
+  return fetchWorkspaceSnapshot(user);
+}
+
+async function dbFindOrCreateCustomer(bizId: string, name: string, phone = ''): Promise<string> {
+  const admin = requireAdmin();
+  const clean = name.trim();
+  const { data: existingList } = await admin
+    .from('customers')
+    .select('id, name')
+    .eq('business_id', bizId);
+
+  const q = clean.toLowerCase();
+  const match = (existingList || []).find(
+    (c) => c.name.toLowerCase() === q || c.name.toLowerCase().includes(q)
+  );
+  if (match) return match.id;
+
+  const { data: created, error } = await admin
+    .from('customers')
+    .insert({ business_id: bizId, name: clean, phone: phone.trim() })
+    .select('id')
+    .single();
+  if (error || !created) throw new Error(error?.message || 'Unable to create customer.');
+  return created.id;
+}
+
+export async function dbCreateSale(user: User, input: CreateSaleInput) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const saleDate = input.saleDate || new Date().toISOString().slice(0, 10);
+
+  let customerId: string | null = input.customerId || null;
+  if (!customerId && input.customerName?.trim()) {
+    customerId = await dbFindOrCreateCustomer(biz.id, input.customerName.trim());
+  }
+
+  const { data: prodRows } = await admin.from('products').select('*').eq('business_id', biz.id);
+  const products = prodRows || [];
+
+  const preparedItems = input.items.map((it) => {
+    const q = it.productName.trim().toLowerCase();
+    const matched =
+      (it.productId ? products.find((p) => p.id === it.productId) : undefined) ||
+      products.find(
+        (p) =>
+          p.name.toLowerCase() === q ||
+          p.name.toLowerCase().includes(q) ||
+          (Array.isArray(p.aliases) && p.aliases.some((a: string) => a.toLowerCase() === q))
+      );
+    const qty = roundQty(Number(it.quantity));
+    const unitPrice = roundCurrency(Number(it.unitPrice));
+    const itemDiscount = roundCurrency(Number(it.discountAmount || 0));
+    const lineTotal = calculateLineTotal({ quantity: qty, unitPrice, discountAmount: itemDiscount });
+    return {
+      matched,
+      productId: matched?.id || null,
+      productName: matched?.name || it.productName.trim(),
+      quantity: qty,
+      unit: matched?.unit || it.unit || 'pcs',
+      unitPrice,
+      costPriceSnapshot: num(matched?.purchase_price, 0),
+      discountAmount: itemDiscount,
+      lineTotal,
+    };
+  });
+
+  const grossAmount = roundCurrency(preparedItems.reduce((s, x) => s + x.lineTotal, 0));
+  const discountAmount = roundCurrency(Number(input.discountAmount || 0));
+  const taxAmount = roundCurrency(Number(input.taxAmount || 0));
+  const netAmount = roundCurrency(Math.max(0, grossAmount - discountAmount + taxAmount));
+  const paidAmount =
+    input.paymentMode === 'Udhaar'
+      ? roundCurrency(Number(input.paidAmount || 0))
+      : input.paymentMode === 'Mixed'
+        ? roundCurrency(Math.min(netAmount, Number(input.paidAmount || 0)))
+        : netAmount;
+
+  const { count } = await admin
+    .from('sales')
+    .select('id', { count: 'exact', head: true })
+    .eq('business_id', biz.id);
+  const invoiceNumber = `VV-${new Date().getFullYear()}-${String((count || 0) + 1).padStart(3, '0')}-${Math.random()
+    .toString(36)
+    .slice(2, 5)
+    .toUpperCase()}`;
+
+  const { data: saleRow, error: saleErr } = await admin
+    .from('sales')
+    .insert({
+      business_id: biz.id,
+      customer_id: customerId,
+      invoice_number: invoiceNumber,
+      sale_date: saleDate,
+      gross_amount: grossAmount,
+      discount_amount: discountAmount,
+      tax_amount: taxAmount,
+      net_amount: netAmount,
+      paid_amount: paidAmount,
+      payment_mode: input.paymentMode,
+      status: 'completed',
+      source: input.source || 'manual',
+      voice_transcript: input.voiceTranscript || null,
+      notes: input.notes || '',
+      created_by: user.id,
+    })
+    .select('*')
+    .single();
+
+  if (saleErr || !saleRow) throw new Error(saleErr?.message || 'Failed to save sale.');
+
+  // Insert sale_items and update stock
+  const itemRows = preparedItems.map((it) => ({
+    business_id: biz.id,
+    sale_id: saleRow.id,
+    product_id: it.productId,
+    product_name: it.productName,
+    quantity: it.quantity,
+    returned_quantity: 0,
+    unit: it.unit,
+    unit_price: it.unitPrice,
+    cost_price_snapshot: it.costPriceSnapshot,
+    discount_amount: it.discountAmount,
+    line_total: it.lineTotal,
+  }));
+  const { error: itemsErr } = await admin.from('sale_items').insert(itemRows);
+  if (itemsErr) throw new Error(itemsErr.message);
+
+  for (const it of preparedItems) {
+    if (it.matched) {
+      const current = num(it.matched.available_stock);
+      const nextStock = Math.max(0, roundQty(current - it.quantity));
+      const delta = roundQty(nextStock - current);
+      const { error: updErr } = await admin.from('products').update({ available_stock: nextStock }).eq('id', it.matched.id);
+      if (updErr) throw new Error(updErr.message);
+      const { error: smErr } = await admin.from('stock_movements').insert({
+        business_id: biz.id,
+        product_id: it.matched.id,
+        movement_type: 'sale',
+        quantity_delta: delta,
+        balance_after: nextStock,
+        reference_type: 'sale',
+        reference_id: saleRow.id,
+        note: `Invoice ${invoiceNumber}`,
+        created_by: user.id,
+      });
+      if (smErr) throw new Error(smErr.message);
+    }
+  }
+
+  if (paidAmount > 0 && input.paymentMode !== 'Udhaar') {
+    const { error: payErr } = await admin.from('payments').insert({
+      business_id: biz.id,
+      customer_id: customerId,
+      sale_id: saleRow.id,
+      payment_direction: 'incoming',
+      amount: paidAmount,
+      payment_mode: input.paymentMode === 'UPI' ? 'UPI' : 'Cash',
+      payment_date: saleDate,
+      note: `Payment for ${invoiceNumber}`,
+      source: input.source || 'manual',
+      created_by: user.id,
+    });
+    if (payErr) throw new Error(payErr.message);
+  }
+
+  const creditDue = roundCurrency(Math.max(0, netAmount - paidAmount));
+  if (creditDue > 0 && customerId) {
+    const { error: credErr } = await admin.from('credit_transactions').insert({
+      business_id: biz.id,
+      customer_id: customerId,
+      sale_id: saleRow.id,
+      entry_type: 'credit_given',
+      amount: creditDue,
+      transaction_date: saleDate,
+      note: `Invoice ${invoiceNumber} (${input.paymentMode})`,
+      source: input.source || 'manual',
+      created_by: user.id,
+    });
+    if (credErr) throw new Error(credErr.message);
+    const { data: cust } = await admin.from('customers').select('total_credit').eq('id', customerId).single();
+    if (cust) {
+      const { error: custErr } = await admin
+        .from('customers')
+        .update({ total_credit: roundCurrency(num(cust.total_credit) + creditDue) })
+        .eq('id', customerId);
+      if (custErr) throw new Error(custErr.message);
+    }
+  }
+
+  await logAudit(biz.id, user.id, 'sale', saleRow.id, 'sale.created', null, {
+    invoiceNumber,
+    netAmount,
+    paymentMode: input.paymentMode,
+  });
+
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbCancelSale(user: User, saleId: string) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { data: sale } = await admin
+    .from('sales')
+    .select('*')
+    .eq('id', saleId)
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  if (!sale || sale.status === 'cancelled') return null;
+
+  await admin.from('sales').update({ status: 'cancelled' }).eq('id', saleId);
+  const { data: items } = await admin.from('sale_items').select('*').eq('sale_id', saleId);
+  for (const item of items || []) {
+    if (item.product_id) {
+      const restoreQty = Math.max(0, roundQty(num(item.quantity) - num(item.returned_quantity)));
+      const { data: prod } = await admin
+        .from('products')
+        .select('available_stock')
+        .eq('id', item.product_id)
+        .maybeSingle();
+      if (prod && restoreQty > 0) {
+        const next = roundQty(num(prod.available_stock) + restoreQty);
+        await admin.from('products').update({ available_stock: next }).eq('id', item.product_id);
+        await admin.from('stock_movements').insert({
+          business_id: biz.id,
+          product_id: item.product_id,
+          movement_type: 'adjustment',
+          quantity_delta: restoreQty,
+          balance_after: next,
+          reference_type: 'sale_cancelled',
+          reference_id: saleId,
+          note: `Cancelled ${sale.invoice_number}`,
+          created_by: user.id,
+        });
+      }
+    }
+  }
+  await logAudit(biz.id, user.id, 'sale', saleId, 'sale.cancelled', { status: sale.status }, { status: 'cancelled' });
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbRecordSalesReturn(
+  user: User,
+  input: {
+    saleId: string;
+    saleItemId: string;
+    returnedQuantity: number;
+    refundMode: 'Cash' | 'UPI' | 'CreditAdjustment';
+    reason: string;
+  }
+) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { data: sale } = await admin
+    .from('sales')
+    .select('*')
+    .eq('id', input.saleId)
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  if (!sale) throw new Error('Sale invoice not found.');
+  if (sale.status === 'cancelled') throw new Error('Cannot return items from a cancelled invoice.');
+
+  const { data: item } = await admin
+    .from('sale_items')
+    .select('*')
+    .eq('id', input.saleItemId)
+    .eq('sale_id', sale.id)
+    .maybeSingle();
+  if (!item) throw new Error('Invoice line item not found.');
+
+  const remaining = roundQty(num(item.quantity) - num(item.returned_quantity));
+  if (input.returnedQuantity <= 0 || input.returnedQuantity > remaining) {
+    throw new Error(`Return quantity must be between 0.001 and ${remaining} ${item.unit}.`);
+  }
+
+  const returnAmount = roundCurrency((num(item.line_total) / num(item.quantity)) * input.returnedQuantity);
+  const nextReturned = roundQty(num(item.returned_quantity) + input.returnedQuantity);
+
+  await admin.from('sale_items').update({ returned_quantity: nextReturned }).eq('id', item.id);
+
+  // Check if all items are fully returned
+  const { data: allItems } = await admin.from('sale_items').select('*').eq('sale_id', sale.id);
+  const allDone = (allItems || []).every((x) => num(x.returned_quantity) >= num(x.quantity) - 0.0001);
+  if (allDone) {
+    await admin.from('sales').update({ status: 'returned' }).eq('id', sale.id);
+  }
+
+  if (item.product_id) {
+    const { data: prod } = await admin.from('products').select('available_stock').eq('id', item.product_id).maybeSingle();
+    if (prod) {
+      const nextStock = roundQty(num(prod.available_stock) + input.returnedQuantity);
+      await admin.from('products').update({ available_stock: nextStock }).eq('id', item.product_id);
+      await admin.from('stock_movements').insert({
+        business_id: biz.id,
+        product_id: item.product_id,
+        movement_type: 'sales_return',
+        quantity_delta: input.returnedQuantity,
+        balance_after: nextStock,
+        reference_type: 'sales_return',
+        reference_id: sale.id,
+        note: `Return from ${sale.invoice_number}`,
+        created_by: user.id,
+      });
+    }
+  }
+
+  const returnDate = new Date().toISOString().slice(0, 10);
+  const { data: retRow, error: retErr } = await admin
+    .from('sales_returns')
+    .insert({
+      business_id: biz.id,
+      sale_id: sale.id,
+      sale_item_id: item.id,
+      product_id: item.product_id,
+      customer_id: sale.customer_id,
+      returned_quantity: input.returnedQuantity,
+      return_amount: returnAmount,
+      refund_mode: input.refundMode,
+      reason: input.reason || '',
+      return_date: returnDate,
+      created_by: user.id,
+    })
+    .select('*')
+    .single();
+  if (retErr) throw new Error(retErr.message);
+
+  if (input.refundMode === 'CreditAdjustment' && sale.customer_id) {
+    const { data: cust } = await admin
+      .from('customers')
+      .select('total_adjustments')
+      .eq('id', sale.customer_id)
+      .maybeSingle();
+    if (cust) {
+      await admin
+        .from('customers')
+        .update({ total_adjustments: roundCurrency(num(cust.total_adjustments) + returnAmount) })
+        .eq('id', sale.customer_id);
+      await admin.from('credit_transactions').insert({
+        business_id: biz.id,
+        customer_id: sale.customer_id,
+        sale_id: sale.id,
+        entry_type: 'adjustment',
+        amount: returnAmount,
+        transaction_date: returnDate,
+        note: `Sales return adjustment (${sale.invoice_number})`,
+        source: 'manual',
+        created_by: user.id,
+      });
+    }
+  } else if (returnAmount > 0) {
+    await admin.from('payments').insert({
+      business_id: biz.id,
+      customer_id: sale.customer_id,
+      sale_id: sale.id,
+      payment_direction: 'outgoing_refund',
+      amount: returnAmount,
+      payment_mode: input.refundMode === 'UPI' ? 'UPI' : 'Cash',
+      payment_date: returnDate,
+      note: `Refund for return on ${sale.invoice_number}`,
+      source: 'manual',
+      created_by: user.id,
+    });
+  }
+
+  await logAudit(biz.id, user.id, 'sales_return', retRow?.id || null, 'sales_return.recorded', null, retRow);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbCreateExpense(
+  user: User,
+  input: {
+    title: string;
+    category: string;
+    amount: number;
+    paymentMode: 'Cash' | 'UPI' | 'Bank';
+    expenseDate?: string;
+    notes?: string;
+    source?: 'voice' | 'manual';
+  }
+) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { data: exp, error } = await admin
+    .from('expenses')
+    .insert({
+      business_id: biz.id,
+      title: input.title.trim(),
+      category: input.category?.trim() || 'Operating Expense',
+      expense_date: input.expenseDate || new Date().toISOString().slice(0, 10),
+      amount: roundCurrency(Number(input.amount)),
+      payment_mode: input.paymentMode || 'Cash',
+      notes: input.notes || '',
+      source: input.source || 'manual',
+      status: 'active',
+      created_by: user.id,
+    })
+    .select('*')
+    .single();
+  if (error) throw new Error(error.message);
+  await logAudit(biz.id, user.id, 'expense', exp.id, 'expense.created', null, exp);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbDeleteExpense(user: User, id: string) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { data: existing } = await admin
+    .from('expenses')
+    .select('*')
+    .eq('id', id)
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  if (!existing) return null;
+  await admin.from('expenses').update({ status: 'cancelled' }).eq('id', id);
+  await logAudit(biz.id, user.id, 'expense', id, 'expense.cancelled', existing, { status: 'cancelled' });
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbUpsertCustomer(
+  user: User,
+  input: { id?: string; name: string; phone?: string; address?: string; notes?: string }
+) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  if (input.id) {
+    const { error } = await admin
+      .from('customers')
+      .update({
+        name: input.name.trim(),
+        phone: input.phone?.trim() || '',
+        address: input.address?.trim() || '',
+        notes: input.notes?.trim() || '',
+      })
+      .eq('id', input.id)
+      .eq('business_id', biz.id);
+    if (error) throw new Error(error.message);
+  } else {
+    const { error } = await admin.from('customers').insert({
+      business_id: biz.id,
+      name: input.name.trim(),
+      phone: input.phone?.trim() || '',
+      address: input.address?.trim() || '',
+      notes: input.notes?.trim() || '',
+    });
+    if (error) throw new Error(error.message);
+  }
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbRecordCredit(
+  user: User,
+  input: {
+    customerId?: string;
+    customerName: string;
+    phone?: string;
+    entryType?: 'credit_given' | 'adjustment';
+    amount: number;
+    note?: string;
+    source?: 'voice' | 'manual';
+    createSale?: boolean;
+  }
+) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const customerId = input.customerId || (await dbFindOrCreateCustomer(biz.id, input.customerName, input.phone || ''));
+  const entryType = input.entryType === 'adjustment' ? 'adjustment' : 'credit_given';
+  const amount = roundCurrency(Number(input.amount));
+
+  if (entryType === 'credit_given' && input.createSale) {
+    return dbCreateSale(user, {
+      customerId,
+      customerName: input.customerName,
+      paymentMode: 'Udhaar',
+      source: input.source || 'manual',
+      notes: input.note || 'Customer Udhaar sale',
+      items: [{ productName: input.note?.trim() || 'Credit Goods', quantity: 1, unit: 'order', unitPrice: amount }],
+    });
+  }
+
+  await admin.from('credit_transactions').insert({
+    business_id: biz.id,
+    customer_id: customerId,
+    entry_type: entryType,
+    amount,
+    transaction_date: new Date().toISOString().slice(0, 10),
+    note: input.note || (entryType === 'credit_given' ? 'Udhaar given' : 'Credit adjustment'),
+    source: input.source || 'manual',
+    created_by: user.id,
+  });
+
+  const { data: cust } = await admin.from('customers').select('total_credit, total_adjustments').eq('id', customerId).single();
+  if (cust) {
+    if (entryType === 'credit_given') {
+      await admin
+        .from('customers')
+        .update({ total_credit: roundCurrency(num(cust.total_credit) + amount) })
+        .eq('id', customerId);
+    } else {
+      await admin
+        .from('customers')
+        .update({ total_adjustments: roundCurrency(num(cust.total_adjustments) + amount) })
+        .eq('id', customerId);
+    }
+  }
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbRecordPayment(
+  user: User,
+  input: {
+    customerId?: string;
+    customerName?: string;
+    saleId?: string;
+    amount: number;
+    paymentMode: 'Cash' | 'UPI' | 'Bank';
+    paymentDate?: string;
+    referenceNumber?: string;
+    note?: string;
+    source?: 'voice' | 'manual';
+  }
+) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  let customerId = input.customerId || null;
+  if (!customerId && input.customerName?.trim()) {
+    customerId = await dbFindOrCreateCustomer(biz.id, input.customerName.trim());
+  }
+  const amount = roundCurrency(Number(input.amount));
+
+  const { data: payRow, error } = await admin
+    .from('payments')
+    .insert({
+      business_id: biz.id,
+      customer_id: customerId,
+      sale_id: input.saleId || null,
+      payment_direction: 'incoming',
+      amount,
+      payment_mode: input.paymentMode || 'Cash',
+      payment_date: input.paymentDate || new Date().toISOString().slice(0, 10),
+      reference_number: input.referenceNumber || '',
+      note: input.note || 'Payment received',
+      source: input.source || 'manual',
+      created_by: user.id,
+    })
+    .select('*')
+    .single();
+  if (error) throw new Error(error.message);
+
+  if (customerId) {
+    const { data: cust } = await admin.from('customers').select('total_paid').eq('id', customerId).single();
+    if (cust) {
+      await admin
+        .from('customers')
+        .update({ total_paid: roundCurrency(num(cust.total_paid) + amount) })
+        .eq('id', customerId);
+    }
+  }
+
+  await logAudit(biz.id, user.id, 'payment', payRow?.id || null, 'payment.recorded', null, payRow);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbUpsertProduct(
+  user: User,
+  input: {
+    id?: string;
+    name: string;
+    category?: string;
+    unit?: string;
+    purchasePrice?: number;
+    sellingPrice?: number;
+    availableStock: number;
+    minStockLevel?: number;
+    mode?: 'set' | 'add' | 'subtract';
+  }
+) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { data: existingList } = await admin.from('products').select('*').eq('business_id', biz.id);
+  const q = input.name.trim().toLowerCase();
+  const existing =
+    (input.id ? (existingList || []).find((p) => p.id === input.id) : undefined) ||
+    (existingList || []).find((p) => p.name.toLowerCase() === q);
+
+  if (existing) {
+    const prevStock = num(existing.available_stock);
+    const nextStock =
+      input.mode === 'add'
+        ? roundQty(prevStock + input.availableStock)
+        : input.mode === 'subtract'
+          ? Math.max(0, roundQty(prevStock - input.availableStock))
+          : Math.max(0, roundQty(input.availableStock));
+
+    const updates: Record<string, unknown> = { available_stock: nextStock };
+    if (input.name.trim()) updates.name = input.name.trim();
+    if (input.category?.trim()) updates.category = input.category.trim();
+    if (input.unit?.trim()) updates.unit = input.unit.trim();
+    if (input.purchasePrice !== undefined) updates.purchase_price = roundCurrency(input.purchasePrice);
+    if (input.sellingPrice !== undefined) updates.selling_price = roundCurrency(input.sellingPrice);
+    if (input.minStockLevel !== undefined) updates.min_stock_level = roundQty(input.minStockLevel);
+
+    const { error } = await admin.from('products').update(updates).eq('id', existing.id);
+    if (error) throw new Error(error.message);
+
+    const delta = roundQty(nextStock - prevStock);
+    if (delta !== 0) {
+      await admin.from('stock_movements').insert({
+        business_id: biz.id,
+        product_id: existing.id,
+        movement_type: delta > 0 ? 'purchase' : 'adjustment',
+        quantity_delta: delta,
+        balance_after: nextStock,
+        note: 'Manual stock update',
+        created_by: user.id,
+      });
+    }
+  } else {
+    const stock = Math.max(0, roundQty(input.availableStock));
+    const { data: created, error } = await admin
+      .from('products')
+      .insert({
+        business_id: biz.id,
+        name: input.name.trim(),
+        aliases: [input.name.trim().toLowerCase()],
+        category: input.category?.trim() || 'General Groceries',
+        unit: input.unit?.trim() || 'pcs',
+        purchase_price: roundCurrency(input.purchasePrice ?? 0),
+        selling_price: roundCurrency(input.sellingPrice ?? 0),
+        opening_stock: stock,
+        available_stock: stock,
+        min_stock_level: roundQty(input.minStockLevel ?? 5),
+      })
+      .select('*')
+      .single();
+    if (error || !created) throw new Error(error?.message || 'Unable to create product.');
+
+    await admin.from('stock_movements').insert({
+      business_id: biz.id,
+      product_id: created.id,
+      movement_type: 'opening',
+      quantity_delta: stock,
+      balance_after: stock,
+      note: 'Opening stock',
+      created_by: user.id,
+    });
+  }
+
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbAdjustStock(user: User, productId: string, delta: number) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { data: prod } = await admin
+    .from('products')
+    .select('*')
+    .eq('id', productId)
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  if (!prod) return null;
+
+  const prev = num(prod.available_stock);
+  const next = Math.max(0, roundQty(prev + delta));
+  const actualDelta = roundQty(next - prev);
+
+  await admin.from('products').update({ available_stock: next }).eq('id', productId);
+  await admin.from('stock_movements').insert({
+    business_id: biz.id,
+    product_id: productId,
+    movement_type: actualDelta >= 0 ? 'purchase' : 'adjustment',
+    quantity_delta: actualDelta,
+    balance_after: next,
+    note: 'Quick stock adjustment',
+    created_by: user.id,
+  });
+
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbDeleteProduct(user: User, productId: string) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { data: deleted, error } = await admin
+    .from('products')
+    .delete()
+    .eq('id', productId)
+    .eq('business_id', biz.id)
+    .select('id');
+  if (error) throw new Error(error.message);
+  if (!deleted || deleted.length === 0) return null;
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbApplyAccountingFix(user: User, issueId: string) {
+  const admin = requireAdmin();
+  const snap = await fetchWorkspaceSnapshot(user);
+  const issues = detectAccountingIssues({
+    sales: snap.sales,
+    expenses: snap.expenses,
+    customers: snap.customers,
+    products: snap.products,
+    payments: snap.payments,
+    stockMovements: snap.stockMovements,
+  });
+  const issue = issues.find((i) => i.id === issueId);
+  if (!issue || !issue.canAutoFix) {
+    throw new Error('This accounting issue requires manual review and cannot be auto-fixed.');
+  }
+
+  if (issue.issueType === 'incorrect_total') {
+    const sale = snap.sales.find((s) => s.id === issue.entityId);
+    if (sale) {
+      const itemsSum = sale.items.reduce((acc, x) => acc + x.lineTotal, 0);
+      const net = roundCurrency(Math.max(0, itemsSum - sale.discountAmount + sale.taxAmount));
+      await admin
+        .from('sales')
+        .update({ gross_amount: roundCurrency(itemsSum), net_amount: net })
+        .eq('id', sale.id)
+        .eq('business_id', snap.business.id);
+    }
+  } else if (issue.issueType === 'missing_payment') {
+    const sale = snap.sales.find((s) => s.id === issue.entityId);
+    if (sale) {
+      await admin.from('payments').insert({
+        business_id: snap.business.id,
+        customer_id: sale.customerId || null,
+        sale_id: sale.id,
+        payment_direction: 'incoming',
+        amount: sale.netAmount,
+        payment_mode: sale.paymentMode === 'UPI' ? 'UPI' : 'Cash',
+        payment_date: sale.saleDate,
+        note: `Auto-reconciled payment for ${sale.invoiceNumber}`,
+        source: 'manual',
+        created_by: user.id,
+      });
+    }
+  } else if (issue.issueType === 'stock_mismatch') {
+    const latest = snap.stockMovements.find((m) => m.productId === issue.entityId);
+    if (latest) {
+      await admin
+        .from('products')
+        .update({ available_stock: latest.balanceAfter })
+        .eq('id', issue.entityId)
+        .eq('business_id', snap.business.id);
+    }
+  }
+
+  await logAudit(snap.business.id, user.id, issue.entityType, issue.entityId, `audit_fix.${issue.issueType}`, null, {
+    issueId,
+    expectedValue: issue.expectedValue,
+  });
+
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbCreateReminder(
+  user: User,
+  input: {
+    title: string;
+    category: 'Payment' | 'Supplier' | 'Stock' | 'General';
+    dueDate: string;
+    dueTime?: string;
+    customerId?: string;
+    source?: 'voice' | 'manual';
+  }
+) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { error } = await admin.from('business_reminders').insert({
+    business_id: biz.id,
+    title: input.title.trim(),
+    category: input.category || 'General',
+    due_date: input.dueDate || new Date().toISOString().slice(0, 10),
+    due_time: input.dueTime || null,
+    customer_id: input.customerId || null,
+    source: input.source || 'manual',
+  });
+  if (error) throw new Error(error.message);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbToggleReminder(user: User, id: string) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { data: rem } = await admin
+    .from('business_reminders')
+    .select('is_completed')
+    .eq('id', id)
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  if (!rem) return null;
+  await admin.from('business_reminders').update({ is_completed: !rem.is_completed }).eq('id', id);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbDeleteReminder(user: User, id: string) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  await admin.from('business_reminders').delete().eq('id', id).eq('business_id', biz.id);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbUpsertBusinessCard(user: User, patch: Partial<BusinessCardRecord>) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const slug = (patch.publicSlug || biz.slug)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  const payload: Record<string, unknown> = {
+    business_id: biz.id,
+    public_slug: slug || biz.slug,
+  };
+  if (patch.templateId) payload.template_id = patch.templateId;
+  if (patch.primaryColor) payload.primary_color = patch.primaryColor;
+  if (patch.accentColor) payload.accent_color = patch.accentColor;
+  if (patch.tagline !== undefined) payload.tagline = patch.tagline;
+  if (patch.description !== undefined) payload.description = patch.description;
+  if (patch.openingHours !== undefined) payload.opening_hours = patch.openingHours;
+  if (patch.address !== undefined) payload.address = patch.address;
+  if (patch.contactNumber !== undefined) payload.contact_number = patch.contactNumber;
+  if (patch.websiteUrl !== undefined) payload.website_url = patch.websiteUrl;
+  if (Array.isArray(patch.categories)) payload.categories = patch.categories;
+  if (typeof patch.isPublished === 'boolean') payload.is_published = patch.isPublished;
+
+  const { error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' });
+  if (error) throw new Error(error.message);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbCreateFeedback(user: User, input: { title: string; description: string }) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { error } = await admin.from('feedback_requests').insert({
+    business_id: biz.id,
+    user_id: user.id,
+    title: input.title.trim(),
+    description: input.description.trim(),
+    status: 'Submitted',
+  });
+  if (error) throw new Error(error.message);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbCreateIssueReport(
+  user: User,
+  input: { title: string; severity: 'low' | 'medium' | 'high'; description: string }
+) {
+  const admin = requireAdmin();
+  const biz = await ensureUserBusiness(user);
+  const { error } = await admin.from('issue_reports').insert({
+    business_id: biz.id,
+    user_id: user.id,
+    title: input.title.trim(),
+    severity: input.severity || 'medium',
+    description: input.description.trim(),
+    status: 'Submitted',
+  });
+  if (error) throw new Error(error.message);
+  return fetchWorkspaceSnapshot(user);
+}
+
+export async function dbFetchPublicStorefront(slug: string) {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return null;
+
+  const { data: card } = await admin
+    .from('business_cards')
+    .select('*')
+    .eq('public_slug', slug)
+    .eq('is_published', true)
+    .maybeSingle();
+
+  if (!card) return null;
+
+  const { data: biz } = await admin
+    .from('businesses')
+    .select('id, name, business_type, location, phone, address, slug')
+    .eq('id', card.business_id)
+    .maybeSingle();
+  if (!biz) return null;
+
+  const { data: prods } = await admin
+    .from('products')
+    .select('id, name, category, unit, selling_price, available_stock, is_active')
+    .eq('business_id', biz.id)
+    .eq('is_active', true);
+
+  return {
+    business: {
+      name: biz.name,
+      businessType: biz.business_type,
+      location: biz.location,
+      phone: biz.phone,
+      address: biz.address,
+      slug: biz.slug,
+    },
+    card: {
+      businessId: card.business_id,
+      templateId: card.template_id,
+      primaryColor: card.primary_color,
+      accentColor: card.accent_color,
+      tagline: card.tagline || '',
+      description: card.description || '',
+      openingHours: card.opening_hours || '',
+      address: card.address || biz.address || biz.location,
+      contactNumber: card.contact_number || biz.phone,
+      websiteUrl: card.website_url || '',
+      categories: Array.isArray(card.categories) ? card.categories : [],
+      isPublished: true,
+      publicSlug: card.public_slug,
+    },
+    products: (prods || []).map((p) => ({
+      id: p.id,
+      name: p.name,
+      category: p.category,
+      unit: p.unit,
+      sellingPrice: num(p.selling_price),
+      inStock: num(p.available_stock) > 0,
+    })),
+  };
+}

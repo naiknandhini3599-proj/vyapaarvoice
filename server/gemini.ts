@@ -1,0 +1,361 @@
+import { GoogleGenAI, Type } from '@google/genai';
+import type {
+  BusinessWorkspaceSnapshot,
+  LanguageCode,
+  ParsedVoiceCommand,
+} from '../shared/types.ts';
+
+const LANGUAGE_LABELS: Record<LanguageCode, string> = {
+  en: 'English',
+  hi: 'Hindi (Devanagari)',
+  mr: 'Marathi (Devanagari)',
+  gu: 'Gujarati (ગુજરાતી)',
+  kn: 'Kannada (ಕನ್ನಡ)',
+  te: 'Telugu (తెలుగు)',
+  ta: 'Tamil (தமிழ்)',
+};
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Add GEMINI_API_KEY in AI Studio Settings > Secrets and restart the server. Manual ledger and accounting features remain available.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function summarizeSnapshotForPrompt(snap: BusinessWorkspaceSnapshot): string {
+  const topProducts = snap.products
+    .slice(0, 15)
+    .map(
+      (p) =>
+        `${p.name} (${p.availableStock} ${p.unit} in stock, buy ₹${p.purchasePrice}, sell ₹${p.sellingPrice}, min ${p.minStockLevel})`
+    )
+    .join('; ');
+
+  const topCustomers = snap.customers
+    .slice(0, 15)
+    .map((c) => `${c.name} (due ₹${c.outstandingBalance}, credit ₹${c.totalCredit}, paid ₹${c.totalPaid})`)
+    .join('; ');
+
+  const recentSales = snap.sales
+    .filter((s) => s.status !== 'cancelled')
+    .slice(0, 10)
+    .map((s) => `${s.invoiceNumber} [${s.saleDate}] ₹${s.netAmount} via ${s.paymentMode} (${s.customerName || 'Walk-in'})`)
+    .join('; ');
+
+  const recentExpenses = snap.expenses
+    .filter((e) => e.status === 'active')
+    .slice(0, 8)
+    .map((e) => `${e.title} [${e.expenseDate}] ₹${e.amount} (${e.category})`)
+    .join('; ');
+
+  return `Business: ${snap.business.name} (${snap.business.businessType}, ${snap.business.location || 'India'})
+Today's Sales: ₹${snap.todayMetrics.sales}, Today's Expenses: ₹${snap.todayMetrics.expenses}, Today's Net Flow: ₹${snap.todayMetrics.profit}
+P&L Summary: Gross Sales ₹${snap.pnl.grossSales}, Returns ₹${snap.pnl.salesReturns}, Discounts ₹${snap.pnl.discounts}, Net Sales ₹${snap.pnl.netSales}, COGS ₹${snap.pnl.costOfGoodsSold}${snap.pnl.isEstimated ? ' (Estimated: missing cost on ' + snap.pnl.missingCostItemCount + ' items)' : ''}, Gross Profit ₹${snap.pnl.grossProfit}, Operating Expenses ₹${snap.pnl.operatingExpenses}, Net Profit ₹${snap.pnl.netProfit} (${snap.pnl.netMarginPct}% margin)
+Pending Customer Udhaar: ₹${snap.pendingUdhaarTotal}
+Low Stock Products (${snap.lowStockProducts.length}): ${snap.lowStockProducts.map((p) => `${p.name} (${p.availableStock} ${p.unit})`).join(', ') || 'None'}
+Health Score: ${snap.healthScore.hasEnoughData ? `${snap.healthScore.overallScore}/100 (${snap.healthScore.grade})` : 'Insufficient Data'}
+30-Day Cash Flow Projection: ${snap.cashFlowForecast.hasEnoughData ? `Est. Cash Balance ₹${snap.cashFlowForecast.estimatedCashBalance}, Projected 30d Net ₹${snap.cashFlowForecast.projected30DayNetCash}` : 'Insufficient Data'}
+Accounting Audit Alerts: ${snap.accountingIssues.length}
+Products: ${topProducts || 'None recorded'}
+Customers: ${topCustomers || 'None recorded'}
+Recent Sales: ${recentSales || 'None recorded'}
+Recent Expenses: ${recentExpenses || 'None recorded'}`;
+}
+
+export async function transcribeAudioWithGemini(
+  base64Audio: string,
+  mimeType: string,
+  languageHint: LanguageCode
+): Promise<string> {
+  const ai = getAiClient();
+  const langLabel = LANGUAGE_LABELS[languageHint] || 'Hindi, Marathi, Gujarati, Kannada, Telugu, Tamil, or English';
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-3.5-transcribe',
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: mimeType || 'audio/webm',
+            data: base64Audio,
+          },
+        },
+        {
+          text: `Transcribe this Indian small-business voice command accurately in its spoken language (${langLabel}). Preserve numbers, Rupee amounts, customer names, and product names faithfully. Return only the clean transcription text without quotes or extra commentary.`,
+        },
+      ],
+    },
+  });
+
+  return (response.text ?? '').trim();
+}
+
+function parseModelJson<T>(rawText: string, contextLabel: string): T {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  if (!cleaned || (!cleaned.startsWith('{') && !cleaned.startsWith('['))) {
+    throw new Error(`${contextLabel} returned a non-JSON response.`);
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch (err) {
+    throw new Error(
+      `${contextLabel} JSON parse failed: ${err instanceof Error ? err.message : 'Invalid JSON'}`
+    );
+  }
+}
+
+export async function parseVoiceCommandWithGemini(
+  transcript: string,
+  preferredLanguage: LanguageCode,
+  snapshot: BusinessWorkspaceSnapshot
+): Promise<ParsedVoiceCommand> {
+  const ai = getAiClient();
+  const langName = LANGUAGE_LABELS[preferredLanguage] || 'English';
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const systemInstruction = `You are VyapaarVoice, an expert AI accounting & store assistant for Indian small businesses.
+Understand commands spoken or typed in all 7 supported languages (native script or Romanized): English (en), Hindi (hi), Marathi (mr), Gujarati (gu), Kannada (kn), Telugu (te), and Tamil (ta).
+Today's date is ${todayIso}.
+
+Classify the user's command into exactly one intent:
+- RECORD_SALE: Shopkeeper sold items or received sale revenue.
+- RECORD_EXPENSE: Shopkeeper spent money.
+- RECORD_UDHAAR_GIVE: Shopkeeper gave credit / udhaar to a customer.
+- RECORD_UDHAAR_PAYMENT: Customer paid back udhaar / jama.
+- UPDATE_INVENTORY: Add/restock/set/subtract inventory items.
+- CREATE_REMINDER: Create a payment, supplier, stock, or general reminder (include reminderDate in YYYY-MM-DD format if mentioned or default to today/tomorrow).
+- QUERY_REPORT: Asking about today's sales, profit, expenses, udhaar total, or low stock.
+- UNKNOWN: Unrelated or unclear.
+
+If a critical financial detail is missing or ambiguous (e.g., sale/expense/udhaar with no Rupee amount and no matching product price, or udhaar without a customer name), set needsClarification = true and write clarificationQuestion in ${langName}. Never invent missing amounts.
+
+Live Store Context:
+${summarizeSnapshotForPrompt(snapshot)}
+
+Write "replyText" in natural, warm ${langName} confirming the extracted entry or answering the report question with exact ₹ numbers.`;
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: `Command: "${transcript}"`,
+    config: {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          intent: {
+            type: Type.STRING,
+            description:
+              'One of: RECORD_SALE, RECORD_EXPENSE, RECORD_UDHAAR_GIVE, RECORD_UDHAAR_PAYMENT, UPDATE_INVENTORY, CREATE_REMINDER, QUERY_REPORT, UNKNOWN',
+          },
+          itemName: { type: Type.STRING },
+          quantity: { type: Type.NUMBER },
+          unit: { type: Type.STRING },
+          unitPrice: { type: Type.NUMBER },
+          amount: { type: Type.NUMBER },
+          discountAmount: { type: Type.NUMBER },
+          paymentMode: { type: Type.STRING, description: 'One of Cash, UPI, Udhaar, Mixed' },
+          customerName: { type: Type.STRING },
+          title: { type: Type.STRING },
+          category: { type: Type.STRING },
+          stockOperation: { type: Type.STRING, description: 'add, set, or subtract' },
+          reminderDate: { type: Type.STRING, description: 'YYYY-MM-DD' },
+          reminderTime: { type: Type.STRING, description: 'HH:MM' },
+          reminderCategory: { type: Type.STRING, description: 'Payment, Supplier, Stock, or General' },
+          needsClarification: { type: Type.BOOLEAN },
+          clarificationQuestion: { type: Type.STRING },
+          detectedLanguage: { type: Type.STRING, description: 'en, hi, mr, gu, kn, te, or ta' },
+          replyText: { type: Type.STRING },
+        },
+        required: ['intent', 'detectedLanguage', 'replyText'],
+      },
+    },
+  });
+
+  const raw = response.text ?? '{}';
+  return parseModelJson<ParsedVoiceCommand>(raw, 'Voice command parser');
+}
+
+export async function askBusinessCopilotWithGemini(
+  question: string,
+  snapshot: BusinessWorkspaceSnapshot,
+  language: LanguageCode
+): Promise<string> {
+  const ai = getAiClient();
+  const langName = LANGUAGE_LABELS[language] || 'English';
+
+  const systemInstruction = `You are the VyapaarVoice AI Business Co-Pilot for "${snapshot.business.name}".
+Answer the user's question in ${langName} strictly using the verified database figures provided below.
+Never invent numbers, fake transactions, or unsupported estimates. If the user asks about a period or product with no recorded data, say so clearly and tell them what to record. Keep the answer concise, structured, and actionable.`;
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: `Verified Business Snapshot:\n${summarizeSnapshotForPrompt(snapshot)}\n\nUser Question: ${question}`,
+    config: {
+      systemInstruction,
+    },
+  });
+
+  return (response.text ?? '').trim();
+}
+
+export async function generateBusinessInsightsWithGemini(
+  snapshot: BusinessWorkspaceSnapshot,
+  language: LanguageCode
+): Promise<string> {
+  const ai = getAiClient();
+  const langName = LANGUAGE_LABELS[language] || 'English';
+
+  const prompt = `Analyze this Indian business's live financial snapshot and provide structured Business Insights in ${langName}.
+Cover all 7 required areas clearly with headings:
+1. Sales Growth
+2. Profit Improvement
+3. Expense Control
+4. Inventory Optimization
+5. Customer Credit Management
+6. Risk Detection
+7. Recommended Next Actions
+
+Strict rule: Only cite figures present in the snapshot below. Clearly distinguish recorded figures from estimates. If a section has no recorded records yet (e.g. 0 sales or 0 products), state that data is not yet recorded and give the practical next step.
+
+Snapshot:
+${summarizeSnapshotForPrompt(snapshot)}`;
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: prompt,
+  });
+
+  return (response.text ?? '').trim();
+}
+
+export async function generateDailyBriefingWithGemini(
+  snapshot: BusinessWorkspaceSnapshot,
+  language: LanguageCode
+): Promise<string> {
+  const ai = getAiClient();
+  const langName = LANGUAGE_LABELS[language] || 'English';
+
+  const prompt = `Write a concise, practical daily shop briefing in ${langName} (4-5 bullet points max) for "${snapshot.business.name}" using ONLY the verified snapshot below. Highlight today's sales/profit, pending customer credit follow-ups, low stock alerts, and any urgent reminders or audit alerts.
+
+${summarizeSnapshotForPrompt(snapshot)}`;
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: prompt,
+  });
+
+  return (response.text ?? '').trim();
+}
+
+export async function designBusinessCardWithGemini(
+  promptText: string,
+  snapshot: BusinessWorkspaceSnapshot,
+  language: LanguageCode
+): Promise<{
+  tagline: string;
+  description: string;
+  openingHours: string;
+  categories: string[];
+  primaryColor: string;
+  accentColor: string;
+  templateId: 'golden-3d' | 'saffron-classic' | 'charcoal-amber';
+}> {
+  const ai = getAiClient();
+  const langName = LANGUAGE_LABELS[language] || 'English';
+
+  const response = await ai.models.generateContent({
+    model: 'gemini-4-hydrogen',
+    contents: `Create a professional digital business card & mini storefront profile for "${snapshot.business.name}" (${snapshot.business.businessType}, ${snapshot.business.location}).
+User's design instructions: "${promptText}"
+Write tagline and description in ${langName}. Suggest golden-yellow, warm-orange, amber, or deep-charcoal hex colors matching the brand.`,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          tagline: { type: Type.STRING },
+          description: { type: Type.STRING },
+          openingHours: { type: Type.STRING },
+          categories: { type: Type.ARRAY, items: { type: Type.STRING } },
+          primaryColor: { type: Type.STRING },
+          accentColor: { type: Type.STRING },
+          templateId: { type: Type.STRING, description: 'golden-3d, saffron-classic, or charcoal-amber' },
+        },
+        required: ['tagline', 'description', 'openingHours', 'categories', 'primaryColor', 'accentColor', 'templateId'],
+      },
+    },
+  });
+
+  return parseModelJson<{
+    tagline: string;
+    description: string;
+    openingHours: string;
+    categories: string[];
+    primaryColor: string;
+    accentColor: string;
+    templateId: 'golden-3d' | 'saffron-classic' | 'charcoal-amber';
+  }>(response.text ?? '{}', 'Business card designer');
+}
+
+export async function synthesizeSpeechWithGemini(text: string): Promise<string> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Add GEMINI_API_KEY in AI Studio Settings > Secrets and restart the server.'
+    );
+  }
+  const ai = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+  const response = await ai.models.generateContent({
+    model: 'gemini-3.8-flash-lite-tts',
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text,
+            speechMetadata: {
+              style: 'Warm, clear, helpful Indian business assistant',
+            },
+          },
+        ],
+      },
+    ],
+    config: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: 'Kore' },
+        },
+      },
+    },
+  });
+
+  const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  if (!base64Audio) {
+    throw new Error('Speech synthesis did not return audio data.');
+  }
+  return base64Audio;
+}

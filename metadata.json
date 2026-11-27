@@ -1,0 +1,6 @@
+{
+  "name": "VyapaarVoice",
+  "description": "AI-powered multilingual voice-first business management platform for Indian small businesses in Hindi, Marathi, and English.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

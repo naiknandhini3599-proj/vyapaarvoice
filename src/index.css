@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Tamil", system-ui, sans-serif;
+  --font-sans: "DM Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Tamil", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #fdf6e7;
+    background-image:
+      radial-gradient(circle at 8% 12%, rgba(254, 215, 170, 0.42) 0%, transparent 42%),
+      radial-gradient(circle at 92% 8%, rgba(253, 230, 138, 0.48) 0%, transparent 44%),
+      radial-gradient(circle at 50% 95%, rgba(254, 215, 170, 0.28) 0%, transparent 48%);
+    background-attachment: fixed;
+    color: #291d14;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Warm Cream, Buttery Yellow, Soft Peach & Apricot Layered Surfaces */
+.vv-page-canvas {
+  background-color: #fdf6e7;
+  background-image:
+    radial-gradient(circle at 12% 10%, rgba(254, 215, 170, 0.42) 0%, transparent 40%),
+    radial-gradient(circle at 88% 16%, rgba(254, 240, 138, 0.36) 0%, transparent 42%),
+    radial-gradient(circle at 76% 88%, rgba(253, 186, 116, 0.22) 0%, transparent 45%);
+}
+
+.vv-surface-3d {
+  background: linear-gradient(165deg, #fff9ee 0%, #fff0de 100%);
+  border: 1px solid rgba(217, 119, 6, 0.24);
+  box-shadow:
+    0 12px 30px -14px rgba(194, 65, 12, 0.16),
+    0 3px 8px -2px rgba(67, 20, 7, 0.06),
+    inset 0 1px 0 0 rgba(255, 252, 244, 0.92);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.vv-surface-3d:hover {
+  box-shadow:
+    0 18px 36px -14px rgba(194, 65, 12, 0.22),
+    0 5px 12px -3px rgba(67, 20, 7, 0.08),
+    inset 0 1px 0 0 rgba(255, 253, 246, 0.95);
+}
+
+.vv-surface-butter {
+  background: linear-gradient(160deg, #fef8da 0%, #fdecc2 100%);
+  border: 1px solid rgba(217, 119, 6, 0.26);
+  box-shadow:
+    0 10px 26px -12px rgba(180, 83, 9, 0.16),
+    inset 0 1px 0 0 rgba(255, 253, 240, 0.85);
+}
+
+.vv-surface-apricot {
+  background: linear-gradient(155deg, #ffedd5 0%, #ffe3c2 100%);
+  border: 1px solid rgba(234, 88, 12, 0.24);
+  box-shadow:
+    0 10px 24px -12px rgba(194, 65, 12, 0.15),
+    inset 0 1px 0 0 rgba(255, 248, 238, 0.85);
+}
+
+.vv-glass-hero {
+  background: linear-gradient(145deg, rgba(255, 249, 232, 0.92) 0%, rgba(255, 237, 213, 0.86) 100%);
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(234, 88, 12, 0.28);
+  box-shadow:
+    0 24px 56px -18px rgba(194, 65, 12, 0.24),
+    0 8px 20px -8px rgba(67, 20, 7, 0.08),
+    inset 0 1px 0 rgba(255, 252, 242, 0.95);
+}
+
+.vv-amber-glow {
+  background: linear-gradient(135deg, #ea580c 0%, #f59e0b 60%, #fb923c 100%);
+  box-shadow:
+    0 12px 26px -8px rgba(234, 88, 12, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+/* Warm Golden-Apricot Highlight Banner (light, high-contrast, never plain white or dark) */
+.vv-golden-banner,
+.vv-charcoal-panel {
+  background:
+    radial-gradient(circle at top right, rgba(251, 146, 60, 0.26), transparent 58%),
+    linear-gradient(135deg, #fef4cf 0%, #fde6ba 52%, #fed7aa 100%);
+  border: 1px solid rgba(217, 119, 6, 0.34);
+  color: #291d14;
+  box-shadow:
+    0 18px 40px -18px rgba(194, 65, 12, 0.22),
+    inset 0 1px 0 rgba(255, 252, 240, 0.85);
+}
+
+.vv-warm-header {
+  background: linear-gradient(180deg, rgba(254, 247, 216, 0.95) 0%, rgba(253, 242, 203, 0.92) 100%);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(217, 119, 6, 0.25);
+}
+
+.vv-warm-sidebar {
+  background: linear-gradient(180deg, #fef7da 0%, #fdf0cb 58%, #fce9be 100%);
+  border-right: 1px solid rgba(217, 119, 6, 0.25);
+}
+
+/* Custom Print Layout for Invoices & Payment Receipts */
+@media print {
+  body {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #000000 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-area {
+    display: block !important;
+    background: #ffffff !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}

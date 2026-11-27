@@ -1,0 +1,1674 @@
+import type {
+  AccountingIssue,
+  BusinessCardRecord,
+  BusinessProfile,
+  BusinessReminderRecord,
+  BusinessWorkspaceSnapshot,
+  CreditTransactionRecord,
+  CustomerRecord,
+  ExpenseRecord,
+  FeedbackRequestRecord,
+  IssueReportRecord,
+  PaymentMode,
+  PaymentRecord,
+  ProductRecord,
+  SaleItemRecord,
+  SaleRecord,
+  SalesReturnRecord,
+  StockMovementRecord,
+  AuditLogRecord,
+} from '../shared/types.ts';
+import {
+  calculateLineTotal,
+  calculateOutstandingCredit,
+  computeBusinessHealthScore,
+  computeCashFlowForecast,
+  computeProfitAndLossFromRecords,
+  computeStockPredictions,
+  detectAccountingIssues,
+  roundCurrency,
+  roundQty,
+} from '../shared/finance.ts';
+
+function daysAgoDate(daysAgo: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  return d.toISOString().slice(0, 10);
+}
+
+function daysAgoIso(daysAgo: number, hour = 11): string {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  d.setHours(hour, 15, 0, 0);
+  return d.toISOString();
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+const DEMO_BIZ_ID = 'demo-business-001';
+const DEMO_USER_ID = 'demo-user-001';
+
+interface DemoRawState {
+  business: BusinessProfile;
+  customers: CustomerRecord[];
+  products: ProductRecord[];
+  sales: SaleRecord[];
+  expenses: ExpenseRecord[];
+  creditTransactions: CreditTransactionRecord[];
+  payments: PaymentRecord[];
+  salesReturns: SalesReturnRecord[];
+  stockMovements: StockMovementRecord[];
+  reminders: BusinessReminderRecord[];
+  businessCard: BusinessCardRecord;
+  feedbackRequests: FeedbackRequestRecord[];
+  issueReports: IssueReportRecord[];
+  auditLogs: AuditLogRecord[];
+}
+
+const demoState: DemoRawState = {
+  business: {
+    id: DEMO_BIZ_ID,
+    ownerId: DEMO_USER_ID,
+    name: 'Sharma Kirana & General Store',
+    ownerName: 'Rajesh Sharma',
+    businessType: 'Kirana & General Store',
+    location: 'Pune, Maharashtra',
+    address: 'Shop 14, Laxmi Market Road, Kothrud, Pune 411038',
+    phone: '9823000000',
+    preferredLanguage: 'en',
+    currency: 'INR',
+    gstRegistered: true,
+    gstin: '27AABCS1429B1Z5',
+    logoUrl: '',
+    slug: 'sharma-kirana-pune',
+  },
+  products: [
+    {
+      id: 'prod_rice',
+      businessId: DEMO_BIZ_ID,
+      name: 'Basmati Rice',
+      aliases: ['chawal', 'tandul', 'rice', 'basmati', 'चावल', 'तांदूळ'],
+      category: 'Grains & Staples',
+      unit: 'kg',
+      purchasePrice: 68,
+      sellingPrice: 85,
+      openingStock: 60,
+      availableStock: 45,
+      minStockLevel: 15,
+      isActive: true,
+      updatedAt: daysAgoIso(0, 9),
+    },
+    {
+      id: 'prod_dal',
+      businessId: DEMO_BIZ_ID,
+      name: 'Toor Dal',
+      aliases: ['dal', 'toor dal', 'दाल', 'तूर डाळ'],
+      category: 'Grains & Staples',
+      unit: 'kg',
+      purchasePrice: 118,
+      sellingPrice: 145,
+      openingStock: 35,
+      availableStock: 24,
+      minStockLevel: 10,
+      isActive: true,
+      updatedAt: daysAgoIso(1, 14),
+    },
+    {
+      id: 'prod_oil',
+      businessId: DEMO_BIZ_ID,
+      name: 'Sunflower Cooking Oil',
+      aliases: ['oil', 'tel', 'तेल'],
+      category: 'Oils & Ghee',
+      unit: 'ltr',
+      purchasePrice: 122,
+      sellingPrice: 148,
+      openingStock: 20,
+      availableStock: 7,
+      minStockLevel: 12,
+      isActive: true,
+      updatedAt: daysAgoIso(0, 9),
+    },
+    {
+      id: 'prod_sugar',
+      businessId: DEMO_BIZ_ID,
+      name: 'Refined Sugar',
+      aliases: ['sugar', 'cheeni', 'sakhar', 'साखर', 'चीनी'],
+      category: 'Grains & Staples',
+      unit: 'kg',
+      purchasePrice: 38,
+      sellingPrice: 46,
+      openingStock: 50,
+      availableStock: 35,
+      minStockLevel: 15,
+      isActive: true,
+      updatedAt: daysAgoIso(2, 16),
+    },
+    {
+      id: 'prod_salt',
+      businessId: DEMO_BIZ_ID,
+      name: 'Tata Iodized Salt',
+      aliases: ['salt', 'namak', 'meeth', 'नमक', 'मीठ'],
+      category: 'Spices & Condiments',
+      unit: 'pkt',
+      purchasePrice: 21,
+      sellingPrice: 28,
+      openingStock: 25,
+      availableStock: 6,
+      minStockLevel: 10,
+      isActive: true,
+      updatedAt: daysAgoIso(0, 10),
+    },
+    {
+      id: 'prod_atta',
+      businessId: DEMO_BIZ_ID,
+      name: 'Chakki Fresh Atta',
+      aliases: ['atta', 'aata', 'wheat flour', 'आटा', 'पीठ'],
+      category: 'Grains & Staples',
+      unit: 'kg',
+      purchasePrice: 34,
+      sellingPrice: 44,
+      openingStock: 50,
+      availableStock: 38,
+      minStockLevel: 15,
+      isActive: true,
+      updatedAt: daysAgoIso(1, 12),
+    },
+    {
+      id: 'prod_tea',
+      businessId: DEMO_BIZ_ID,
+      name: 'Assam CTC Tea Powder',
+      aliases: ['tea', 'chai', 'chaha', 'चाय', 'चहा'],
+      category: 'Beverages',
+      unit: 'pkt',
+      purchasePrice: 105,
+      sellingPrice: 135,
+      openingStock: 25,
+      availableStock: 19,
+      minStockLevel: 8,
+      isActive: true,
+      updatedAt: daysAgoIso(2, 11),
+    },
+  ],
+  customers: [
+    {
+      id: 'cust_ramesh',
+      businessId: DEMO_BIZ_ID,
+      name: 'Ramesh Patil',
+      phone: '9823014512',
+      address: 'Lane 3, Kothrud, Pune',
+      notes: 'Monthly household ration customer',
+      totalCredit: 2450,
+      totalPaid: 1100,
+      totalAdjustments: 0,
+      outstandingBalance: 1350,
+      createdAt: daysAgoIso(10, 10),
+      updatedAt: daysAgoIso(1, 18),
+    },
+    {
+      id: 'cust_sunita',
+      businessId: DEMO_BIZ_ID,
+      name: 'Sunita Deshmukh',
+      phone: '9890452180',
+      address: 'Karve Nagar, Pune',
+      notes: 'Prefers WhatsApp payment reminders',
+      totalCredit: 1850,
+      totalPaid: 1000,
+      totalAdjustments: 0,
+      outstandingBalance: 850,
+      createdAt: daysAgoIso(8, 12),
+      updatedAt: daysAgoIso(2, 15),
+    },
+    {
+      id: 'cust_vikram',
+      businessId: DEMO_BIZ_ID,
+      name: 'Vikram Joshi',
+      phone: '9765223409',
+      address: 'Paud Road, Pune',
+      notes: '',
+      totalCredit: 920,
+      totalPaid: 0,
+      totalAdjustments: 0,
+      outstandingBalance: 920,
+      createdAt: daysAgoIso(3, 9),
+      updatedAt: daysAgoIso(0, 9),
+    },
+  ],
+  sales: [
+    {
+      id: 'sale_1',
+      businessId: DEMO_BIZ_ID,
+      customerId: null,
+      customerName: 'Walk-in Customer',
+      invoiceNumber: 'VV-2026-001',
+      saleDate: daysAgoDate(0),
+      grossAmount: 850,
+      discountAmount: 0,
+      taxAmount: 0,
+      netAmount: 850,
+      paidAmount: 850,
+      paymentMode: 'UPI',
+      status: 'completed',
+      source: 'voice',
+      voiceTranscript: '10 kilo basmati chawal 850 rupaye UPI pe becha',
+      notes: 'Morning retail billing',
+      createdAt: daysAgoIso(0, 9),
+      items: [
+        {
+          id: 'si_1',
+          saleId: 'sale_1',
+          productId: 'prod_rice',
+          productName: 'Basmati Rice',
+          quantity: 10,
+          returnedQuantity: 0,
+          unit: 'kg',
+          unitPrice: 85,
+          costPriceSnapshot: 68,
+          discountAmount: 0,
+          lineTotal: 850,
+        },
+      ],
+    },
+    {
+      id: 'sale_2',
+      businessId: DEMO_BIZ_ID,
+      customerId: 'cust_vikram',
+      customerName: 'Vikram Joshi',
+      invoiceNumber: 'VV-2026-002',
+      saleDate: daysAgoDate(0),
+      grossAmount: 920,
+      discountAmount: 0,
+      taxAmount: 0,
+      netAmount: 920,
+      paidAmount: 0,
+      paymentMode: 'Udhaar',
+      status: 'completed',
+      source: 'voice',
+      voiceTranscript: 'Vikram Joshi ko 4 litre tel aur 7 kilo atta 920 udhaar likho',
+      notes: 'Credit billing',
+      createdAt: daysAgoIso(0, 10),
+      items: [
+        {
+          id: 'si_2a',
+          saleId: 'sale_2',
+          productId: 'prod_oil',
+          productName: 'Sunflower Cooking Oil',
+          quantity: 4,
+          returnedQuantity: 0,
+          unit: 'ltr',
+          unitPrice: 148,
+          costPriceSnapshot: 122,
+          discountAmount: 0,
+          lineTotal: 592,
+        },
+        {
+          id: 'si_2b',
+          saleId: 'sale_2',
+          productId: 'prod_atta',
+          productName: 'Chakki Fresh Atta',
+          quantity: 7.45,
+          returnedQuantity: 0,
+          unit: 'kg',
+          unitPrice: 44,
+          costPriceSnapshot: 34,
+          discountAmount: 0,
+          lineTotal: 328,
+        },
+      ],
+    },
+    {
+      id: 'sale_3',
+      businessId: DEMO_BIZ_ID,
+      customerId: 'cust_ramesh',
+      customerName: 'Ramesh Patil',
+      invoiceNumber: 'VV-2026-003',
+      saleDate: daysAgoDate(1),
+      grossAmount: 800,
+      discountAmount: 0,
+      taxAmount: 0,
+      netAmount: 800,
+      paidAmount: 0,
+      paymentMode: 'Udhaar',
+      status: 'completed',
+      source: 'manual',
+      notes: 'Ration pack',
+      createdAt: daysAgoIso(1, 18),
+      items: [
+        {
+          id: 'si_3',
+          saleId: 'sale_3',
+          productId: 'prod_dal',
+          productName: 'Toor Dal',
+          quantity: 5,
+          returnedQuantity: 0,
+          unit: 'kg',
+          unitPrice: 145,
+          costPriceSnapshot: 118,
+          discountAmount: 0,
+          lineTotal: 725,
+        },
+        {
+          id: 'si_3b',
+          saleId: 'sale_3',
+          productId: 'prod_salt',
+          productName: 'Tata Iodized Salt',
+          quantity: 3,
+          returnedQuantity: 0,
+          unit: 'pkt',
+          unitPrice: 25,
+          costPriceSnapshot: 21,
+          discountAmount: 0,
+          lineTotal: 75,
+        },
+      ],
+    },
+    {
+      id: 'sale_4',
+      businessId: DEMO_BIZ_ID,
+      customerId: null,
+      customerName: 'Walk-in Customer',
+      invoiceNumber: 'VV-2026-004',
+      saleDate: daysAgoDate(2),
+      grossAmount: 2150,
+      discountAmount: 50,
+      taxAmount: 0,
+      netAmount: 2100,
+      paidAmount: 2100,
+      paymentMode: 'Cash',
+      status: 'completed',
+      source: 'manual',
+      notes: 'Weekend counter bulk sales',
+      createdAt: daysAgoIso(2, 19),
+      items: [
+        {
+          id: 'si_4a',
+          saleId: 'sale_4',
+          productId: 'prod_rice',
+          productName: 'Basmati Rice',
+          quantity: 15,
+          returnedQuantity: 0,
+          unit: 'kg',
+          unitPrice: 85,
+          costPriceSnapshot: 68,
+          discountAmount: 0,
+          lineTotal: 1275,
+        },
+        {
+          id: 'si_4b',
+          saleId: 'sale_4',
+          productId: 'prod_tea',
+          productName: 'Assam CTC Tea Powder',
+          quantity: 6,
+          returnedQuantity: 0,
+          unit: 'pkt',
+          unitPrice: 145.83,
+          costPriceSnapshot: 105,
+          discountAmount: 0,
+          lineTotal: 875,
+        },
+      ],
+    },
+  ],
+  expenses: [
+    {
+      id: 'exp_1',
+      businessId: DEMO_BIZ_ID,
+      title: 'Shop Helper Daily Wage',
+      category: 'Staff & Wages',
+      expenseDate: daysAgoDate(0),
+      amount: 450,
+      paymentMode: 'Cash',
+      notes: 'Morning helper shift',
+      source: 'voice',
+      status: 'active',
+      createdAt: daysAgoIso(0, 11),
+    },
+    {
+      id: 'exp_2',
+      businessId: DEMO_BIZ_ID,
+      title: 'MSEB Electricity Bill',
+      category: 'Utilities',
+      expenseDate: daysAgoDate(2),
+      amount: 1120,
+      paymentMode: 'UPI',
+      notes: 'Monthly meter bill',
+      source: 'voice',
+      status: 'active',
+      createdAt: daysAgoIso(2, 13),
+    },
+    {
+      id: 'exp_3',
+      businessId: DEMO_BIZ_ID,
+      title: 'Auto Tempo Transport Freight',
+      category: 'Transport & Delivery',
+      expenseDate: daysAgoDate(3),
+      amount: 380,
+      paymentMode: 'Cash',
+      notes: 'Wholesale market delivery',
+      source: 'manual',
+      status: 'active',
+      createdAt: daysAgoIso(3, 10),
+    },
+  ],
+  creditTransactions: [
+    {
+      id: 'ct_1',
+      businessId: DEMO_BIZ_ID,
+      customerId: 'cust_ramesh',
+      customerName: 'Ramesh Patil',
+      entryType: 'credit_given',
+      amount: 1650,
+      transactionDate: daysAgoDate(5),
+      note: 'Monthly ration credit',
+      source: 'manual',
+      createdAt: daysAgoIso(5, 17),
+    },
+    {
+      id: 'ct_2',
+      businessId: DEMO_BIZ_ID,
+      customerId: 'cust_ramesh',
+      customerName: 'Ramesh Patil',
+      saleId: 'sale_3',
+      entryType: 'credit_given',
+      amount: 800,
+      transactionDate: daysAgoDate(1),
+      note: 'Invoice VV-2026-003 (Udhaar)',
+      source: 'manual',
+      createdAt: daysAgoIso(1, 18),
+    },
+    {
+      id: 'ct_3',
+      businessId: DEMO_BIZ_ID,
+      customerId: 'cust_sunita',
+      customerName: 'Sunita Deshmukh',
+      entryType: 'credit_given',
+      amount: 1850,
+      transactionDate: daysAgoDate(4),
+      note: 'Festival grocery order',
+      source: 'manual',
+      createdAt: daysAgoIso(4, 16),
+    },
+    {
+      id: 'ct_4',
+      businessId: DEMO_BIZ_ID,
+      customerId: 'cust_vikram',
+      customerName: 'Vikram Joshi',
+      saleId: 'sale_2',
+      entryType: 'credit_given',
+      amount: 920,
+      transactionDate: daysAgoDate(0),
+      note: 'Invoice VV-2026-002 (Udhaar)',
+      source: 'voice',
+      createdAt: daysAgoIso(0, 10),
+    },
+  ],
+  payments: [
+    {
+      id: 'pay_1',
+      businessId: DEMO_BIZ_ID,
+      saleId: 'sale_1',
+      invoiceNumber: 'VV-2026-001',
+      paymentDirection: 'incoming',
+      amount: 850,
+      paymentMode: 'UPI',
+      paymentDate: daysAgoDate(0),
+      referenceNumber: 'UPI-40291827',
+      note: 'Invoice VV-2026-001 UPI settlement',
+      source: 'voice',
+      createdAt: daysAgoIso(0, 9),
+    },
+    {
+      id: 'pay_2',
+      businessId: DEMO_BIZ_ID,
+      customerId: 'cust_ramesh',
+      customerName: 'Ramesh Patil',
+      paymentDirection: 'incoming',
+      amount: 1100,
+      paymentMode: 'UPI',
+      paymentDate: daysAgoDate(3),
+      referenceNumber: 'UPI-39811201',
+      note: 'Udhaar partial repayment',
+      source: 'voice',
+      createdAt: daysAgoIso(3, 12),
+    },
+    {
+      id: 'pay_3',
+      businessId: DEMO_BIZ_ID,
+      saleId: 'sale_4',
+      invoiceNumber: 'VV-2026-004',
+      paymentDirection: 'incoming',
+      amount: 2100,
+      paymentMode: 'Cash',
+      paymentDate: daysAgoDate(2),
+      referenceNumber: '',
+      note: 'Invoice VV-2026-004 Cash counter',
+      source: 'manual',
+      createdAt: daysAgoIso(2, 19),
+    },
+    {
+      id: 'pay_4',
+      businessId: DEMO_BIZ_ID,
+      customerId: 'cust_sunita',
+      customerName: 'Sunita Deshmukh',
+      paymentDirection: 'incoming',
+      amount: 1000,
+      paymentMode: 'Cash',
+      paymentDate: daysAgoDate(2),
+      referenceNumber: '',
+      note: 'Cash deposit against Udhaar',
+      source: 'manual',
+      createdAt: daysAgoIso(2, 15),
+    },
+  ],
+  salesReturns: [],
+  stockMovements: [
+    {
+      id: 'sm_1',
+      businessId: DEMO_BIZ_ID,
+      productId: 'prod_rice',
+      productName: 'Basmati Rice',
+      movementType: 'sale',
+      quantityDelta: -10,
+      balanceAfter: 45,
+      referenceType: 'sale',
+      referenceId: 'sale_1',
+      note: 'Invoice VV-2026-001',
+      createdAt: daysAgoIso(0, 9),
+    },
+    {
+      id: 'sm_2',
+      businessId: DEMO_BIZ_ID,
+      productId: 'prod_oil',
+      productName: 'Sunflower Cooking Oil',
+      movementType: 'sale',
+      quantityDelta: -4,
+      balanceAfter: 7,
+      referenceType: 'sale',
+      referenceId: 'sale_2',
+      note: 'Invoice VV-2026-002',
+      createdAt: daysAgoIso(0, 10),
+    },
+    {
+      id: 'sm_3',
+      businessId: DEMO_BIZ_ID,
+      productId: 'prod_salt',
+      productName: 'Tata Iodized Salt',
+      movementType: 'sale',
+      quantityDelta: -3,
+      balanceAfter: 6,
+      referenceType: 'sale',
+      referenceId: 'sale_3',
+      note: 'Invoice VV-2026-003',
+      createdAt: daysAgoIso(1, 18),
+    },
+  ],
+  reminders: [
+    {
+      id: 'rem_1',
+      businessId: DEMO_BIZ_ID,
+      title: 'Follow up with Ramesh Patil for ₹1,350 pending Udhaar',
+      category: 'Payment',
+      dueDate: daysAgoDate(-1),
+      dueTime: '11:00',
+      customerId: 'cust_ramesh',
+      isCompleted: false,
+      source: 'manual',
+      createdAt: daysAgoIso(1, 10),
+    },
+    {
+      id: 'rem_2',
+      businessId: DEMO_BIZ_ID,
+      title: 'Reorder Sunflower Cooking Oil (15 ltr) from Market Yard',
+      category: 'Stock',
+      dueDate: daysAgoDate(0),
+      dueTime: '16:00',
+      isCompleted: false,
+      source: 'voice',
+      createdAt: daysAgoIso(0, 8),
+    },
+  ],
+  businessCard: {
+    id: 'card_demo',
+    businessId: DEMO_BIZ_ID,
+    templateId: 'golden-3d',
+    primaryColor: '#EA580C',
+    accentColor: '#F59E0B',
+    tagline: 'Fresh Daily Groceries, Grains & Home Delivery in Kothrud',
+    description: 'Serving neighbourhood families since 2014 with clean grains, cold-pressed oils, dairy, and quick UPI or monthly khata billing.',
+    openingHours: '7:30 AM – 10:00 PM (Open All Days)',
+    address: 'Shop 14, Laxmi Market Road, Kothrud, Pune 411038',
+    contactNumber: '+91 98230 00000',
+    websiteUrl: '',
+    categories: ['Grains & Staples', 'Oils & Ghee', 'Dairy & Beverages', 'Home Delivery'],
+    isPublished: true,
+    publicSlug: 'sharma-kirana-pune',
+  },
+  feedbackRequests: [],
+  issueReports: [],
+  auditLogs: [
+    {
+      id: 'aud_1',
+      businessId: DEMO_BIZ_ID,
+      entityType: 'sale',
+      entityId: 'sale_1',
+      action: 'sale.created',
+      afterData: { invoiceNumber: 'VV-2026-001', netAmount: 850, paymentMode: 'UPI' },
+      createdAt: daysAgoIso(0, 9),
+    },
+  ],
+};
+
+const demoUndoSnapshots = new Map<string, DemoRawState>();
+
+export function createDemoUndoSnapshot(): string {
+  const token = makeId('undo');
+  demoUndoSnapshots.set(token, JSON.parse(JSON.stringify(demoState)) as DemoRawState);
+  if (demoUndoSnapshots.size > 15) {
+    const oldest = demoUndoSnapshots.keys().next().value;
+    if (oldest) demoUndoSnapshots.delete(oldest);
+  }
+  return token;
+}
+
+export function restoreDemoUndoSnapshot(token: string): boolean {
+  const snap = demoUndoSnapshots.get(token);
+  if (!snap) return false;
+  demoState.business = snap.business;
+  demoState.customers = snap.customers;
+  demoState.products = snap.products;
+  demoState.sales = snap.sales;
+  demoState.expenses = snap.expenses;
+  demoState.creditTransactions = snap.creditTransactions;
+  demoState.payments = snap.payments;
+  demoState.salesReturns = snap.salesReturns;
+  demoState.stockMovements = snap.stockMovements;
+  demoState.reminders = snap.reminders;
+  demoState.businessCard = snap.businessCard;
+  demoState.feedbackRequests = snap.feedbackRequests;
+  demoState.issueReports = snap.issueReports;
+  demoState.auditLogs = snap.auditLogs;
+  demoUndoSnapshots.delete(token);
+  return true;
+}
+
+function buildSnapshotFromRaw(mode: 'supabase' | 'demo', raw: DemoRawState): BusinessWorkspaceSnapshot {
+  const today = daysAgoDate(0);
+  const pnl = computeProfitAndLossFromRecords(raw.sales, raw.expenses, raw.salesReturns, raw.products);
+
+  let todaySales = 0;
+  let todayExpenses = 0;
+  let cashCollected = 0;
+  let upiCollected = 0;
+  let creditIssued = 0;
+
+  for (const s of raw.sales) {
+    if (s.status === 'cancelled') continue;
+    if (s.saleDate === today) {
+      todaySales += s.netAmount;
+      if (s.paymentMode === 'Cash') cashCollected += s.paidAmount;
+      else if (s.paymentMode === 'UPI') upiCollected += s.paidAmount;
+      else if (s.paymentMode === 'Udhaar') creditIssued += Math.max(0, s.netAmount - s.paidAmount);
+      else {
+        cashCollected += s.paidAmount;
+        creditIssued += Math.max(0, s.netAmount - s.paidAmount);
+      }
+    }
+  }
+  for (const e of raw.expenses) {
+    if (e.status === 'active' && e.expenseDate === today) {
+      todayExpenses += e.amount;
+    }
+  }
+
+  const pendingUdhaarTotal = roundCurrency(
+    raw.customers.reduce((acc, c) => acc + c.outstandingBalance, 0)
+  );
+  const lowStockProducts = raw.products.filter((p) => p.isActive && p.availableStock <= p.minStockLevel);
+
+  const accountingIssues = detectAccountingIssues({
+    sales: raw.sales,
+    expenses: raw.expenses,
+    customers: raw.customers,
+    products: raw.products,
+    payments: raw.payments,
+    stockMovements: raw.stockMovements,
+  });
+
+  const healthScore = computeBusinessHealthScore({
+    pnl,
+    sales: raw.sales,
+    payments: raw.payments,
+    customers: raw.customers,
+    products: raw.products,
+    accountingIssues,
+  });
+
+  const cashFlowForecast = computeCashFlowForecast({
+    payments: raw.payments,
+    expenses: raw.expenses,
+    customers: raw.customers,
+  });
+
+  const stockPredictions = computeStockPredictions({
+    products: raw.products,
+    sales: raw.sales,
+  });
+
+  return {
+    mode,
+    business: raw.business,
+    customers: raw.customers,
+    products: raw.products,
+    sales: raw.sales,
+    expenses: raw.expenses,
+    creditTransactions: raw.creditTransactions,
+    payments: raw.payments,
+    salesReturns: raw.salesReturns,
+    stockMovements: raw.stockMovements,
+    reminders: raw.reminders,
+    businessCard: raw.businessCard,
+    feedbackRequests: raw.feedbackRequests,
+    issueReports: raw.issueReports,
+    auditLogs: raw.auditLogs,
+    pnl,
+    todayMetrics: {
+      sales: roundCurrency(todaySales),
+      expenses: roundCurrency(todayExpenses),
+      profit: roundCurrency(todaySales - todayExpenses),
+      cashCollected: roundCurrency(cashCollected),
+      upiCollected: roundCurrency(upiCollected),
+      creditIssued: roundCurrency(creditIssued),
+    },
+    pendingUdhaarTotal,
+    lowStockProducts,
+    healthScore,
+    cashFlowForecast,
+    stockPredictions,
+    accountingIssues,
+  };
+}
+
+export { buildSnapshotFromRaw };
+
+export function getDemoWorkspaceSnapshot(): BusinessWorkspaceSnapshot {
+  return buildSnapshotFromRaw('demo', demoState);
+}
+
+export function getDemoPublicStorefront(slug: string) {
+  if (!demoState.businessCard.isPublished) return null;
+  if (demoState.businessCard.publicSlug !== slug && demoState.business.slug !== slug) return null;
+  return {
+    business: {
+      name: demoState.business.name,
+      businessType: demoState.business.businessType,
+      location: demoState.business.location,
+      phone: demoState.business.phone,
+      address: demoState.business.address,
+      slug: demoState.business.slug,
+    },
+    card: demoState.businessCard,
+    products: demoState.products
+      .filter((p) => p.isActive)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        category: p.category,
+        unit: p.unit,
+        sellingPrice: p.sellingPrice,
+        inStock: p.availableStock > 0,
+      })),
+  };
+}
+
+export function demoFindProduct(queryName?: string): ProductRecord | undefined {
+  if (!queryName) return undefined;
+  const q = queryName.trim().toLowerCase();
+  if (!q) return undefined;
+  return demoState.products.find(
+    (p) =>
+      p.name.toLowerCase() === q ||
+      p.name.toLowerCase().includes(q) ||
+      q.includes(p.name.toLowerCase()) ||
+      p.aliases.some((a) => a.toLowerCase() === q || q.includes(a.toLowerCase()))
+  );
+}
+
+export function demoFindOrCreateCustomer(name: string, phone = ''): CustomerRecord {
+  const clean = name.trim();
+  const q = clean.toLowerCase();
+  let cust = demoState.customers.find(
+    (c) => c.name.toLowerCase() === q || c.name.toLowerCase().includes(q) || q.includes(c.name.toLowerCase())
+  );
+  if (!cust) {
+    const now = new Date().toISOString();
+    cust = {
+      id: makeId('cust'),
+      businessId: DEMO_BIZ_ID,
+      name: clean,
+      phone: phone.trim(),
+      address: '',
+      notes: '',
+      totalCredit: 0,
+      totalPaid: 0,
+      totalAdjustments: 0,
+      outstandingBalance: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    demoState.customers.unshift(cust);
+  }
+  return cust;
+}
+
+export function demoUpdateBusiness(patch: Partial<BusinessProfile>) {
+  if (patch.name?.trim()) demoState.business.name = patch.name.trim();
+  if (patch.ownerName?.trim()) demoState.business.ownerName = patch.ownerName.trim();
+  if (patch.businessType?.trim()) demoState.business.businessType = patch.businessType.trim();
+  if (patch.location !== undefined) demoState.business.location = patch.location.trim();
+  if (patch.address !== undefined) demoState.business.address = patch.address.trim();
+  if (patch.phone !== undefined) demoState.business.phone = patch.phone.trim();
+  if (patch.preferredLanguage) demoState.business.preferredLanguage = patch.preferredLanguage;
+  if (typeof patch.gstRegistered === 'boolean') demoState.business.gstRegistered = patch.gstRegistered;
+  if (patch.gstin !== undefined) demoState.business.gstin = patch.gstin.trim();
+  if (patch.logoUrl !== undefined) demoState.business.logoUrl = patch.logoUrl;
+  return getDemoWorkspaceSnapshot();
+}
+
+export interface CreateSaleInput {
+  customerId?: string;
+  customerName?: string;
+  saleDate?: string;
+  discountAmount?: number;
+  taxAmount?: number;
+  paidAmount?: number;
+  paymentMode: PaymentMode;
+  source?: 'voice' | 'manual';
+  voiceTranscript?: string;
+  notes?: string;
+  items: {
+    productId?: string;
+    productName: string;
+    quantity: number;
+    unit?: string;
+    unitPrice: number;
+    discountAmount?: number;
+  }[];
+}
+
+export function demoCreateSale(input: CreateSaleInput) {
+  const now = new Date().toISOString();
+  const saleDate = input.saleDate || now.slice(0, 10);
+  const saleId = makeId('sale');
+  const invoiceNumber = `VV-${new Date().getFullYear()}-${String(demoState.sales.length + 1).padStart(3, '0')}`;
+
+  let customer: CustomerRecord | undefined;
+  if (input.customerId) {
+    customer = demoState.customers.find((c) => c.id === input.customerId);
+  } else if (input.customerName?.trim()) {
+    customer = demoFindOrCreateCustomer(input.customerName.trim());
+  }
+
+  const saleItems: SaleItemRecord[] = input.items.map((it) => {
+    const matchedProd =
+      (it.productId ? demoState.products.find((p) => p.id === it.productId) : undefined) ||
+      demoFindProduct(it.productName);
+    const qty = roundQty(Number(it.quantity));
+    const unitPrice = roundCurrency(Number(it.unitPrice));
+    const itemDiscount = roundCurrency(Number(it.discountAmount || 0));
+    const lineTotal = calculateLineTotal({ quantity: qty, unitPrice, discountAmount: itemDiscount });
+
+    if (matchedProd) {
+      const nextStock = Math.max(0, roundQty(matchedProd.availableStock - qty));
+      const delta = roundQty(nextStock - matchedProd.availableStock);
+      matchedProd.availableStock = nextStock;
+      matchedProd.updatedAt = now;
+      demoState.stockMovements.unshift({
+        id: makeId('sm'),
+        businessId: DEMO_BIZ_ID,
+        productId: matchedProd.id,
+        productName: matchedProd.name,
+        movementType: 'sale',
+        quantityDelta: delta,
+        balanceAfter: nextStock,
+        referenceType: 'sale',
+        referenceId: saleId,
+        note: `Invoice ${invoiceNumber}`,
+        createdAt: now,
+      });
+    }
+
+    return {
+      id: makeId('si'),
+      saleId,
+      productId: matchedProd?.id || null,
+      productName: matchedProd?.name || it.productName.trim(),
+      quantity: qty,
+      returnedQuantity: 0,
+      unit: matchedProd?.unit || it.unit || 'pcs',
+      unitPrice,
+      costPriceSnapshot: matchedProd?.purchasePrice || 0,
+      discountAmount: itemDiscount,
+      lineTotal,
+    };
+  });
+
+  const grossAmount = roundCurrency(saleItems.reduce((s, x) => s + x.lineTotal, 0));
+  const discountAmount = roundCurrency(Number(input.discountAmount || 0));
+  const taxAmount = roundCurrency(Number(input.taxAmount || 0));
+  const netAmount = roundCurrency(Math.max(0, grossAmount - discountAmount + taxAmount));
+  const paidAmount =
+    input.paymentMode === 'Udhaar'
+      ? roundCurrency(Number(input.paidAmount || 0))
+      : input.paymentMode === 'Mixed'
+        ? roundCurrency(Math.min(netAmount, Number(input.paidAmount || 0)))
+        : netAmount;
+
+  const sale: SaleRecord = {
+    id: saleId,
+    businessId: DEMO_BIZ_ID,
+    customerId: customer?.id || null,
+    customerName: customer?.name || input.customerName?.trim() || 'Walk-in Customer',
+    invoiceNumber,
+    saleDate,
+    grossAmount,
+    discountAmount,
+    taxAmount,
+    netAmount,
+    paidAmount,
+    paymentMode: input.paymentMode,
+    status: 'completed',
+    source: input.source || 'manual',
+    voiceTranscript: input.voiceTranscript,
+    notes: input.notes || '',
+    items: saleItems,
+    createdAt: now,
+  };
+
+  demoState.sales.unshift(sale);
+
+  if (paidAmount > 0 && input.paymentMode !== 'Udhaar') {
+    demoState.payments.unshift({
+      id: makeId('pay'),
+      businessId: DEMO_BIZ_ID,
+      customerId: customer?.id || null,
+      customerName: customer?.name,
+      saleId,
+      invoiceNumber,
+      paymentDirection: 'incoming',
+      amount: paidAmount,
+      paymentMode: input.paymentMode === 'UPI' ? 'UPI' : 'Cash',
+      paymentDate: saleDate,
+      referenceNumber: '',
+      note: `Payment for ${invoiceNumber}`,
+      source: input.source || 'manual',
+      createdAt: now,
+    });
+  }
+
+  const creditDue = roundCurrency(Math.max(0, netAmount - paidAmount));
+  if (creditDue > 0 && customer) {
+    customer.totalCredit = roundCurrency(customer.totalCredit + creditDue);
+    customer.outstandingBalance = calculateOutstandingCredit({
+      creditGiven: customer.totalCredit,
+      paymentsReceived: customer.totalPaid,
+      validAdjustments: customer.totalAdjustments,
+    });
+    customer.updatedAt = now;
+
+    demoState.creditTransactions.unshift({
+      id: makeId('ct'),
+      businessId: DEMO_BIZ_ID,
+      customerId: customer.id,
+      customerName: customer.name,
+      saleId,
+      entryType: 'credit_given',
+      amount: creditDue,
+      transactionDate: saleDate,
+      note: `Invoice ${invoiceNumber} (${input.paymentMode})`,
+      source: input.source || 'manual',
+      createdAt: now,
+    });
+  }
+
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: 'sale',
+    entityId: saleId,
+    action: 'sale.created',
+    afterData: { invoiceNumber, netAmount, paymentMode: input.paymentMode },
+    createdAt: now,
+  });
+
+  return { sale, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoCancelSale(saleId: string) {
+  const sale = demoState.sales.find((s) => s.id === saleId);
+  if (!sale || sale.status === 'cancelled') return null;
+  const now = new Date().toISOString();
+  sale.status = 'cancelled';
+
+  for (const item of sale.items) {
+    if (item.productId) {
+      const prod = demoState.products.find((p) => p.id === item.productId);
+      const restoreQty = Math.max(0, roundQty(item.quantity - item.returnedQuantity));
+      if (prod && restoreQty > 0) {
+        prod.availableStock = roundQty(prod.availableStock + restoreQty);
+        prod.updatedAt = now;
+        demoState.stockMovements.unshift({
+          id: makeId('sm'),
+          businessId: DEMO_BIZ_ID,
+          productId: prod.id,
+          productName: prod.name,
+          movementType: 'adjustment',
+          quantityDelta: restoreQty,
+          balanceAfter: prod.availableStock,
+          referenceType: 'sale_cancelled',
+          referenceId: sale.id,
+          note: `Cancelled ${sale.invoiceNumber}`,
+          createdAt: now,
+        });
+      }
+    }
+  }
+
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: 'sale',
+    entityId: sale.id,
+    action: 'sale.cancelled',
+    beforeData: { status: 'completed', netAmount: sale.netAmount },
+    afterData: { status: 'cancelled' },
+    createdAt: now,
+  });
+
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoRecordSalesReturn(input: {
+  saleId: string;
+  saleItemId: string;
+  returnedQuantity: number;
+  refundMode: 'Cash' | 'UPI' | 'CreditAdjustment';
+  reason: string;
+}) {
+  const sale = demoState.sales.find((s) => s.id === input.saleId);
+  if (!sale) throw new Error('Sale invoice not found.');
+  if (sale.status === 'cancelled') throw new Error('Cannot return items from a cancelled invoice.');
+
+  const item = sale.items.find((i) => i.id === input.saleItemId);
+  if (!item) throw new Error('Invoice line item not found.');
+
+  const remainingQty = roundQty(item.quantity - item.returnedQuantity);
+  if (input.returnedQuantity <= 0 || input.returnedQuantity > remainingQty) {
+    throw new Error(`Return quantity must be between 0.001 and ${remainingQty} ${item.unit}.`);
+  }
+
+  const now = new Date().toISOString();
+  const returnDate = now.slice(0, 10);
+  const perUnitNet = item.lineTotal / item.quantity;
+  const returnAmount = roundCurrency(perUnitNet * input.returnedQuantity);
+
+  item.returnedQuantity = roundQty(item.returnedQuantity + input.returnedQuantity);
+  const allReturned = sale.items.every((it) => it.returnedQuantity >= it.quantity - 0.0001);
+  if (allReturned) {
+    sale.status = 'returned';
+  }
+
+  if (item.productId) {
+    const prod = demoState.products.find((p) => p.id === item.productId);
+    if (prod) {
+      prod.availableStock = roundQty(prod.availableStock + input.returnedQuantity);
+      prod.updatedAt = now;
+      demoState.stockMovements.unshift({
+        id: makeId('sm'),
+        businessId: DEMO_BIZ_ID,
+        productId: prod.id,
+        productName: prod.name,
+        movementType: 'sales_return',
+        quantityDelta: input.returnedQuantity,
+        balanceAfter: prod.availableStock,
+        referenceType: 'sales_return',
+        referenceId: sale.id,
+        note: `Return from ${sale.invoiceNumber}: ${input.reason || 'Customer return'}`,
+        createdAt: now,
+      });
+    }
+  }
+
+  if (input.refundMode === 'CreditAdjustment' && sale.customerId) {
+    const cust = demoState.customers.find((c) => c.id === sale.customerId);
+    if (cust) {
+      cust.totalAdjustments = roundCurrency(cust.totalAdjustments + returnAmount);
+      cust.outstandingBalance = calculateOutstandingCredit({
+        creditGiven: cust.totalCredit,
+        paymentsReceived: cust.totalPaid,
+        validAdjustments: cust.totalAdjustments,
+      });
+      cust.updatedAt = now;
+      demoState.creditTransactions.unshift({
+        id: makeId('ct'),
+        businessId: DEMO_BIZ_ID,
+        customerId: cust.id,
+        customerName: cust.name,
+        saleId: sale.id,
+        entryType: 'adjustment',
+        amount: returnAmount,
+        transactionDate: returnDate,
+        note: `Sales return adjustment (${sale.invoiceNumber})`,
+        source: 'manual',
+        createdAt: now,
+      });
+    }
+  } else if (returnAmount > 0) {
+    demoState.payments.unshift({
+      id: makeId('pay'),
+      businessId: DEMO_BIZ_ID,
+      customerId: sale.customerId || null,
+      customerName: sale.customerName,
+      saleId: sale.id,
+      invoiceNumber: sale.invoiceNumber,
+      paymentDirection: 'outgoing_refund',
+      amount: returnAmount,
+      paymentMode: input.refundMode === 'UPI' ? 'UPI' : 'Cash',
+      paymentDate: returnDate,
+      referenceNumber: '',
+      note: `Refund for return on ${sale.invoiceNumber}`,
+      source: 'manual',
+      createdAt: now,
+    });
+  }
+
+  const retRecord: SalesReturnRecord = {
+    id: makeId('ret'),
+    businessId: DEMO_BIZ_ID,
+    saleId: sale.id,
+    invoiceNumber: sale.invoiceNumber,
+    saleItemId: item.id,
+    productId: item.productId || null,
+    productName: item.productName,
+    customerId: sale.customerId || null,
+    returnedQuantity: input.returnedQuantity,
+    returnAmount,
+    refundMode: input.refundMode,
+    reason: input.reason || '',
+    returnDate,
+    createdAt: now,
+  };
+  demoState.salesReturns.unshift(retRecord);
+
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: 'sales_return',
+    entityId: retRecord.id,
+    action: 'sales_return.recorded',
+    afterData: retRecord,
+    createdAt: now,
+  });
+
+  return { salesReturn: retRecord, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoCreateExpense(input: {
+  title: string;
+  category: string;
+  amount: number;
+  paymentMode: 'Cash' | 'UPI' | 'Bank';
+  expenseDate?: string;
+  notes?: string;
+  source?: 'voice' | 'manual';
+}) {
+  const now = new Date().toISOString();
+  const expense: ExpenseRecord = {
+    id: makeId('exp'),
+    businessId: DEMO_BIZ_ID,
+    title: input.title.trim(),
+    category: input.category?.trim() || 'Operating Expense',
+    expenseDate: input.expenseDate || now.slice(0, 10),
+    amount: roundCurrency(Number(input.amount)),
+    paymentMode: input.paymentMode || 'Cash',
+    notes: input.notes || '',
+    source: input.source || 'manual',
+    status: 'active',
+    createdAt: now,
+  };
+  demoState.expenses.unshift(expense);
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: 'expense',
+    entityId: expense.id,
+    action: 'expense.created',
+    afterData: expense,
+    createdAt: now,
+  });
+  return { expense, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoDeleteExpense(id: string) {
+  const exp = demoState.expenses.find((e) => e.id === id);
+  if (!exp) return null;
+  exp.status = 'cancelled';
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: 'expense',
+    entityId: exp.id,
+    action: 'expense.cancelled',
+    afterData: { title: exp.title, amount: exp.amount },
+    createdAt: new Date().toISOString(),
+  });
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoUpsertCustomer(input: {
+  id?: string;
+  name: string;
+  phone?: string;
+  address?: string;
+  notes?: string;
+}) {
+  const now = new Date().toISOString();
+  const existing = input.id ? demoState.customers.find((c) => c.id === input.id) : undefined;
+  if (existing) {
+    existing.name = input.name.trim();
+    if (input.phone !== undefined) existing.phone = input.phone.trim();
+    if (input.address !== undefined) existing.address = input.address.trim();
+    if (input.notes !== undefined) existing.notes = input.notes.trim();
+    existing.updatedAt = now;
+    return { customer: existing, snapshot: getDemoWorkspaceSnapshot() };
+  }
+  const customer: CustomerRecord = {
+    id: makeId('cust'),
+    businessId: DEMO_BIZ_ID,
+    name: input.name.trim(),
+    phone: input.phone?.trim() || '',
+    address: input.address?.trim() || '',
+    notes: input.notes?.trim() || '',
+    totalCredit: 0,
+    totalPaid: 0,
+    totalAdjustments: 0,
+    outstandingBalance: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  demoState.customers.unshift(customer);
+  return { customer, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoRecordCredit(input: {
+  customerId?: string;
+  customerName: string;
+  phone?: string;
+  entryType?: 'credit_given' | 'adjustment';
+  amount: number;
+  note?: string;
+  source?: 'voice' | 'manual';
+  createSale?: boolean;
+}) {
+  const cust = input.customerId
+    ? demoState.customers.find((c) => c.id === input.customerId) || demoFindOrCreateCustomer(input.customerName, input.phone)
+    : demoFindOrCreateCustomer(input.customerName, input.phone);
+  const now = new Date().toISOString();
+  const amount = roundCurrency(Number(input.amount));
+  const entryType = input.entryType === 'adjustment' ? 'adjustment' : 'credit_given';
+
+  if (entryType === 'credit_given' && input.createSale) {
+    return demoCreateSale({
+      customerId: cust.id,
+      customerName: cust.name,
+      paymentMode: 'Udhaar',
+      source: input.source || 'manual',
+      notes: input.note || 'Customer Udhaar sale',
+      items: [
+        {
+          productName: input.note?.trim() || 'Credit Goods',
+          quantity: 1,
+          unit: 'order',
+          unitPrice: amount,
+        },
+      ],
+    });
+  }
+
+  if (entryType === 'credit_given') {
+    cust.totalCredit = roundCurrency(cust.totalCredit + amount);
+  } else {
+    cust.totalAdjustments = roundCurrency(cust.totalAdjustments + amount);
+  }
+  cust.outstandingBalance = calculateOutstandingCredit({
+    creditGiven: cust.totalCredit,
+    paymentsReceived: cust.totalPaid,
+    validAdjustments: cust.totalAdjustments,
+  });
+  cust.updatedAt = now;
+
+  demoState.creditTransactions.unshift({
+    id: makeId('ct'),
+    businessId: DEMO_BIZ_ID,
+    customerId: cust.id,
+    customerName: cust.name,
+    entryType,
+    amount,
+    transactionDate: now.slice(0, 10),
+    note: input.note || (entryType === 'credit_given' ? 'Udhaar given' : 'Credit adjustment'),
+    source: input.source || 'manual',
+    createdAt: now,
+  });
+
+  return { customer: cust, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoRecordPayment(input: {
+  customerId?: string;
+  customerName?: string;
+  saleId?: string;
+  amount: number;
+  paymentMode: 'Cash' | 'UPI' | 'Bank';
+  paymentDate?: string;
+  referenceNumber?: string;
+  note?: string;
+  source?: 'voice' | 'manual';
+}) {
+  const now = new Date().toISOString();
+  const amount = roundCurrency(Number(input.amount));
+  const cust = input.customerId
+    ? demoState.customers.find((c) => c.id === input.customerId)
+    : input.customerName?.trim()
+      ? demoFindOrCreateCustomer(input.customerName.trim())
+      : undefined;
+
+  if (cust) {
+    cust.totalPaid = roundCurrency(cust.totalPaid + amount);
+    cust.outstandingBalance = calculateOutstandingCredit({
+      creditGiven: cust.totalCredit,
+      paymentsReceived: cust.totalPaid,
+      validAdjustments: cust.totalAdjustments,
+    });
+    cust.updatedAt = now;
+  }
+
+  const payment: PaymentRecord = {
+    id: makeId('pay'),
+    businessId: DEMO_BIZ_ID,
+    customerId: cust?.id || null,
+    customerName: cust?.name || input.customerName,
+    saleId: input.saleId || null,
+    paymentDirection: 'incoming',
+    amount,
+    paymentMode: input.paymentMode || 'Cash',
+    paymentDate: input.paymentDate || now.slice(0, 10),
+    referenceNumber: input.referenceNumber || '',
+    note: input.note || 'Payment received',
+    source: input.source || 'manual',
+    createdAt: now,
+  };
+
+  demoState.payments.unshift(payment);
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: 'payment',
+    entityId: payment.id,
+    action: 'payment.recorded',
+    afterData: payment,
+    createdAt: now,
+  });
+
+  return { payment, customer: cust, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoUpsertProduct(input: {
+  id?: string;
+  name: string;
+  category?: string;
+  unit?: string;
+  purchasePrice?: number;
+  sellingPrice?: number;
+  availableStock: number;
+  minStockLevel?: number;
+  mode?: 'set' | 'add' | 'subtract';
+}) {
+  const now = new Date().toISOString();
+  const existing =
+    (input.id ? demoState.products.find((p) => p.id === input.id) : undefined) || demoFindProduct(input.name);
+
+  if (existing) {
+    const prevStock = existing.availableStock;
+    const nextStock =
+      input.mode === 'add'
+        ? roundQty(prevStock + input.availableStock)
+        : input.mode === 'subtract'
+          ? Math.max(0, roundQty(prevStock - input.availableStock))
+          : Math.max(0, roundQty(input.availableStock));
+    existing.availableStock = nextStock;
+    if (input.name.trim()) existing.name = input.name.trim();
+    if (input.category?.trim()) existing.category = input.category.trim();
+    if (input.unit?.trim()) existing.unit = input.unit.trim();
+    if (input.purchasePrice !== undefined) existing.purchasePrice = roundCurrency(input.purchasePrice);
+    if (input.sellingPrice !== undefined) existing.sellingPrice = roundCurrency(input.sellingPrice);
+    if (input.minStockLevel !== undefined) existing.minStockLevel = roundQty(input.minStockLevel);
+    existing.updatedAt = now;
+
+    const delta = roundQty(nextStock - prevStock);
+    if (delta !== 0) {
+      demoState.stockMovements.unshift({
+        id: makeId('sm'),
+        businessId: DEMO_BIZ_ID,
+        productId: existing.id,
+        productName: existing.name,
+        movementType: delta > 0 ? 'purchase' : 'adjustment',
+        quantityDelta: delta,
+        balanceAfter: nextStock,
+        note: 'Manual stock update',
+        createdAt: now,
+      });
+    }
+    return { product: existing, snapshot: getDemoWorkspaceSnapshot() };
+  }
+
+  const stock = Math.max(0, roundQty(input.availableStock));
+  const created: ProductRecord = {
+    id: makeId('prod'),
+    businessId: DEMO_BIZ_ID,
+    name: input.name.trim(),
+    aliases: [input.name.trim().toLowerCase()],
+    category: input.category?.trim() || 'General Groceries',
+    unit: input.unit?.trim() || 'pcs',
+    purchasePrice: roundCurrency(input.purchasePrice ?? 0),
+    sellingPrice: roundCurrency(input.sellingPrice ?? 0),
+    openingStock: stock,
+    availableStock: stock,
+    minStockLevel: roundQty(input.minStockLevel ?? 5),
+    isActive: true,
+    updatedAt: now,
+  };
+  demoState.products.unshift(created);
+  demoState.stockMovements.unshift({
+    id: makeId('sm'),
+    businessId: DEMO_BIZ_ID,
+    productId: created.id,
+    productName: created.name,
+    movementType: 'opening',
+    quantityDelta: stock,
+    balanceAfter: stock,
+    note: 'Opening stock',
+    createdAt: now,
+  });
+  return { product: created, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoAdjustStock(productId: string, delta: number, note = 'Quick adjustment') {
+  const prod = demoState.products.find((p) => p.id === productId);
+  if (!prod) return null;
+  const now = new Date().toISOString();
+  const next = Math.max(0, roundQty(prod.availableStock + delta));
+  const actualDelta = roundQty(next - prod.availableStock);
+  prod.availableStock = next;
+  prod.updatedAt = now;
+
+  demoState.stockMovements.unshift({
+    id: makeId('sm'),
+    businessId: DEMO_BIZ_ID,
+    productId: prod.id,
+    productName: prod.name,
+    movementType: actualDelta >= 0 ? 'purchase' : 'adjustment',
+    quantityDelta: actualDelta,
+    balanceAfter: next,
+    note,
+    createdAt: now,
+  });
+
+  return { product: prod, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoDeleteProduct(productId: string) {
+  const idx = demoState.products.findIndex((p) => p.id === productId);
+  if (idx === -1) return null;
+  demoState.products.splice(idx, 1);
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoApplyAccountingFix(issueId: string) {
+  const snap = getDemoWorkspaceSnapshot();
+  const issue: AccountingIssue | undefined = snap.accountingIssues.find((i) => i.id === issueId);
+  if (!issue || !issue.canAutoFix) {
+    throw new Error('This accounting issue requires manual inspection and cannot be auto-fixed.');
+  }
+  const now = new Date().toISOString();
+  if (issue.issueType === 'incorrect_total') {
+    const sale = demoState.sales.find((s) => s.id === issue.entityId);
+    if (sale) {
+      const itemsSum = sale.items.reduce((s, x) => s + x.lineTotal, 0);
+      sale.grossAmount = roundCurrency(itemsSum);
+      sale.netAmount = roundCurrency(Math.max(0, itemsSum - sale.discountAmount + sale.taxAmount));
+    }
+  } else if (issue.issueType === 'missing_payment') {
+    const sale = demoState.sales.find((s) => s.id === issue.entityId);
+    if (sale) {
+      demoState.payments.unshift({
+        id: makeId('pay'),
+        businessId: DEMO_BIZ_ID,
+        customerId: sale.customerId || null,
+        customerName: sale.customerName,
+        saleId: sale.id,
+        invoiceNumber: sale.invoiceNumber,
+        paymentDirection: 'incoming',
+        amount: sale.netAmount,
+        paymentMode: sale.paymentMode === 'UPI' ? 'UPI' : 'Cash',
+        paymentDate: sale.saleDate,
+        referenceNumber: '',
+        note: `Auto-reconciled payment for ${sale.invoiceNumber}`,
+        source: 'manual',
+        createdAt: now,
+      });
+    }
+  } else if (issue.issueType === 'stock_mismatch') {
+    const prod = demoState.products.find((p) => p.id === issue.entityId);
+    const latestMove = demoState.stockMovements.find((m) => m.productId === issue.entityId);
+    if (prod && latestMove) {
+      prod.availableStock = latestMove.balanceAfter;
+    }
+  }
+
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: issue.entityType,
+    entityId: issue.entityId,
+    action: `audit_fix.${issue.issueType}`,
+    afterData: { issueId, expectedValue: issue.expectedValue },
+    createdAt: now,
+  });
+
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoCreateReminder(input: {
+  title: string;
+  category: 'Payment' | 'Supplier' | 'Stock' | 'General';
+  dueDate: string;
+  dueTime?: string;
+  customerId?: string;
+  source?: 'voice' | 'manual';
+}) {
+  const rem: BusinessReminderRecord = {
+    id: makeId('rem'),
+    businessId: DEMO_BIZ_ID,
+    title: input.title.trim(),
+    category: input.category || 'General',
+    dueDate: input.dueDate || daysAgoDate(0),
+    dueTime: input.dueTime,
+    customerId: input.customerId || null,
+    isCompleted: false,
+    source: input.source || 'manual',
+    createdAt: new Date().toISOString(),
+  };
+  demoState.reminders.unshift(rem);
+  return { reminder: rem, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoToggleReminder(id: string) {
+  const rem = demoState.reminders.find((r) => r.id === id);
+  if (!rem) return null;
+  rem.isCompleted = !rem.isCompleted;
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoDeleteReminder(id: string) {
+  const idx = demoState.reminders.findIndex((r) => r.id === id);
+  if (idx === -1) return null;
+  demoState.reminders.splice(idx, 1);
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoUpsertBusinessCard(patch: Partial<BusinessCardRecord>) {
+  demoState.businessCard = {
+    ...demoState.businessCard,
+    ...patch,
+    businessId: DEMO_BIZ_ID,
+    publicSlug: (patch.publicSlug || demoState.businessCard.publicSlug || demoState.business.slug)
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-'),
+  };
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoCreateFeedback(input: { title: string; description: string }) {
+  const fb: FeedbackRequestRecord = {
+    id: makeId('fb'),
+    businessId: DEMO_BIZ_ID,
+    userId: DEMO_USER_ID,
+    title: input.title.trim(),
+    description: input.description.trim(),
+    status: 'Submitted',
+    adminResponse: null,
+    createdAt: new Date().toISOString(),
+  };
+  demoState.feedbackRequests.unshift(fb);
+  return { feedback: fb, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoCreateIssueReport(input: {
+  title: string;
+  severity: 'low' | 'medium' | 'high';
+  description: string;
+}) {
+  const issue: IssueReportRecord = {
+    id: makeId('iss'),
+    businessId: DEMO_BIZ_ID,
+    userId: DEMO_USER_ID,
+    title: input.title.trim(),
+    severity: input.severity || 'medium',
+    description: input.description.trim(),
+    status: 'Submitted',
+    adminResponse: null,
+    createdAt: new Date().toISOString(),
+  };
+  demoState.issueReports.unshift(issue);
+  return { issue, snapshot: getDemoWorkspaceSnapshot() };
+}

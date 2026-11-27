@@ -1,0 +1,454 @@
+export type LanguageCode = 'en' | 'hi' | 'mr' | 'gu' | 'kn' | 'te' | 'ta';
+
+export type PaymentMode = 'Cash' | 'UPI' | 'Udhaar' | 'Mixed';
+
+export interface BusinessProfile {
+  id: string;
+  ownerId: string;
+  name: string;
+  ownerName: string;
+  businessType: string;
+  location: string;
+  phone: string;
+  address: string;
+  preferredLanguage: LanguageCode;
+  currency: string;
+  gstRegistered: boolean;
+  gstin?: string;
+  logoUrl?: string;
+  slug: string;
+}
+
+export interface CustomerRecord {
+  id: string;
+  businessId: string;
+  name: string;
+  phone: string;
+  address: string;
+  notes: string;
+  totalCredit: number;
+  totalPaid: number;
+  totalAdjustments: number;
+  outstandingBalance: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProductRecord {
+  id: string;
+  businessId: string;
+  name: string;
+  aliases: string[];
+  category: string;
+  unit: string;
+  purchasePrice: number;
+  sellingPrice: number;
+  openingStock: number;
+  availableStock: number;
+  minStockLevel: number;
+  isActive: boolean;
+  updatedAt: string;
+}
+
+export interface SaleItemRecord {
+  id: string;
+  saleId: string;
+  productId?: string | null;
+  productName: string;
+  quantity: number;
+  returnedQuantity: number;
+  unit: string;
+  unitPrice: number;
+  costPriceSnapshot: number;
+  discountAmount: number;
+  lineTotal: number;
+}
+
+export interface SaleRecord {
+  id: string;
+  businessId: string;
+  customerId?: string | null;
+  customerName?: string;
+  invoiceNumber: string;
+  saleDate: string;
+  grossAmount: number;
+  discountAmount: number;
+  taxAmount: number;
+  netAmount: number;
+  paidAmount: number;
+  paymentMode: PaymentMode;
+  status: 'completed' | 'cancelled' | 'returned';
+  source: 'voice' | 'manual';
+  voiceTranscript?: string;
+  notes: string;
+  items: SaleItemRecord[];
+  createdAt: string;
+}
+
+export interface ExpenseRecord {
+  id: string;
+  businessId: string;
+  title: string;
+  category: string;
+  expenseDate: string;
+  amount: number;
+  paymentMode: 'Cash' | 'UPI' | 'Bank';
+  notes: string;
+  source: 'voice' | 'manual';
+  voiceTranscript?: string;
+  status: 'active' | 'cancelled';
+  createdAt: string;
+}
+
+export interface CreditTransactionRecord {
+  id: string;
+  businessId: string;
+  customerId: string;
+  customerName?: string;
+  saleId?: string | null;
+  entryType: 'credit_given' | 'adjustment';
+  amount: number;
+  transactionDate: string;
+  note: string;
+  source: 'voice' | 'manual';
+  createdAt: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  businessId: string;
+  customerId?: string | null;
+  customerName?: string;
+  saleId?: string | null;
+  invoiceNumber?: string;
+  paymentDirection: 'incoming' | 'outgoing_refund';
+  amount: number;
+  paymentMode: 'Cash' | 'UPI' | 'Bank';
+  paymentDate: string;
+  referenceNumber: string;
+  note: string;
+  source: 'voice' | 'manual';
+  createdAt: string;
+}
+
+export interface SalesReturnRecord {
+  id: string;
+  businessId: string;
+  saleId: string;
+  invoiceNumber?: string;
+  saleItemId?: string | null;
+  productId?: string | null;
+  productName?: string;
+  customerId?: string | null;
+  returnedQuantity: number;
+  returnAmount: number;
+  refundMode: 'Cash' | 'UPI' | 'CreditAdjustment';
+  reason: string;
+  returnDate: string;
+  createdAt: string;
+}
+
+export interface StockMovementRecord {
+  id: string;
+  businessId: string;
+  productId: string;
+  productName?: string;
+  movementType: 'opening' | 'purchase' | 'sale' | 'sales_return' | 'adjustment';
+  quantityDelta: number;
+  balanceAfter: number;
+  referenceType?: string;
+  referenceId?: string;
+  note: string;
+  createdAt: string;
+}
+
+export interface BusinessReminderRecord {
+  id: string;
+  businessId: string;
+  title: string;
+  category: 'Payment' | 'Supplier' | 'Stock' | 'General';
+  dueDate: string;
+  dueTime?: string;
+  customerId?: string | null;
+  isCompleted: boolean;
+  source: 'voice' | 'manual';
+  createdAt: string;
+}
+
+export interface BusinessCardRecord {
+  id?: string;
+  businessId: string;
+  templateId: 'golden-3d' | 'saffron-classic' | 'charcoal-amber';
+  primaryColor: string;
+  accentColor: string;
+  tagline: string;
+  description: string;
+  openingHours: string;
+  address: string;
+  contactNumber: string;
+  websiteUrl: string;
+  categories: string[];
+  isPublished: boolean;
+  publicSlug: string;
+}
+
+export interface FeedbackRequestRecord {
+  id: string;
+  businessId: string;
+  userId: string;
+  title: string;
+  description: string;
+  status: 'Submitted' | 'Under Review' | 'In Progress' | 'Resolved';
+  adminResponse?: string | null;
+  createdAt: string;
+}
+
+export interface IssueReportRecord {
+  id: string;
+  businessId: string;
+  userId: string;
+  title: string;
+  severity: 'low' | 'medium' | 'high';
+  description: string;
+  status: 'Submitted' | 'Under Review' | 'In Progress' | 'Resolved';
+  adminResponse?: string | null;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  businessId: string;
+  entityType: string;
+  entityId?: string | null;
+  action: string;
+  beforeData?: unknown;
+  afterData?: unknown;
+  createdAt: string;
+}
+
+export interface AccountingIssue {
+  id: string;
+  severity: 'high' | 'medium' | 'low';
+  issueType:
+    | 'incorrect_total'
+    | 'duplicate_transaction'
+    | 'missing_payment'
+    | 'customer_balance_mismatch'
+    | 'stock_mismatch'
+    | 'incomplete_cost_data';
+  entityType: 'sale' | 'expense' | 'customer' | 'product' | 'payment';
+  entityId: string;
+  referenceLabel: string;
+  description: string;
+  expectedValue?: string;
+  actualValue?: string;
+  suggestedAction: string;
+  canAutoFix: boolean;
+}
+
+export interface BusinessHealthBreakdown {
+  overallScore: number;
+  grade: 'Strong' | 'Steady' | 'Needs Attention' | 'Insufficient Data';
+  hasEnoughData: boolean;
+  factors: {
+    key: string;
+    label: string;
+    weight: number;
+    score: number;
+    maxScore: number;
+    explanation: string;
+  }[];
+  methodologyNote: string;
+}
+
+export interface CashFlowForecastResult {
+  hasEnoughData: boolean;
+  currentRecordedCashInflow: number;
+  currentRecordedCashOutflow: number;
+  estimatedCashBalance: number;
+  pendingReceivables: number;
+  avgDailyInflow: number;
+  avgDailyOutflow: number;
+  projected30DayNetCash: number;
+  projected30DayEndBalance: number;
+  assumptions: string[];
+}
+
+export interface StockDemandEstimate {
+  productId: string;
+  productName: string;
+  unit: string;
+  availableStock: number;
+  minStockLevel: number;
+  unitsSoldInWindow: number;
+  avgDailyUsage: number;
+  estimatedDaysRemaining: number | null;
+  estimatedStockoutDate: string | null;
+  suggestedReorderQty: number;
+}
+
+export interface ProfitLossSummary {
+  grossSales: number;
+  salesReturns: number;
+  discounts: number;
+  netSales: number;
+  costOfGoodsSold: number;
+  grossProfit: number;
+  operatingExpenses: number;
+  netProfit: number;
+  grossMarginPct: number;
+  netMarginPct: number;
+  isEstimated: boolean;
+  missingCostItemCount: number;
+}
+
+export interface BusinessWorkspaceSnapshot {
+  mode: 'supabase' | 'demo';
+  business: BusinessProfile;
+  customers: CustomerRecord[];
+  products: ProductRecord[];
+  sales: SaleRecord[];
+  expenses: ExpenseRecord[];
+  creditTransactions: CreditTransactionRecord[];
+  payments: PaymentRecord[];
+  salesReturns: SalesReturnRecord[];
+  stockMovements: StockMovementRecord[];
+  reminders: BusinessReminderRecord[];
+  businessCard: BusinessCardRecord;
+  feedbackRequests: FeedbackRequestRecord[];
+  issueReports: IssueReportRecord[];
+  auditLogs: AuditLogRecord[];
+  pnl: ProfitLossSummary;
+  todayMetrics: {
+    sales: number;
+    expenses: number;
+    profit: number;
+    cashCollected: number;
+    upiCollected: number;
+    creditIssued: number;
+  };
+  pendingUdhaarTotal: number;
+  lowStockProducts: ProductRecord[];
+  healthScore: BusinessHealthBreakdown;
+  cashFlowForecast: CashFlowForecastResult;
+  stockPredictions: StockDemandEstimate[];
+  accountingIssues: AccountingIssue[];
+}
+
+export type VoiceIntent =
+  | 'RECORD_SALE'
+  | 'RECORD_EXPENSE'
+  | 'RECORD_UDHAAR_GIVE'
+  | 'RECORD_UDHAAR_PAYMENT'
+  | 'UPDATE_INVENTORY'
+  | 'CREATE_REMINDER'
+  | 'QUERY_REPORT'
+  | 'UNKNOWN';
+
+export interface ParsedVoiceCommand {
+  intent: VoiceIntent;
+  itemName?: string;
+  quantity?: number;
+  unit?: string;
+  unitPrice?: number;
+  amount?: number;
+  discountAmount?: number;
+  paymentMode?: PaymentMode;
+  customerName?: string;
+  title?: string;
+  category?: string;
+  stockOperation?: 'add' | 'set' | 'subtract';
+  reminderDate?: string;
+  reminderTime?: string;
+  reminderCategory?: 'Payment' | 'Supplier' | 'Stock' | 'General';
+  needsClarification?: boolean;
+  clarificationQuestion?: string;
+  detectedLanguage: LanguageCode;
+  replyText: string;
+}
+
+export interface VoiceActionResult {
+  intent: VoiceIntent;
+  transcript: string;
+  replyText: string;
+  language: LanguageCode;
+  actionSummary: string;
+  undoToken?: string;
+  queryReport?: {
+    salesToday: number;
+    expensesToday: number;
+    profitToday: number;
+    pendingUdhaar: number;
+    lowStockItems: string[];
+  };
+}
+
+export interface PublicStorefrontPayload {
+  business: {
+    name: string;
+    businessType: string;
+    location: string;
+    phone: string;
+    address: string;
+    slug: string;
+  };
+  card: BusinessCardRecord;
+  products: {
+    id: string;
+    name: string;
+    category: string;
+    unit: string;
+    sellingPrice: number;
+    inStock: boolean;
+  }[];
+}
+
+export interface SystemDiagnostics {
+  geminiConfigured: boolean;
+  supabaseConfigured: boolean;
+  supabaseAdminConfigured: boolean;
+  supabaseSchemaReady: boolean;
+  schemaError?: string;
+  viteHmrMode: string;
+  supportedLanguages: LanguageCode[];
+}
+
+export interface AuthUserProfile {
+  id: string;
+  email: string;
+  fullName: string;
+  mobileNumber: string;
+  preferredLanguage: LanguageCode;
+  businessName: string;
+  businessType: string;
+  businessLocation: string;
+  mode: 'supabase' | 'demo';
+}
+
+export type AppModuleId =
+  | 'overview'
+  | 'sales'
+  | 'expenses'
+  | 'customers'
+  | 'udhaar'
+  | 'inventory'
+  | 'ledger'
+  | 'pnl'
+  | 'reports'
+  | 'voice'
+  | 'copilot'
+  | 'insights'
+  | 'error_detector'
+  | 'audit'
+  | 'returns'
+  | 'invoices'
+  | 'payments'
+  | 'business_card'
+  | 'storefront'
+  | 'health_score'
+  | 'cash_flow'
+  | 'stock_prediction'
+  | 'reminders'
+  | 'feedback'
+  | 'profile'
+  | 'settings';

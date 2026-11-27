@@ -1,0 +1,316 @@
+import React, { useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  Bell,
+  BookOpen,
+  Bot,
+  ChevronDown,
+  ChevronRight,
+  CreditCard,
+  FileSpreadsheet,
+  FileText,
+  Globe,
+  IndianRupee,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  MessageSquare,
+  Mic,
+  Package,
+  QrCode,
+  Receipt,
+  RotateCcw,
+  Settings,
+  ShieldCheck,
+  ShoppingBag,
+  Sparkles,
+  Store,
+  TrendingUp,
+  UserCheck,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
+import type { AppModuleId, AuthUserProfile, LanguageCode } from '../../shared/types.ts';
+import { SUPPORTED_LANGUAGES, type TranslationPack } from '../i18n/translations.ts';
+import { VyapaarLogo } from './VyapaarLogo.tsx';
+
+interface LayoutShellProps {
+  activeModule: AppModuleId;
+  onSelectModule: (id: AppModuleId) => void;
+  language: LanguageCode;
+  onLanguageChange: (lang: LanguageCode) => void;
+  t: TranslationPack;
+  authUser: AuthUserProfile;
+  businessName: string;
+  onSignOut: () => void;
+  children: React.ReactNode;
+}
+
+interface NavItemDef {
+  id: AppModuleId;
+  icon: React.FC<{ className?: string }>;
+}
+
+interface NavGroupDef {
+  key: keyof TranslationPack['navGroups'];
+  items: NavItemDef[];
+}
+
+const NAV_GROUPS: NavGroupDef[] = [
+  {
+    key: 'core',
+    items: [
+      { id: 'overview', icon: LayoutDashboard },
+      { id: 'sales', icon: IndianRupee },
+      { id: 'expenses', icon: Wallet },
+      { id: 'customers', icon: Users },
+      { id: 'udhaar', icon: CreditCard },
+      { id: 'inventory', icon: Package },
+    ],
+  },
+  {
+    key: 'ledger',
+    items: [
+      { id: 'ledger', icon: BookOpen },
+      { id: 'pnl', icon: FileSpreadsheet },
+      { id: 'reports', icon: BarChart3 },
+      { id: 'invoices', icon: Receipt },
+      { id: 'payments', icon: UserCheck },
+      { id: 'returns', icon: RotateCcw },
+    ],
+  },
+  {
+    key: 'intelligence',
+    items: [
+      { id: 'voice', icon: Mic },
+      { id: 'copilot', icon: Bot },
+      { id: 'insights', icon: Sparkles },
+    ],
+  },
+  {
+    key: 'auditGrowth',
+    items: [
+      { id: 'error_detector', icon: AlertTriangle },
+      { id: 'audit', icon: ShieldCheck },
+      { id: 'health_score', icon: Activity },
+      { id: 'cash_flow', icon: TrendingUp },
+      { id: 'stock_prediction', icon: FileText },
+      { id: 'business_card', icon: QrCode },
+      { id: 'storefront', icon: ShoppingBag },
+    ],
+  },
+  {
+    key: 'account',
+    items: [
+      { id: 'reminders', icon: Bell },
+      { id: 'feedback', icon: MessageSquare },
+      { id: 'profile', icon: Store },
+      { id: 'settings', icon: Settings },
+    ],
+  },
+];
+
+export const LayoutShell: React.FC<LayoutShellProps> = ({
+  activeModule,
+  onSelectModule,
+  language,
+  onLanguageChange,
+  t,
+  authUser,
+  businessName,
+  onSignOut,
+  children,
+}) => {
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+
+  const toggleGroup = (key: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const activeLabel = t.nav[activeModule] || t.nav.overview;
+
+  const renderNavContent = (closeDrawer?: () => void) => (
+    <div className="flex-1 overflow-y-auto px-3 py-3 space-y-4">
+      {NAV_GROUPS.map((group) => {
+        const collapsed = Boolean(collapsedGroups[group.key]);
+        return (
+          <div key={group.key} className="space-y-1">
+            <button
+              type="button"
+              onClick={() => toggleGroup(group.key)}
+              className="w-full flex items-center justify-between px-2 py-1 text-[11px] font-semibold text-stone-500 hover:text-stone-900"
+            >
+              <span className="truncate">{t.navGroups[group.key]}</span>
+              {collapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+            {!collapsed && (
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeModule === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectModule(item.id);
+                        closeDrawer?.();
+                      }}
+                      className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap ${
+                        active
+                          ? 'vv-amber-glow text-white shadow-sm'
+                          : 'text-[#432818] hover:bg-[#FDE9B8] hover:text-[#291D14]'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{t.nav[item.id]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen vv-page-canvas text-[#291D14] flex">
+      {/* Desktop Sidebar */}
+      <aside className="no-print hidden lg:flex lg:w-68 lg:flex-col lg:fixed lg:inset-y-0 vv-warm-sidebar">
+        <div className="h-16 px-4 flex items-center gap-2.5 border-b border-amber-300/60 shrink-0">
+          <VyapaarLogo size={32} />
+          <span className="text-lg font-bold tracking-tight text-[#291D14] whitespace-nowrap">VyapaarVoice</span>
+        </div>
+
+        {renderNavContent()}
+
+        <div className="p-3 border-t border-amber-300/60 space-y-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onSelectModule('profile')}
+            className="w-full text-left p-2.5 rounded-xl hover:bg-[#FDE9B8] transition-colors"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#291D14] truncate">
+              <Store className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+              <span className="truncate">{businessName}</span>
+            </div>
+            <div className="text-[11px] text-[#6E4E37] mt-0.5 truncate pl-5">{authUser.fullName}</div>
+          </button>
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-[#5C4328] hover:text-red-800 hover:bg-orange-100/80 rounded-xl transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>{t.header.signOut}</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileOpen && (
+        <div className="no-print fixed inset-0 z-50 lg:hidden flex">
+          <div className="fixed inset-0 bg-[#3B2313]/40 backdrop-blur-xs" onClick={() => setMobileOpen(false)} />
+          <div className="relative w-72 max-w-full vv-warm-sidebar h-full flex flex-col">
+            <div className="h-14 px-4 flex items-center justify-between border-b border-amber-300/60">
+              <div className="flex items-center gap-2">
+                <VyapaarLogo size={28} />
+                <span className="text-base font-bold text-[#291D14]">VyapaarVoice</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileOpen(false)}
+                className="p-1.5 text-[#5C4328] hover:text-[#291D14]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {renderNavContent(() => setMobileOpen(false))}
+            <div className="p-3 border-t border-amber-300/60">
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-red-800 hover:bg-orange-100 rounded-xl"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t.header.signOut}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex-1 lg:pl-68 flex flex-col min-w-0">
+        <header className="no-print h-16 vv-warm-header px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(true)}
+              className="lg:hidden p-2 -ml-2 text-[#5C4328] hover:text-[#291D14] rounded-xl"
+              aria-label="Open menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-2 text-sm min-w-0">
+              <span className="text-[#6E4E37] hidden sm:inline truncate">{businessName}</span>
+              <span className="text-amber-400 hidden sm:inline">/</span>
+              <h1 className="font-bold text-[#291D14] truncate">{activeLabel}</h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#FFFDF4] border border-amber-300/80 rounded-xl shadow-xs">
+              <Globe className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+              <select
+                aria-label="Language Selector"
+                value={language}
+                onChange={(e) => onLanguageChange(e.target.value as LanguageCode)}
+                className="text-xs font-semibold bg-transparent text-[#291D14] focus:outline-none"
+              >
+                {SUPPORTED_LANGUAGES.map((lang) => (
+                  <option key={lang.code} value={lang.code}>
+                    {lang.nativeName} ({lang.englishName})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {activeModule !== 'voice' && (
+              <button
+                type="button"
+                onClick={() => onSelectModule('voice')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold vv-amber-glow text-white rounded-xl hover:brightness-105 whitespace-nowrap shrink-0"
+              >
+                <Mic className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{t.header.voiceEntry}</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto space-y-6">
+          {authUser.mode === 'demo' && (
+            <div className="no-print vv-surface-butter rounded-2xl px-4 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[#3B2313]">
+              <span>{t.header.demoBadge}</span>
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="font-semibold text-[#C2410C] hover:underline whitespace-nowrap shrink-0 text-left sm:text-right"
+              >
+                Switch to Real Account
+              </button>
+            </div>
+          )}
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+};

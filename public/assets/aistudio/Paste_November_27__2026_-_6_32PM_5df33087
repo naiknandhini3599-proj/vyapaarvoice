@@ -1,0 +1,1390 @@
+CRITICAL ADDITIONAL REQUIREMENTS – READ BEFORE DEVELOPMENT
+
+These requirements are mandatory and must be followed throughout the development of VyapaarVoice.
+
+1. COMPLETE MULTILINGUAL LANGUAGE SUPPORT
+
+VyapaarVoice must support all seven languages:
+
+1. Hindi
+2. Marathi
+3. Gujarati
+4. English
+5. Kannada
+6. Telugu
+7. Tamil
+
+Language support must include:
+
+- Application interface translations.
+- Voice input.
+- Speech recognition.
+- AI understanding of user commands.
+- Voice responses.
+- Business transaction recording.
+- Business-related questions and answers.
+- Error messages and confirmations.
+
+Provide a language selector that allows users to select their preferred language.
+
+The selected language should be saved in the user's profile and remembered after login.
+
+Voice requirements
+
+The user must be able to speak naturally in their selected language.
+
+Examples:
+
+Hindi: "Aaj meri 2,000 rupaye ki sales hui."
+
+Marathi: "Aaj majhi 2,000 rupayanchi vikri zali."
+
+Gujarati: "Aaje mara 2,000 rupiyani vechan thayu."
+
+English: "I made sales of 2,000 rupees today."
+
+Kannada: "ಇಂದು ನನ್ನ ಮಾರಾಟ 2,000 ರೂಪಾಯಿ ಆಗಿದೆ."
+
+Telugu: "ఈరోజు నా అమ్మకాలు 2,000 రూపాయలు."
+
+Tamil: "இன்று எனது விற்பனை 2,000 ரூபாய்."
+
+The application must understand the selected language and process the transaction correctly.
+
+Do not claim that all seven languages work unless each has been tested.
+
+Check actual speech recognition and speech synthesis support for each language. If browser speech recognition does not support a language reliably, integrate a suitable speech service after obtaining the required credentials.
+
+If a language service is unavailable, clearly inform the user and provide an alternative instead of silently failing.
+
+Allow users to edit speech transcription before saving transactions.
+
+2. EVERY BUTTON AND INTERACTIVE ELEMENT MUST WORK
+
+This is a strict requirement.
+
+Every visible button, icon, menu, form, link, dropdown, search field and interactive component must have a real function.
+
+Examples:
+
+- Login must authenticate a real user.
+- Register must create a real account.
+- Google login must use actual Google OAuth.
+- Forgot Password must trigger a real password recovery flow.
+- Save must save data to the database.
+- Edit must update the correct record.
+- Delete must perform a safe deletion or cancellation.
+- Search must return actual matching records.
+- Export must generate a real file.
+- Print must open a functional print layout.
+- Microphone must perform actual voice capture.
+- Language selection must change the application's language.
+- QR code must encode the correct business profile URL.
+- Share must use a valid shareable link.
+- Dashboard cards must show actual database values.
+- Filters must filter actual records.
+
+Do not create decorative buttons that do nothing.
+
+Do not show success messages before the requested operation has actually succeeded.
+
+If a feature is not implemented, do not display it as a working feature. Either implement it or clearly label it as unavailable or coming soon.
+
+3. REAL GOOGLE SIGN-IN
+
+Implement genuine Google OAuth.
+
+Use the official Google identity branding and the recognisable multicolour Google "G" symbol on the Continue with Google button.
+
+Requirements:
+
+- Use the official Google sign-in branding appropriately.
+- Use the actual Google OAuth provider.
+- Connect Google OAuth with Supabase Authentication.
+- Configure the correct redirect URLs.
+- Handle successful login, cancellation and errors.
+- Never create a fake Google login button.
+
+If OAuth credentials or configuration are missing, ask me to provide the required information and explain the setup steps.
+
+4. REAL BACKEND AND DATABASE
+
+Every important feature must connect to the actual backend and database.
+
+Do not use:
+
+- Hardcoded sample business data as real records.
+- Fake login systems.
+- Local arrays as a replacement for database records.
+- Fake API responses.
+- Simulated successful database operations.
+- Dummy charts presented as actual business reports.
+
+Demo data may only be used in a clearly labelled demo mode.
+
+Every user's records must remain isolated from other users' records.
+
+5. GEMINI API CONFIGURATION ERROR
+
+I previously encountered this error:
+
+"Voice command error: GEMINI_API_KEY is not configured. Please add it in Settings > Secrets."
+
+Investigate the cause.
+
+Requirements:
+
+1. Check whether the Gemini API key is configured.
+2. If it is missing, explain how I can obtain and add it in Google AI Studio Settings > Secrets.
+3. Use the exact environment variable name expected by the application.
+4. Access the key securely from the backend.
+5. Never expose the key in frontend code.
+6. Validate the server-side configuration.
+7. Display a clear message if the key is unavailable.
+8. Keep manual transaction entry and other independent functionality working without the Gemini key.
+
+Do not invent or hardcode an API key.
+
+Do not claim AI voice functionality works until the required service is configured and tested.
+
+6. VITE WEBSOCKET ERROR
+
+I previously encountered:
+
+"[vite] failed to connect to websocket (Error: WebSocket closed without opened.)"
+
+And:
+
+"Unhandled Rejection: Error: WebSocket closed without opened."
+
+Investigate the actual development environment and identify the root cause.
+
+Check:
+
+- Vite development server status.
+- WebSocket connection configuration.
+- Host and port settings.
+- Development proxy configuration.
+- HTTPS/WSS compatibility.
+- Cloud development environment restrictions.
+- Hot Module Replacement configuration.
+- Network and server restart behaviour.
+
+Fix the underlying issue rather than suppressing the error.
+
+If the problem is caused by the development platform rather than the application code, explain that distinction and provide the correct steps.
+
+Retest after fixing.
+
+Do not hide the error using empty catch blocks or by disabling important functionality.
+
+7. GITHUB PUSH AND REPOSITORY ACCESS ERROR
+
+I encountered this error while trying to push a commit:
+
+"Failed to push commit to GitHub. The GitHub repository owned by @naiknandhini3599-proj could not be found, or @naiknandhini3599-proj lacks permissions. Please ensure the AI Studio GitHub App is installed and granted access to this repository."
+
+Investigate this issue before attempting another push.
+
+Check:
+
+1. Whether the GitHub repository actually exists.
+2. Whether the repository owner is correct.
+3. Whether the repository name is correct.
+4. Whether the connected GitHub account is the correct account.
+5. Whether the Google AI Studio GitHub App is installed.
+6. Whether the GitHub App has access to the specific repository.
+7. Whether the repository permissions allow writing commits.
+8. Whether the configured Git remote points to the correct repository.
+
+The intended repository is:
+
+Repository name: vyapaarvoice
+
+If the repository does not exist, ask me to create it or obtain my approval before creating it.
+
+If the GitHub App is not installed or lacks permission, explain exactly where I need to grant access.
+
+Do not repeatedly attempt pushes without correcting the underlying permission or repository problem.
+
+Do not claim that code has been pushed unless GitHub confirms success.
+
+If GitHub integration cannot be repaired automatically, prepare the project for a manual Git push and give me the exact steps.
+
+Never request my GitHub password or personal access token in chat. Use the platform's authorised secure authentication flow.
+
+8. ERROR DIAGNOSIS AND AUTOMATIC FIXING
+
+Before beginning major development:
+
+- Inspect the existing project.
+- Inspect the current file structure.
+- Inspect installed dependencies.
+- Inspect configuration files.
+- Inspect environment variable usage.
+- Inspect existing application errors.
+- Inspect backend and database connections.
+- Inspect the GitHub integration status.
+
+Do not overwrite existing working code without inspecting it.
+
+For every error:
+
+1. Identify the exact root cause.
+2. Explain the issue in simple language.
+3. Fix the underlying cause.
+4. Run the relevant test.
+5. Verify that the error no longer occurs.
+6. Report the result.
+
+Do not hide errors, bypass validation or create temporary fake implementations.
+
+9. ASK ME WHENEVER INFORMATION IS REQUIRED
+
+If you need any API key, credential, permission, account configuration, business decision or other information, ask me.
+
+For each request, explain:
+
+- What is required?
+- Why is it required?
+- Where can I obtain it?
+- How should I configure it?
+- Is it mandatory or optional?
+- Which functionality depends on it?
+
+Do not guess or fabricate anything.
+
+Continue developing independent functionality while waiting for optional credentials, but do not pretend that dependent features are operational.
+
+10. FINAL ACCEPTANCE REQUIREMENTS
+
+Before declaring VyapaarVoice complete, verify:
+
+- All seven language options are available.
+- Voice input works in each claimed supported language.
+- Voice responses work in each claimed supported language.
+- Google OAuth works with real credentials.
+- Database operations work.
+- All visible buttons perform their intended actions.
+- Financial calculations pass tests.
+- Sales returns update the correct records.
+- Accounting validation works.
+- Search and filters work.
+- Business cards can be generated, saved and shared.
+- Dashboard figures reflect actual records.
+- Missing API keys produce understandable messages.
+- No unresolved application errors are being ignored.
+- GitHub push is verified or manual setup instructions are provided.
+
+The priority is a genuinely working, secure and reliable product.
+
+Do not sacrifice functionality for appearance.
+
+PROJECT: VYAAPA RVOICE
+
+AI-Powered Multilingual Business Management & Intelligence Platform
+
+Tagline: Your Business. Your Voice. Your Growth.
+
+You are acting as a senior full-stack software engineer, UI/UX designer, database architect, AI engineer, security engineer and software tester.
+
+Your task is to design and develop a complete, functional, responsive, full-stack web application called VyapaarVoice.
+
+This is a serious project for the Build for Bharat Round 2 challenge. It must be a working product prototype, not just a static UI, landing page or visual demonstration.
+
+Prioritise functionality, financial accuracy, reliability, usability, security and a distinctive design.
+
+---
+
+1. PROJECT VISION
+
+VyapaarVoice is an AI-powered, multilingual, voice-first business management platform designed primarily for Indian small business owners.
+
+Target users include:
+
+- Kirana shop owners
+- Grocery shop owners
+- Street vendors
+- Vegetable and fruit sellers
+- Small retailers
+- Local shopkeepers
+- Independent small-business owners
+
+Many small-business owners find complicated accounting software difficult to use. They often maintain sales, expenses, customer credit, inventory and payments manually.
+
+VyapaarVoice should allow them to manage and understand their business through natural voice conversations.
+
+The application should support:
+
+- Hindi
+- Marathi
+- English
+- Hinglish, where supported by the selected speech and AI services
+
+Core concept
+
+A shopkeeper should be able to say:
+
+"Aaj 2,500 rupaye ki sales hui aur Ramesh ne 500 rupaye udhaar liye."
+
+The application should:
+
+1. Understand the spoken statement.
+2. Extract the transaction information.
+3. Identify missing or ambiguous details.
+4. Ask for clarification when necessary.
+5. Display a transaction confirmation.
+6. Allow the user to edit the extracted information.
+7. Save the transaction only after confirmation.
+8. Update the relevant business records.
+9. Recalculate financial figures.
+10. Show a successful result only after the database confirms the save.
+
+The application should also understand business-related questions and answer them using actual stored business data.
+
+---
+
+2. IMPORTANT PRODUCT DIFFERENTIATION
+
+Do not build merely another billing application.
+
+VyapaarVoice should combine three important capabilities:
+
+A. Voice Intelligence
+
+Allow users to manage business operations through natural multilingual conversation.
+
+B. Accounting Accuracy
+
+Validate transactions, detect inconsistencies, handle returns correctly and maintain reliable financial calculations.
+
+C. Business Intelligence
+
+Analyse actual business records, explain business performance and provide useful, clearly labelled estimates and recommendations.
+
+The application should help users understand their business, not just store transactions.
+
+---
+
+3. TECHNOLOGY STACK
+
+Use a modern, stable and mutually compatible technology stack.
+
+Frontend
+
+- Next.js with React
+- TypeScript
+- Tailwind CSS
+- Responsive component architecture
+- Recharts for financial visualisations where appropriate
+
+Backend
+
+- Next.js server-side API routes or an appropriate server-side architecture
+- Proper validation and error handling
+- Secure server-side business logic
+
+Database
+
+Use Supabase PostgreSQL as the primary database.
+
+Do not substitute a real database with local dummy arrays or hardcoded records.
+
+Authentication
+
+Use Supabase Authentication.
+
+Support:
+
+- Email and password registration
+- Email and password login
+- Google OAuth login
+- Password recovery
+- Logout
+- Protected application routes
+
+Google login must be implemented as a genuine OAuth integration. If credentials or provider configuration are missing, explain what is required and show an appropriate configuration message.
+
+AI
+
+Use the Gemini API for AI-powered features where appropriate.
+
+All secret API keys must remain on the server side.
+
+Voice
+
+Use supported browser speech recognition and speech synthesis capabilities or a suitable external speech service.
+
+Check actual browser and language support. Provide clear fallback behaviour when speech recognition or speech synthesis is unavailable.
+
+---
+
+4. DATABASE ARCHITECTURE
+
+Design a proper relational PostgreSQL database.
+
+Create suitable tables for:
+
+1. profiles
+2. businesses
+3. business_members
+4. customers
+5. products
+6. sales
+7. sale_items
+8. expenses
+9. credit_transactions
+10. payments
+11. sales_returns
+12. stock_movements
+13. business_reminders
+14. business_cards
+15. feedback_requests
+16. issue_reports
+17. audit_logs
+
+Add appropriate fields, relationships, foreign keys, indexes, timestamps and constraints.
+
+Important database rules
+
+- Every business record must belong to the correct business.
+- Implement proper Supabase Row Level Security policies.
+- Users must never access another business's private records.
+- Validate ownership before reading, updating or deleting data.
+- Never expose service-role keys to the frontend.
+- Use database transactions where multiple related financial records must be updated together.
+- Prevent duplicate transaction submissions where possible.
+- Maintain an audit trail for important financial modifications.
+
+Do not create fake authentication or pretend that data has been saved when it has not.
+
+---
+
+5. AUTHENTICATION AND BUSINESS REGISTRATION
+
+Create a professional authentication experience.
+
+Login screen
+
+Include:
+
+- Email
+- Password
+- Sign in
+- Continue with Google
+- Forgot password
+- Create account
+
+Business registration
+
+Collect:
+
+- Owner name
+- Mobile number
+- Business name
+- Business type
+- Business location
+- Preferred language
+- Currency (default INR)
+
+After successful registration, the user should be guided through business setup.
+
+Allow users to edit their business profile later.
+
+---
+
+6. MAIN DASHBOARD
+
+Create an informative dashboard with:
+
+- Today's sales
+- Today's expenses
+- Pending customer credit
+- Estimated profit
+- Available cash balance, where sufficient records exist
+- Total customers
+- Total products
+- Low-stock alerts
+- Recent transactions
+- Sales performance chart
+- Expense breakdown
+- Business health indicator
+- AI daily business briefing
+
+Include a prominent microphone button for voice interaction.
+
+All figures must come from actual database records.
+
+For a new account, display a proper empty state and instructions instead of fake statistics.
+
+---
+
+7. ORIGINAL CORE BUSINESS FEATURES
+
+Implement the following functionality.
+
+Feature 1: User Authentication and Business Setup
+
+Implement secure registration, login, logout, Google OAuth, password recovery and protected routes.
+
+Feature 2: Multilingual AI Voice Assistant
+
+Create a voice assistant that supports Hindi, Marathi, English and Hinglish where supported.
+
+It should:
+
+- Capture user speech.
+- Convert speech into text.
+- Identify the user's intent.
+- Extract relevant information.
+- Ask clarification questions.
+- Allow transcription editing.
+- Confirm important actions.
+- Provide spoken responses where supported.
+
+Never save ambiguous financial transactions without confirmation.
+
+Provide a manual-entry alternative.
+
+Feature 3: Voice-Based Sales Management
+
+Allow users to record sales using voice or manual entry.
+
+Support:
+
+- Single-product sales
+- Multiple-product sales
+- Quantity
+- Unit price
+- Discounts, where applicable
+- Tax fields where configured
+- Automatic totals
+- Transaction history
+- Editing and cancellation with appropriate audit records
+
+The system must calculate totals accurately.
+
+Feature 4: Customer and Udhaar Management
+
+Allow users to:
+
+- Add and edit customers.
+- Record credit sales.
+- Record payments received.
+- View outstanding balances.
+- View customer transaction history.
+- Search customers.
+- View pending payments.
+
+Important: A credit sale must not be treated as cash received.
+
+Outstanding balances must be calculated correctly.
+
+Feature 5: Expense Tracking
+
+Support:
+
+- Expense amount
+- Category
+- Date
+- Description
+- Payment mode
+- Notes
+- Expense history
+- Editing and deletion with audit records
+
+Allow voice-based expense recording.
+
+Feature 6: Inventory and Stock Management
+
+Support:
+
+- Product name
+- Product category
+- Purchase price
+- Selling price
+- Available quantity
+- Minimum stock level
+- Stock adjustments
+- Stock history
+- Low-stock notifications
+- Product search
+
+When a confirmed sale is saved, update stock correctly.
+
+When a valid sales return is processed, restore the appropriate stock quantity.
+
+Feature 7: Automated Business Ledger and Spreadsheet
+
+Create an editable business ledger with:
+
+- Sales records
+- Expense records
+- Payment records
+- Credit records
+- Product information
+- Transaction dates
+- Automatic totals
+- Subtotals
+- Filters
+- Search
+- Export options
+
+Voice-recorded transactions must appear automatically in the relevant records after successful database saving.
+
+Do not create a disconnected spreadsheet containing unrelated hardcoded values.
+
+Feature 8: Financial Reports and Profit/Loss Analysis
+
+Create:
+
+- Daily reports
+- Weekly reports
+- Monthly reports
+- Sales reports
+- Expense reports
+- Customer credit reports
+- Product performance reports
+- Profit and loss reports
+
+Allow date filters and suitable charts.
+
+Financial calculations must distinguish:
+
+Gross sales, sales returns, net sales, cost of goods sold, gross profit, operating expenses and net profit.
+
+Do not calculate profit by simply subtracting expenses from sales if cost of goods sold and other relevant costs are available.
+
+Clearly label estimated profit when the available cost information is incomplete.
+
+Feature 9: AI Business Co-Pilot
+
+Allow shopkeepers to ask natural-language questions.
+
+Examples:
+
+- "Aaj kitni sales hui?"
+- "Is month ka profit kitna hai?"
+- "Ramesh ka kitna udhaar baaki hai?"
+- "Which product sells the most?"
+- "Why did my expenses increase this week?"
+- "Compare this month with last month."
+- "Show my business performance."
+
+The AI must retrieve relevant actual records before answering.
+
+Never invent sales, expenses, profit or customer balances.
+
+If information is unavailable, explain that clearly.
+
+Feature 10: Business Insights and Predictions
+
+Analyse historical business data to provide:
+
+- Sales trends
+- Expense trends
+- Product performance
+- Possible stock requirements
+- Cash flow estimates
+- Business improvement suggestions
+
+Clearly distinguish:
+
+- Actual recorded values
+- Calculated values
+- AI-generated estimates
+- Predictions
+
+Do not present predictions as guaranteed outcomes.
+
+---
+
+8. NEW DIFFERENTIATING FEATURES
+
+These features are particularly important for differentiating VyapaarVoice.
+
+Feature 11: Smart Accounting Error Detector
+
+Create a validation system that checks financial records for inconsistencies.
+
+Detect:
+
+- Incorrect transaction totals
+- Duplicate transactions
+- Missing payment entries
+- Mismatched customer balances
+- Incorrect stock calculations
+- Inconsistent ledger entries
+- Invalid or incomplete financial information
+
+For every detected issue, display:
+
+- What the issue is
+- Which transaction is affected
+- Why it may be incorrect
+- The expected calculation, where determinable
+- A suggested correction
+
+Never silently change financial records.
+
+Require user approval before applying a correction.
+
+Feature 12: Sales Return and Automatic Profit Adjustment
+
+Implement proper sales-return functionality.
+
+When a customer returns a product:
+
+1. Identify the original transaction where possible.
+2. Record the returned quantity.
+3. Calculate the return amount.
+4. Adjust net sales.
+5. Restore stock where appropriate.
+6. Update customer balances or refunds correctly.
+7. Recalculate affected profit figures.
+8. Update relevant reports.
+
+Prevent duplicate returns and returns exceeding the eligible quantity.
+
+Feature 13: Financial Audit Assistant
+
+Create an assistant that analyses business records and identifies potential accounting issues.
+
+Examples:
+
+- A recorded payment does not match the expected outstanding balance.
+- A transaction appears duplicated.
+- A sales return has not been reflected in the expected calculation.
+- Stock records do not match recorded movements.
+
+Display explanations and evidence from actual records.
+
+Do not make unsupported accounting claims.
+
+Feature 14: Smart Invoice and Transaction Search
+
+Create powerful search functionality.
+
+Allow users to search using:
+
+- Invoice number
+- Customer name
+- Product name
+- Transaction date
+- Amount
+- Transaction type
+
+Example:
+
+"Find the invoice containing Parle-G from last week."
+
+Display matching invoices and highlight the relevant items.
+
+Support large transaction histories efficiently.
+
+Feature 15: Custom Invoice and Payment Printing
+
+Allow users to customise printed invoices and payment records.
+
+Include options for:
+
+- Business logo
+- Business name
+- Address
+- Contact details
+- Invoice number
+- Date
+- Customer details
+- Product details
+- Quantity
+- Price
+- Total
+- Payment amount
+- Payment mode
+- Outstanding balance
+
+Allow print preview and PDF export.
+
+Make sure payment records clearly display invoice numbers and payment amounts where relevant.
+
+Do not claim legal GST compliance without implementing and verifying the applicable requirements.
+
+Feature 16: Customer Feedback and Issue Tracker
+
+Build a feedback centre where users can:
+
+- Submit feature requests.
+- Report bugs.
+- Describe problems.
+- Attach relevant details.
+- View issue status.
+- View responses where available.
+
+Possible statuses:
+
+- Submitted
+- Under Review
+- In Progress
+- Resolved
+
+Users must only see their own submissions unless an authorised administrator grants access.
+
+Do not pretend that a support team has responded when no response exists.
+
+---
+
+9. DIGITAL BUSINESS CARD AND MINI STOREFRONT
+
+Feature 17: AI-Powered Digital Business Card Builder
+
+Allow every shop owner to create a personalised digital business card.
+
+Include:
+
+- Business name
+- Owner name
+- Business logo
+- Business category
+- Contact number
+- Shop address
+- Opening hours
+- Business description
+- Product or service categories
+- Website or social links, if supplied
+- QR code
+- Shareable public business profile
+
+Allow users to:
+
+- Choose from multiple original templates.
+- Edit colours and layouts.
+- Preview the card.
+- Save changes.
+- Download the card.
+- Share the card.
+
+AI Business Card Designer
+
+Allow the owner to describe their preferred design through text or voice.
+
+Example:
+
+"Create a professional business card for my grocery shop using teal and orange."
+
+Use saved business details to generate a draft.
+
+The user must be able to review and edit the card before publishing.
+
+Mini Storefront
+
+Create an optional public-facing business page containing:
+
+- Business information
+- Product catalogue
+- Contact information
+- Opening hours
+- Business card
+- QR code
+
+Do not implement real online payments or order processing unless the required payment integration is configured and tested.
+
+Protect private business information.
+
+---
+
+10. AI DAILY BUSINESS BRIEFING
+
+Create a daily briefing feature.
+
+Example:
+
+"Yesterday your recorded sales were ₹4,500. Your recorded expenses were ₹1,200. You have ₹2,000 in outstanding customer credit."
+
+The briefing must:
+
+- Use actual business records.
+- Identify important changes.
+- Explain relevant trends.
+- Highlight pending payments.
+- Highlight stock concerns.
+
+Do not make up missing data.
+
+---
+
+11. BUSINESS HEALTH SCORE
+
+Create a transparent business health indicator.
+
+It may consider:
+
+- Sales performance
+- Expense trends
+- Cash flow
+- Outstanding customer credit
+- Inventory status
+- Record completeness
+
+Display:
+
+- Score
+- Calculation factors
+- Explanation
+- Areas needing attention
+
+The score must be based on an explicitly documented formula.
+
+Do not describe it as a certified financial rating.
+
+---
+
+12. CASH FLOW FORECAST
+
+Estimate upcoming cash requirements using available historical records.
+
+Consider:
+
+- Recorded income
+- Recorded expenses
+- Pending customer payments
+- Known upcoming obligations
+- Historical patterns
+
+Display assumptions and confidence limitations.
+
+Do not treat unpaid customer credit as money already received.
+
+---
+
+13. INTELLIGENT STOCK DEMAND PREDICTION
+
+Analyse historical product sales.
+
+Estimate:
+
+- Products that may need restocking
+- Expected demand
+- Approximate stock-out dates
+- Suggested reorder quantities
+
+Clearly label all predictions as estimates.
+
+Do not automatically place orders.
+
+---
+
+14. VOICE-BASED REMINDER ASSISTANT
+
+Allow users to create reminders through voice or manual entry.
+
+Examples:
+
+- Remind me to collect Ramesh's payment tomorrow.
+- Remind me to pay my supplier on Friday.
+- Remind me to check stock next Monday.
+
+Support:
+
+- Reminder title
+- Date
+- Time
+- Reminder category
+- Completion status
+
+Do not claim that a notification was delivered unless the notification mechanism is actually implemented and verified.
+
+---
+
+15. UNIQUE VISUAL IDENTITY AND UI/UX DESIGN
+
+This is extremely important.
+
+Do not copy the visual identity, logo, layout or branding of existing billing applications.
+
+Create an original, premium, modern and recognisable design system for VyapaarVoice.
+
+Selected colour palette: TEAL + WARM ORANGE
+
+Primary colours:
+
+- Deep teal
+- Rich turquoise
+- Warm orange
+- Soft cream
+- Dark charcoal
+
+Use these colours consistently.
+
+Visual direction
+
+Create a premium 3D-inspired interface with:
+
+- Soft 3D depth
+- Glassmorphism cards
+- Layered dashboard panels
+- Subtle gradients
+- Soft shadows
+- Rounded corners
+- Floating 3D-inspired icons
+- Smooth transitions
+- Subtle lighting
+- Clear typography
+- Beautiful data visualisations
+
+Avoid excessive animations that make the app slow or difficult to use.
+
+Background
+
+Develop an original background identity using:
+
+- Soft teal gradients
+- Subtle abstract 3D shapes
+- Warm orange accent lighting
+- Minimal geometric patterns
+- Gentle depth effects
+
+Do not use the same background on every screen. Keep the overall design consistent while making each screen readable.
+
+Logo
+
+Create an original VyapaarVoice logo concept.
+
+The logo should combine:
+
+- Letter V
+- Sound-wave concept
+- Business growth symbol
+
+It should look professional and recognisable.
+
+Do not copy another company's logo.
+
+Main screens
+
+Design:
+
+1. Landing page
+2. Login page
+3. Registration page
+4. Business setup
+5. Main dashboard
+6. Voice assistant screen
+7. Sales management
+8. Customer and udhaar management
+9. Expense management
+10. Inventory
+11. Ledger and spreadsheet
+12. Financial reports
+13. AI Business Co-Pilot
+14. Accounting error detection
+15. Sales returns
+16. Audit assistant
+17. Invoice search
+18. Invoice and payment printing
+19. Feedback centre
+20. Digital business card builder
+21. Mini storefront
+22. Business insights
+23. Settings and profile
+
+The interface must be responsive and usable on mobile, tablet and desktop.
+
+---
+
+16. VOICE ASSISTANT WORKFLOW
+
+Implement the complete voice workflow:
+
+1. User presses the microphone button.
+2. Browser requests microphone permission.
+3. Voice is captured.
+4. Speech is converted into text.
+5. User can edit the transcription.
+6. The system identifies the intent.
+7. The AI extracts the required fields.
+8. The system checks whether information is missing.
+9. The user receives a confirmation screen.
+10. User confirms or edits the transaction.
+11. Backend validates the information.
+12. Database saves the transaction.
+13. Related financial and inventory records update.
+14. Dashboard and reports refresh.
+15. Assistant confirms the result.
+
+If microphone permission is denied, display a helpful explanation and offer manual entry.
+
+If a speech service is unavailable, do not pretend voice recognition succeeded.
+
+---
+
+17. FINANCIAL ACCURACY AND VALIDATION RULES
+This is a critical requirement.
+All financial calculations must be implemented through reliable, testable application logic.
+Use appropriate decimal/numeric handling for currency. Avoid floating-point rounding errors in financial calculations.
+Implement and test formulas such as:
+Net Sales = Gross Sales - Sales Returns - Applicable Discounts
+Gross Profit = Net Sales - Cost of Goods Sold
+Net Profit = Gross Profit - Operating Expenses
+Outstanding Customer Credit = Credit Given - Payments Received - Valid Adjustments
+Available Stock = Opening Stock + Stock Received + Valid Returns - Stock Sold - Stock Adjustments
+Adapt formulas where applicable to the actual transaction and accounting model.
+Additional rules:
+Validate transaction amounts.
+Prevent negative quantities where invalid.
+Prevent duplicate payment recording.
+Prevent invalid returns.
+Validate customer balances.
+Keep payment and credit records separate.
+Recalculate related reports after financial changes.
+Maintain transaction history.
+Show clear explanations for calculation differences.
+Do not silently overwrite records.
+Create automated tests for all important financial calculations.
+18. SECURITY AND DATA PRIVACY
+Implement:
+Supabase Row Level Security
+Protected API routes
+Server-side input validation
+Secure authentication
+Safe session handling
+Environment variable protection
+Database ownership checks
+Appropriate error handling
+Audit logs
+Never:
+Hardcode real passwords.
+Commit API keys.
+Expose database service-role credentials.
+Allow one business to access another business's records.
+Store passwords in plaintext.
+Fake successful authentication.
+19. API KEYS AND EXTERNAL SERVICES
+The application must start even when optional API keys are not configured.
+Create a .env.example file with placeholders.
+For missing integrations:
+Display a clear configuration message.
+Keep unaffected features working.
+Explain how to obtain and configure the required credentials.
+Do not invent credentials.
+Do not pretend an integration works.
+Google OAuth, Supabase, Gemini and external voice services must be genuine integrations when enabled.
+Keep all sensitive credentials on the server.
+20. ERROR HANDLING AND TESTING
+Test the application thoroughly.
+Check:
+Authentication
+Registration
+Login
+Logout
+Google OAuth configuration
+Password recovery
+Protected pages
+Database
+Create records
+Read records
+Update records
+Delete or cancel records safely
+Business-level data isolation
+Financial functionality
+Sales calculations
+Expense calculations
+Credit balances
+Payments
+Sales returns
+Profit and loss
+Stock updates
+Duplicate transaction prevention
+Voice
+Microphone permissions
+Transcription
+Language support
+Confirmation
+Manual fallback
+Error states
+UI
+Mobile responsiveness
+Desktop responsiveness
+Navigation
+Forms
+Tables
+Charts
+Empty states
+Loading states
+Error messages
+Run available type checks, linting and automated tests.
+Fix root causes rather than hiding errors or bypassing validation.
+Do not claim a feature works unless it has actually been implemented and tested.
+21. GITHUB PROJECT REQUIREMENTS
+The GitHub repository name is:
+vyapaarvoice
+Prepare the project for a public GitHub repository.
+Include:
+Complete source code
+Proper folder structure
+README.md
+.gitignore
+.env.example
+Database schema and migration files
+Setup instructions
+Environment configuration instructions
+Authentication setup instructions
+API documentation where appropriate
+Testing instructions
+Never commit secrets or credentials.
+Keep the project organised and understandable.
+The application should contain substantial original implementation code rather than just an unmodified starter template.
+22. BUILD FOR BHARAT ROUND 2 REQUIREMENTS
+Prepare the application so it can later be packaged with Docker.
+The Docker setup will be handled in a later step, so do not delay core application development for Docker.
+Keep the application compatible with a reproducible Docker setup.
+Important submission requirements:
+Public GitHub repository
+Working application
+Docker setup to be added and tested later
+Application starts without secret API keys
+.env.example
+At least approximately 300 lines of meaningful original code
+Working demonstration video
+Pitch deck PDF
+Prioritise the working product and reliable core workflow.
+23. USER COMMUNICATION AND REQUIRED INFORMATION
+This section is mandatory.
+I am the project owner and developer, but I may not have all the technical configuration details.
+Whenever you need anything from me, ASK ME CLEARLY.
+Examples:
+Supabase project URL
+Supabase anon/publishable key
+Google OAuth client credentials
+Gemini API key
+External speech service credentials
+Required permissions
+Configuration decisions
+Branding assets
+Missing business requirements
+For every required item, explain:
+What information or permission is needed?
+Why is it needed?
+Where can I obtain it?
+How do I configure it?
+Is it mandatory or optional?
+Which feature depends on it?
+Do not:
+Invent credentials.
+Create fake integrations.
+Pretend that external services are connected.
+Skip mandatory configuration without telling me.
+Replace real database functionality with fake local data.
+Make important architectural decisions that require my approval without explaining them.
+If a required detail is missing, pause the affected integration and ask me.
+You may continue developing independent features that do not depend on the missing information.
+When an error occurs:
+Identify the root cause.
+Explain it in simple language.
+Fix the actual issue.
+Run the relevant test again.
+Report whether the fix was successful.
+Keep me informed about:
+Completed features
+Features currently being developed
+Pending configuration
+Known limitations
+Tests performed
+Errors discovered
+Errors fixed
+Never claim that something is complete, connected, secure or working without verification.
+24. DEVELOPMENT APPROACH
+Do not attempt to generate the entire application as one enormous untested code dump.
+Develop it in clearly organised phases.
+PHASE 1: Project Foundation
+Project structure
+Dependencies
+TypeScript configuration
+Tailwind configuration
+Design system
+Supabase setup
+Database schema
+Authentication
+PHASE 2: Business Setup and Dashboard
+Business registration
+Business profile
+Dashboard
+Navigation
+Responsive layout
+PHASE 3: Core Business Management
+Sales
+Expenses
+Customers
+Udhaar
+Inventory
+Transaction history
+PHASE 4: Ledger and Financial Accuracy
+Automated ledger
+Financial calculations
+Sales returns
+Accounting validation
+Audit assistant
+PHASE 5: Reports and AI
+Financial reports
+Profit and loss
+AI Business Co-Pilot
+Business insights
+Daily briefing
+PHASE 6: Voice Functionality
+Speech recognition
+Multilingual interaction
+Voice transaction recording
+Confirmation workflow
+Spoken responses
+Manual fallback
+PHASE 7: Additional Features
+Smart invoice search
+Custom printing
+Feedback centre
+Digital business card builder
+Mini storefront
+Business health score
+Cash flow forecast
+Stock predictions
+Voice reminders
+PHASE 8: Integration and Testing
+Connect all modules
+Fix errors
+Verify database operations
+Test calculations
+Test authentication
+Test responsive layouts
+Test voice fallback
+Verify security and access controls
+At the end of each phase:
+Explain what has been completed.
+List what is still pending.
+Identify required configuration.
+Run relevant tests.
+Ask for my approval before making major architectural changes.
+25. FINAL PRODUCT EXPECTATION
+The final product should feel like a real, modern business-management platform.
+It must not be:
+A static dashboard.
+A collection of disconnected pages.
+A frontend-only mockup.
+A fake AI chatbot.
+A fake login screen.
+A hardcoded financial report.
+It should be a connected application in which:
+Authentication works.
+Business data is stored in the database.
+Transactions update financial records.
+Inventory changes correctly.
+Customer balances are accurate.
+Sales returns are handled properly.
+Accounting errors can be detected.
+Reports reflect actual transactions.
+AI answers use real business data.
+Voice interaction works where supported.
+Business cards can be created and shared.
+Missing external configuration is clearly communicated.
+Build VyapaarVoice as a reliable, multilingual AI Business Co-Pilot for Indian small businesses.
+Prioritise correctness, security, usability and a distinctive identity over unnecessary complexity.
+Start with PHASE 1.
+Before making assumptions about any missing configuration or credentials, ask me for the required information.
+Do not simply explain how to build the application. Start implementing the actual project files and working functionality in the available development environment.

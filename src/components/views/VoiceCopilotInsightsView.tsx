@@ -1,0 +1,757 @@
+import React, { useRef, useState } from 'react';
+import {
+  Activity,
+  Bot,
+  CheckCircle2,
+  Loader2,
+  Mic,
+  MicOff,
+  RotateCcw,
+  Send,
+  Sparkles,
+  TrendingUp,
+  Volume2,
+} from 'lucide-react';
+import type {
+  AppModuleId,
+  BusinessWorkspaceSnapshot,
+  LanguageCode,
+  ParsedVoiceCommand,
+  SystemDiagnostics,
+  VoiceActionResult,
+} from '../../../shared/types.ts';
+import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
+import { apiFetchJson } from '../../lib/api.ts';
+
+interface VoiceCopilotInsightsViewProps {
+  mode: 'voice' | 'copilot' | 'insights' | 'health_score' | 'cash_flow' | 'stock_prediction';
+  snapshot: BusinessWorkspaceSnapshot;
+  language: LanguageCode;
+  t: TranslationPack;
+  diagnostics: SystemDiagnostics | null;
+  apiHeaders: Record<string, string>;
+  onSnapshotUpdate: (snap: BusinessWorkspaceSnapshot) => void;
+  onNavigate: (module: AppModuleId) => void;
+}
+
+interface ChatTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> = ({
+  mode,
+  snapshot,
+  language,
+  t,
+  diagnostics,
+  apiHeaders,
+  onSnapshotUpdate,
+  onNavigate,
+}) => {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Voice assistant states
+  const [transcript, setTranscript] = useState('');
+  const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [previewCmd, setPreviewCmd] = useState<ParsedVoiceCommand | null>(null);
+  const [lastResult, setLastResult] = useState<VoiceActionResult | null>(null);
+  const [speakingBusy, setSpeakingBusy] = useState(false);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<BlobPart[]>([]);
+
+  // Co-Pilot Q&A states
+  const [copilotQ, setCopilotQ] = useState('');
+  const [chatHistory, setChatHistory] = useState<ChatTurn[]>([]);
+
+  // AI Strategic Insights state
+  const [insightsText, setInsightsText] = useState<string | null>(null);
+
+  const activeLangMeta = SUPPORTED_LANGUAGES.find((l) => l.code === language) || SUPPORTED_LANGUAGES[0];
+  const browserSpeechSupported =
+    typeof window !== 'undefined' &&
+    Boolean(
+      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+        .SpeechRecognition ||
+        (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+          .webkitSpeechRecognition
+    );
+
+  const handleToggleMic = async () => {
+    setError(null);
+    if (isRecording) {
+      recorderRef.current?.stop();
+      setIsRecording(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setError('Microphone capture is not supported in this browser. Type your command below instead.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
+      const recorder = new MediaRecorder(stream, { mimeType });
+      chunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const blob = new Blob(chunksRef.current, { type: mimeType });
+        if (blob.size < 100) return;
+        setIsTranscribing(true);
+        try {
+          const reader = new FileReader();
+          const b64 = await new Promise<string>((resolve, reject) => {
+            reader.onloadend = () => {
+              const res = String(reader.result || '');
+              resolve(res.split(',')[1] || '');
+            };
+            reader.onerror = () => reject(new Error('Failed to encode audio recording.'));
+            reader.readAsDataURL(blob);
+          });
+          const json = await apiFetchJson<{ transcript?: string }>('/api/voice/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...apiHeaders },
+            body: JSON.stringify({ audioBase64: b64, mimeType, language }),
+          });
+          if (!json.transcript) throw new Error('Transcription failed.');
+          setTranscript(json.transcript);
+          setPreviewCmd(null);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Unable to transcribe audio.');
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+      recorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `Microphone permission denied or unavailable: ${err.message}`
+          : 'Could not access microphone.'
+      );
+    }
+  };
+
+  const handleAnalyzeCommand = async (previewOnly: boolean) => {
+    setError(null);
+    if (!transcript.trim()) {
+      setError('Speak or type a command first.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const json = await apiFetchJson<{
+        preview?: ParsedVoiceCommand;
+        result?: VoiceActionResult;
+        snapshot?: BusinessWorkspaceSnapshot;
+      }>('/api/voice/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ transcript: transcript.trim(), language, previewOnly }),
+      });
+      if (json.preview) {
+        setPreviewCmd(json.preview);
+      }
+      if (json.result) {
+        setLastResult(json.result);
+        setPreviewCmd(null);
+      }
+      if (json.snapshot) {
+        onSnapshotUpdate(json.snapshot);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Voice command failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUndoDemoVoice = async (token: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>('/api/voice/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ undoToken: token }),
+      });
+      if (!json.snapshot) throw new Error('Undo failed.');
+      onSnapshotUpdate(json.snapshot);
+      setLastResult(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to undo action.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSpeakReply = async (textToSpeak: string) => {
+    setSpeakingBusy(true);
+    setError(null);
+    try {
+      const json = await apiFetchJson<{ audioBase64?: string; mimeType?: string }>('/api/voice/speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ text: textToSpeak }),
+      });
+      if (!json.audioBase64) throw new Error('Speech playback failed.');
+      const audio = new Audio(`data:${json.mimeType || 'audio/wav'};base64,${json.audioBase64}`);
+      await audio.play();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Audio playback failed.');
+    } finally {
+      setSpeakingBusy(false);
+    }
+  };
+
+  const handleAskCopilot = async (questionText: string) => {
+    const q = questionText.trim();
+    if (!q) return;
+    setError(null);
+    setChatHistory((prev) => [...prev, { role: 'user', text: q }]);
+    setCopilotQ('');
+    setBusy(true);
+    try {
+      const json = await apiFetchJson<{ answer?: string }>('/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ question: q, language }),
+      });
+      if (!json.answer) throw new Error('AI Co-Pilot request failed.');
+      setChatHistory((prev) => [...prev, { role: 'assistant', text: json.answer! }]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI Co-Pilot error.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGenerateInsights = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const json = await apiFetchJson<{ insights?: string }>('/api/reports/insights', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ language }),
+      });
+      if (!json.insights) throw new Error('Insights generation failed.');
+      setInsightsText(json.insights);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate advice.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (mode === 'voice') {
+    return (
+      <div className="space-y-6">
+        {error && (
+          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+        )}
+
+        <div className="vv-golden-banner rounded-3xl p-6 sm:p-8 text-[#291D14] space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <div className="text-xs font-bold text-[#9A3412]">
+                Active Voice Language: {activeLangMeta.nativeName} ({activeLangMeta.englishName})
+              </div>
+              <h2 className="text-2xl font-bold mt-1 text-[#291D14]">{t.voice.title}</h2>
+              <p className="text-xs text-[#5C4328] mt-1">{t.voice.subtitle}</p>
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleMic}
+              disabled={isTranscribing}
+              className={`inline-flex items-center gap-2 px-5 py-3 rounded-2xl text-xs font-bold transition-all shrink-0 ${
+                isRecording ? 'bg-red-600 text-white animate-pulse' : 'vv-amber-glow text-white hover:brightness-105'
+              }`}
+            >
+              {isTranscribing ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{t.voice.transcribing}</span>
+                </>
+              ) : isRecording ? (
+                <>
+                  <MicOff className="w-4 h-4" />
+                  <span>{t.voice.stopMic}</span>
+                </>
+              ) : (
+                <>
+                  <Mic className="w-4 h-4" />
+                  <span>{t.voice.startMic}</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="text-[11px] text-[#5C4328] bg-[#FFFDF5]/85 border border-amber-300/70 rounded-xl px-3.5 py-2">
+            Voice Speech Recognition: Using Gemini Server Transcription ({diagnostics?.geminiConfigured ? 'Ready' : 'Fallback Mode'})
+            {browserSpeechSupported ? ` · Browser Speech API (${activeLangMeta.bcp47}) detected.` : ' · Browser native SpeechRecognition unavailable; server recording + editable transcript enabled.'}
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-xs font-semibold text-[#7C2D12]">{t.voice.heardLabel}</label>
+            <textarea
+              rows={3}
+              value={transcript}
+              onChange={(e) => setTranscript(e.target.value)}
+              placeholder={t.voice.placeholder}
+              className="w-full px-4 py-3 text-sm bg-[#FFFDF5] border border-amber-300/90 rounded-2xl text-[#291D14] placeholder:text-[#8A6743] focus:outline-none focus:border-orange-500"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-[11px] text-[#6E4E37]">{t.voice.editTranscriptHint}</span>
+              <button
+                type="button"
+                disabled={busy || !transcript.trim()}
+                onClick={() => handleAnalyzeCommand(true)}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold vv-amber-glow text-white rounded-xl disabled:opacity-50"
+              >
+                {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{t.voice.execute}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-amber-300/60 space-y-2">
+            <div className="text-xs font-semibold text-[#7C2D12]">{t.voice.tryExamples}</div>
+            <div className="flex flex-wrap gap-2">
+              {t.voice.examples.map((ex) => (
+                <button
+                  key={ex}
+                  type="button"
+                  onClick={() => {
+                    setTranscript(ex);
+                    setPreviewCmd(null);
+                  }}
+                  className="text-left px-3 py-1.5 text-xs bg-[#FFFDF5] border border-amber-300/80 hover:bg-amber-100/80 rounded-xl text-[#4A2511]"
+                >
+                  “{ex}”
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Structured Confirmation Preview Card */}
+        {previewCmd && (
+          <div className="vv-surface-3d rounded-2xl p-6 space-y-4 border-2 border-orange-400">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/70 pb-3">
+              <div>
+                <div className="text-xs font-bold text-orange-700">REVIEW BEFORE SAVING</div>
+                <h3 className="text-lg font-bold text-stone-900">Detected Action: {previewCmd.intent}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewCmd(null)}
+                className="text-xs text-stone-500 hover:text-stone-900"
+              >
+                Discard
+              </button>
+            </div>
+
+            {previewCmd.needsClarification && (
+              <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 font-medium">
+                {previewCmd.clarificationQuestion || 'Please clarify missing details in the text box above.'}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 bg-amber-50/70 rounded-xl">
+                <div className="text-stone-500">Item / Title</div>
+                <div className="font-semibold text-stone-900 mt-0.5">
+                  {previewCmd.itemName || previewCmd.title || '-'}
+                </div>
+              </div>
+              <div className="p-3 bg-amber-50/70 rounded-xl">
+                <div className="text-stone-500">Amount</div>
+                <div className="font-mono font-bold text-stone-900 mt-0.5 tabular-nums">
+                  {previewCmd.amount ? `₹${previewCmd.amount.toLocaleString('en-IN')}` : '-'}
+                </div>
+              </div>
+              <div className="p-3 bg-amber-50/70 rounded-xl">
+                <div className="text-stone-500">Customer / Mode</div>
+                <div className="font-semibold text-stone-900 mt-0.5">
+                  {previewCmd.customerName || previewCmd.paymentMode || 'General'}
+                </div>
+              </div>
+              <div className="p-3 bg-amber-50/70 rounded-xl">
+                <div className="text-stone-500">Qty / Date</div>
+                <div className="font-semibold text-stone-900 mt-0.5">
+                  {previewCmd.quantity
+                    ? `${previewCmd.quantity} ${previewCmd.unit || ''}`
+                    : previewCmd.reminderDate || '-'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-stone-600">{previewCmd.replyText}</p>
+              {!previewCmd.needsClarification && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleAnalyzeCommand(false)}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                >
+                  {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                  <span>{t.voice.confirmSave}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Executed Result Banner */}
+        {lastResult && (
+          <div className="vv-surface-3d rounded-2xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold text-orange-700">{lastResult.actionSummary}</div>
+                <p className="text-sm font-medium text-stone-900 mt-1">{lastResult.replyText}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={speakingBusy}
+                  onClick={() => handleSpeakReply(lastResult.replyText)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
+                >
+                  {speakingBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  <span>{t.voice.listenReply}</span>
+                </button>
+                {lastResult.undoToken && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleUndoDemoVoice(lastResult.undoToken!)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-stone-100 text-stone-800 rounded-xl hover:bg-stone-200"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{t.voice.undo}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (mode === 'copilot') {
+    const starterQuestions = [
+      'What is my net profit after expenses and sales returns?',
+      'Which customers owe the highest pending Udhaar?',
+      'Which products are running low on stock and need reorder?',
+      'Summarize today’s cash vs UPI collections.',
+    ];
+    return (
+      <div className="space-y-6">
+        {error && (
+          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+        )}
+        <div className="vv-surface-3d rounded-2xl p-6 space-y-5">
+          <div className="flex items-center gap-2 border-b border-amber-200/60 pb-3">
+            <Bot className="w-5 h-5 text-orange-600" />
+            <div>
+              <h2 className="text-lg font-bold text-stone-900">{t.nav.copilot}</h2>
+              <p className="text-xs text-stone-500">
+                Answers in your selected language grounded strictly in your real database records.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {starterQuestions.map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => handleAskCopilot(q)}
+                className="px-3 py-1.5 text-xs bg-amber-50 border border-amber-200 rounded-xl hover:bg-amber-100 text-stone-800"
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-3 min-h-[220px] max-h-[420px] overflow-y-auto p-4 vv-surface-butter border border-amber-300/70 rounded-2xl">
+            {chatHistory.length === 0 ? (
+              <p className="text-xs text-[#6E4E37] text-center py-12">
+                Ask any financial, customer credit, or inventory question about your business.
+              </p>
+            ) : (
+              chatHistory.map((turn, idx) => (
+                <div
+                  key={idx}
+                  className={`p-3.5 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap ${
+                    turn.role === 'user'
+                      ? 'bg-[#FDE5B0] border border-amber-400/80 text-[#291D14] ml-8'
+                      : 'bg-[#FFFDF5] border border-amber-300/70 text-[#291D14] mr-8'
+                  }`}
+                >
+                  <div className="font-bold mb-1 text-[11px] text-[#9A3412]">
+                    {turn.role === 'user' ? 'You' : 'VyapaarVoice Co-Pilot'}
+                  </div>
+                  {turn.text}
+                </div>
+              ))
+            )}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleAskCopilot(copilotQ);
+            }}
+            className="flex gap-2"
+          >
+            <input
+              type="text"
+              value={copilotQ}
+              onChange={(e) => setCopilotQ(e.target.value)}
+              placeholder="Ask about sales, expenses, profit, credit, or stock..."
+              className="flex-1 px-4 py-2.5 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+            />
+            <button
+              type="submit"
+              disabled={busy || !copilotQ.trim()}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+            >
+              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              <span>Ask</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'insights') {
+    return (
+      <div className="space-y-6">
+        {error && (
+          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+        )}
+        <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-amber-200/60 pb-4">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-5 h-5 text-orange-600" />
+              <div>
+                <h2 className="text-lg font-bold text-stone-900">{t.nav.insights}</h2>
+                <p className="text-xs text-stone-500">
+                  Covers revenue growth, expense control, credit collection, inventory optimization, cash flow &amp; risks.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleGenerateInsights}
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+            >
+              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              <span>{t.common.generateAiAdvice}</span>
+            </button>
+          </div>
+
+          {insightsText ? (
+            <div className="p-5 bg-amber-50/50 border border-amber-200 rounded-2xl text-sm text-stone-800 whitespace-pre-wrap leading-relaxed">
+              {insightsText}
+            </div>
+          ) : (
+            <div className="py-12 text-center text-sm text-stone-500">
+              Click <strong>{t.common.generateAiAdvice}</strong> to generate structured recommendations tailored to your actual records.
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'health_score') {
+    const hs = snapshot.healthScore;
+    return (
+      <div className="space-y-6">
+        <div className="vv-golden-banner rounded-3xl p-6 sm:p-8 text-[#291D14] flex flex-wrap items-center justify-between gap-6">
+          <div className="space-y-1.5">
+            <div className="text-xs font-bold text-[#9A3412] flex items-center gap-1.5">
+              <Activity className="w-4 h-4 text-orange-600" />
+              <span>{t.nav.health_score}</span>
+            </div>
+            <div className="text-4xl font-bold font-mono tabular-nums text-[#291D14]">
+              {hs.hasEnoughData ? `${hs.overallScore} / 100` : 'Insufficient Data'}
+            </div>
+            <div className="text-sm text-[#7C2D12] font-semibold">Rating: {hs.grade}</div>
+            <p className="text-xs text-[#5C4328] max-w-2xl pt-1">{hs.methodologyNote}</p>
+          </div>
+          {!hs.hasEnoughData && (
+            <button
+              type="button"
+              onClick={() => onNavigate('sales')}
+              className="px-4 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+            >
+              Add Sales &amp; Products
+            </button>
+          )}
+        </div>
+
+        {hs.hasEnoughData && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {hs.factors.map((f) => (
+              <div key={f.key} className="vv-surface-3d rounded-2xl p-5 space-y-2">
+                <div className="flex items-center justify-between text-xs font-bold text-stone-900">
+                  <span>{f.label}</span>
+                  <span className="font-mono text-orange-700 tabular-nums">
+                    {f.score} / {f.maxScore}
+                  </span>
+                </div>
+                <div className="w-full h-2.5 bg-amber-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full vv-amber-glow rounded-full"
+                    style={{ width: `${Math.round((f.score / Math.max(1, f.maxScore)) * 100)}%` }}
+                  />
+                </div>
+                <p className="text-xs text-stone-600">{f.explanation}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (mode === 'cash_flow') {
+    const cf = snapshot.cashFlowForecast;
+    return (
+      <div className="space-y-6">
+        <div className="vv-surface-3d rounded-2xl p-6 space-y-5">
+          <div className="flex items-center gap-2 border-b border-amber-200/60 pb-3">
+            <TrendingUp className="w-5 h-5 text-orange-600" />
+            <div>
+              <h2 className="text-lg font-bold text-stone-900">{t.nav.cash_flow}</h2>
+              <p className="text-xs text-stone-500">
+                Computed exclusively from recorded Cash/UPI/Bank inflows &amp; expenses (pending Udhaar excluded until collected).
+              </p>
+            </div>
+          </div>
+
+          {!cf.hasEnoughData ? (
+            <div className="py-10 text-center space-y-3">
+              <p className="text-sm text-stone-600">{t.empty.noReports}</p>
+              <button
+                type="button"
+                onClick={() => onNavigate('payments')}
+                className="px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              >
+                Record Cash / UPI Activity
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="p-4 bg-amber-50/70 rounded-2xl border border-amber-200/60">
+                  <div className="text-xs text-stone-500">Recorded Cash Inflow</div>
+                  <div className="text-xl font-bold font-mono text-stone-900 mt-1 tabular-nums">
+                    ₹{cf.currentRecordedCashInflow.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-4 bg-amber-50/70 rounded-2xl border border-amber-200/60">
+                  <div className="text-xs text-stone-500">Recorded Cash Outflow</div>
+                  <div className="text-xl font-bold font-mono text-red-700 mt-1 tabular-nums">
+                    ₹{cf.currentRecordedCashOutflow.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-4 bg-amber-50/70 rounded-2xl border border-amber-200/60">
+                  <div className="text-xs text-stone-500">Estimated Cash Balance</div>
+                  <div className="text-xl font-bold font-mono text-stone-900 mt-1 tabular-nums">
+                    ₹{cf.estimatedCashBalance.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-4 vv-golden-banner text-[#291D14] rounded-2xl">
+                  <div className="text-xs font-semibold text-[#9A3412]">Projected 30-Day End Cash</div>
+                  <div className="text-xl font-bold font-mono mt-1 tabular-nums text-[#291D14]">
+                    ₹{cf.projected30DayEndBalance.toLocaleString('en-IN')}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 bg-[#FFFDF5] border border-amber-200/80 rounded-xl space-y-1.5 text-xs text-[#5C4328]">
+                <div className="font-bold text-[#291D14]">Methodology &amp; Assumptions</div>
+                {cf.assumptions.map((a) => (
+                  <div key={a}>• {a}</div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // STOCK DEMAND PREDICTION MODE
+  return (
+    <div className="space-y-6">
+      <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
+        <div className="border-b border-amber-200/60 pb-3">
+          <h2 className="text-lg font-bold text-stone-900">{t.nav.stock_prediction}</h2>
+          <p className="text-xs text-stone-500">
+            Estimates average daily usage and suggested 14-day reorder quantities based on recorded sales velocity.
+          </p>
+        </div>
+
+        {snapshot.stockPredictions.length === 0 ? (
+          <p className="text-sm text-stone-500 py-8 text-center">{t.empty.noProducts}</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-amber-200/70 text-stone-500">
+                  <th className="py-2.5 pr-3 font-semibold">Product</th>
+                  <th className="py-2.5 pr-3 text-right font-semibold">Available</th>
+                  <th className="py-2.5 pr-3 text-right font-semibold">Units Sold</th>
+                  <th className="py-2.5 pr-3 text-right font-semibold">Avg Daily Use</th>
+                  <th className="py-2.5 pr-3 text-right font-semibold">Est. Days Left</th>
+                  <th className="py-2.5 pr-3 font-semibold">Est. Stockout</th>
+                  <th className="py-2.5 text-right font-semibold">Suggested Reorder</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {snapshot.stockPredictions.map((p) => (
+                  <tr key={p.productId}>
+                    <td className="py-2.5 pr-3 font-semibold text-stone-900">{p.productName}</td>
+                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
+                      {p.availableStock} {p.unit}
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{p.unitsSoldInWindow}</td>
+                    <td className="py-2.5 pr-3 text-right font-mono tabular-nums">{p.avgDailyUsage}</td>
+                    <td className="py-2.5 pr-3 text-right font-mono font-bold tabular-nums text-orange-700">
+                      {p.estimatedDaysRemaining !== null ? `${p.estimatedDaysRemaining} d` : 'No sales yet'}
+                    </td>
+                    <td className="py-2.5 pr-3 tabular-nums text-stone-600">
+                      {p.estimatedStockoutDate || '—'}
+                    </td>
+                    <td className="py-2.5 text-right font-mono font-bold tabular-nums">
+                      {p.suggestedReorderQty > 0 ? `${p.suggestedReorderQty} ${p.unit}` : 'Stocked'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
