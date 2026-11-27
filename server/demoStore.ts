@@ -836,10 +836,11 @@ export function demoFindProduct(queryName?: string): ProductRecord | undefined {
 
 export function demoFindOrCreateCustomer(name: string, phone = ''): CustomerRecord {
   const clean = name.trim();
+  if (!clean) {
+    throw new Error('Customer name is required.');
+  }
   const q = clean.toLowerCase();
-  let cust = demoState.customers.find(
-    (c) => c.name.toLowerCase() === q || c.name.toLowerCase().includes(q) || q.includes(c.name.toLowerCase())
-  );
+  let cust = demoState.customers.find((c) => c.name.trim().toLowerCase() === q);
   if (!cust) {
     const now = new Date().toISOString();
     cust = {
@@ -909,7 +910,7 @@ export function demoCreateSale(input: CreateSaleInput) {
     customer = demoFindOrCreateCustomer(input.customerName.trim());
   }
 
-  const saleItems: SaleItemRecord[] = input.items.map((it) => {
+  const preparedItems = input.items.map((it) => {
     const matchedProd =
       (it.productId ? demoState.products.find((p) => p.id === it.productId) : undefined) ||
       demoFindProduct(it.productName);
@@ -917,7 +918,26 @@ export function demoCreateSale(input: CreateSaleInput) {
     const unitPrice = roundCurrency(Number(it.unitPrice));
     const itemDiscount = roundCurrency(Number(it.discountAmount || 0));
     const lineTotal = calculateLineTotal({ quantity: qty, unitPrice, discountAmount: itemDiscount });
+    return { matchedProd, it, qty, unitPrice, itemDiscount, lineTotal };
+  });
 
+  const grossAmount = roundCurrency(preparedItems.reduce((s, x) => s + x.lineTotal, 0));
+  const discountAmount = roundCurrency(Number(input.discountAmount || 0));
+  const taxAmount = roundCurrency(Number(input.taxAmount || 0));
+  const netAmount = roundCurrency(Math.max(0, grossAmount - discountAmount + taxAmount));
+  const paidAmount =
+    input.paymentMode === 'Udhaar'
+      ? roundCurrency(Number(input.paidAmount || 0))
+      : input.paymentMode === 'Mixed'
+        ? roundCurrency(Math.min(netAmount, Number(input.paidAmount || 0)))
+        : netAmount;
+
+  const creditDueCheck = roundCurrency(Math.max(0, netAmount - paidAmount));
+  if ((input.paymentMode === 'Udhaar' || creditDueCheck > 0) && !customer) {
+    throw new Error('Customer selection or customer name is required for Udhaar / credit sales.');
+  }
+
+  const saleItems: SaleItemRecord[] = preparedItems.map(({ matchedProd, it, qty, unitPrice, itemDiscount, lineTotal }) => {
     if (matchedProd) {
       const nextStock = Math.max(0, roundQty(matchedProd.availableStock - qty));
       const delta = roundQty(nextStock - matchedProd.availableStock);
@@ -952,17 +972,6 @@ export function demoCreateSale(input: CreateSaleInput) {
       lineTotal,
     };
   });
-
-  const grossAmount = roundCurrency(saleItems.reduce((s, x) => s + x.lineTotal, 0));
-  const discountAmount = roundCurrency(Number(input.discountAmount || 0));
-  const taxAmount = roundCurrency(Number(input.taxAmount || 0));
-  const netAmount = roundCurrency(Math.max(0, grossAmount - discountAmount + taxAmount));
-  const paidAmount =
-    input.paymentMode === 'Udhaar'
-      ? roundCurrency(Number(input.paidAmount || 0))
-      : input.paymentMode === 'Mixed'
-        ? roundCurrency(Math.min(netAmount, Number(input.paidAmount || 0)))
-        : netAmount;
 
   const sale: SaleRecord = {
     id: saleId,
@@ -1074,6 +1083,64 @@ export function demoCancelSale(saleId: string) {
     }
   }
 
+  // Reverse customer credit issued for this sale
+  const saleCreditEntries = demoState.creditTransactions.filter(
+    (ct) => ct.saleId === sale.id && ct.entryType === 'credit_given'
+  );
+  const creditToReverse =
+    saleCreditEntries.length > 0
+      ? roundCurrency(saleCreditEntries.reduce((s, ct) => s + ct.amount, 0))
+      : roundCurrency(Math.max(0, sale.netAmount - sale.paidAmount));
+  if (sale.customerId && creditToReverse > 0) {
+    const cust = demoState.customers.find((c) => c.id === sale.customerId);
+    if (cust) {
+      cust.totalAdjustments = roundCurrency(cust.totalAdjustments + creditToReverse);
+      cust.outstandingBalance = calculateOutstandingCredit({
+        creditGiven: cust.totalCredit,
+        paymentsReceived: cust.totalPaid,
+        validAdjustments: cust.totalAdjustments,
+      });
+      cust.updatedAt = now;
+      demoState.creditTransactions.unshift({
+        id: makeId('ct'),
+        businessId: DEMO_BIZ_ID,
+        customerId: cust.id,
+        customerName: cust.name,
+        saleId: sale.id,
+        entryType: 'adjustment',
+        amount: creditToReverse,
+        transactionDate: now.slice(0, 10),
+        note: `Cancelled invoice ${sale.invoiceNumber} — credit reversed`,
+        source: 'manual',
+        createdAt: now,
+      });
+    }
+  }
+
+  // Reverse incoming cash/UPI payment recorded on this cancelled sale for Cash Flow accuracy
+  const linkedIncoming = demoState.payments.filter(
+    (p) => p.saleId === sale.id && p.paymentDirection === 'incoming'
+  );
+  const paidToReverse = roundCurrency(linkedIncoming.reduce((s, p) => s + p.amount, 0));
+  if (paidToReverse > 0) {
+    demoState.payments.unshift({
+      id: makeId('pay'),
+      businessId: DEMO_BIZ_ID,
+      customerId: sale.customerId || null,
+      customerName: sale.customerName,
+      saleId: sale.id,
+      invoiceNumber: sale.invoiceNumber,
+      paymentDirection: 'outgoing_refund',
+      amount: paidToReverse,
+      paymentMode: sale.paymentMode === 'UPI' ? 'UPI' : 'Cash',
+      paymentDate: now.slice(0, 10),
+      referenceNumber: '',
+      note: `Payment reversal for cancelled invoice ${sale.invoiceNumber}`,
+      source: 'manual',
+      createdAt: now,
+    });
+  }
+
   demoState.auditLogs.unshift({
     id: makeId('aud'),
     businessId: DEMO_BIZ_ID,
@@ -1081,7 +1148,7 @@ export function demoCancelSale(saleId: string) {
     entityId: sale.id,
     action: 'sale.cancelled',
     beforeData: { status: 'completed', netAmount: sale.netAmount },
-    afterData: { status: 'cancelled' },
+    afterData: { status: 'cancelled', creditReversed: creditToReverse, paymentReversed: paidToReverse },
     createdAt: now,
   });
 
@@ -1434,8 +1501,15 @@ export function demoUpsertProduct(input: {
   mode?: 'set' | 'add' | 'subtract';
 }) {
   const now = new Date().toISOString();
-  const existing =
-    (input.id ? demoState.products.find((p) => p.id === input.id) : undefined) || demoFindProduct(input.name);
+  let existing: ProductRecord | undefined;
+  if (input.id) {
+    existing = demoState.products.find((p) => p.id === input.id);
+    if (!existing) {
+      throw new Error('Product not found.');
+    }
+  } else {
+    existing = demoFindProduct(input.name);
+  }
 
   if (existing) {
     const prevStock = existing.availableStock;
@@ -1446,7 +1520,13 @@ export function demoUpsertProduct(input: {
           ? Math.max(0, roundQty(prevStock - input.availableStock))
           : Math.max(0, roundQty(input.availableStock));
     existing.availableStock = nextStock;
-    if (input.name.trim()) existing.name = input.name.trim();
+    if (input.name.trim()) {
+      const cleanName = input.name.trim();
+      existing.name = cleanName;
+      if (!existing.aliases.includes(cleanName.toLowerCase())) {
+        existing.aliases = [...existing.aliases, cleanName.toLowerCase()];
+      }
+    }
     if (input.category?.trim()) existing.category = input.category.trim();
     if (input.unit?.trim()) existing.unit = input.unit.trim();
     if (input.purchasePrice !== undefined) existing.purchasePrice = roundCurrency(input.purchasePrice);
@@ -1572,6 +1652,16 @@ export function demoApplyAccountingFix(issueId: string) {
     const latestMove = demoState.stockMovements.find((m) => m.productId === issue.entityId);
     if (prod && latestMove) {
       prod.availableStock = latestMove.balanceAfter;
+    }
+  } else if (issue.issueType === 'customer_balance_mismatch') {
+    const cust = demoState.customers.find((c) => c.id === issue.entityId);
+    if (cust) {
+      cust.outstandingBalance = calculateOutstandingCredit({
+        creditGiven: cust.totalCredit,
+        paymentsReceived: cust.totalPaid,
+        validAdjustments: cust.totalAdjustments,
+      });
+      cust.updatedAt = now;
     }
   }
 

@@ -6,6 +6,7 @@ import type { User } from '@supabase/supabase-js';
 import type {
   BusinessWorkspaceSnapshot,
   LanguageCode,
+  ParsedVoiceCommand,
   PaymentMode,
   VoiceActionResult,
 } from './shared/types.ts';
@@ -75,6 +76,16 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Load local .env file if present when running standalone via node/tsx
+try {
+  const envFile = path.join(__dirname, '.env');
+  if (fs.existsSync(envFile) && typeof process.loadEnvFile === 'function') {
+    process.loadEnvFile(envFile);
+  }
+} catch {
+  // Ignore missing or unreadable .env
+}
 
 const VALID_LANGS: LanguageCode[] = ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'];
 
@@ -197,6 +208,10 @@ app.post('/api/sales', async (req, res) => {
     const body = req.body as CreateSaleInput;
     if (!Array.isArray(body.items) || body.items.length === 0) {
       res.status(400).json({ error: 'At least one item line is required to create a sale.' });
+      return;
+    }
+    if (body.paymentMode === 'Udhaar' && !body.customerId && !body.customerName?.trim()) {
+      res.status(400).json({ error: 'Customer name or selection is required for Udhaar sales.' });
       return;
     }
     const snapshot =
@@ -686,19 +701,30 @@ app.post('/api/voice/command', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
-    const { transcript, language, previewOnly } = req.body as {
+    const { transcript, language, previewOnly, confirmedCommand } = req.body as {
       transcript: string;
       language?: LanguageCode;
       previewOnly?: boolean;
+      confirmedCommand?: ParsedVoiceCommand;
     };
-    if (!transcript?.trim()) {
+    if (!transcript?.trim() && !confirmedCommand) {
       res.status(400).json({ error: 'Voice or text command cannot be empty.' });
       return;
     }
 
     const prefLang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
     const currentSnap = await getSnapshotForContext(ctx);
-    const parsed = await parseVoiceCommandWithGemini(transcript.trim(), prefLang, currentSnap);
+    const parsed: ParsedVoiceCommand =
+      !previewOnly && confirmedCommand && confirmedCommand.intent
+        ? {
+            ...confirmedCommand,
+            needsClarification: false,
+            detectedLanguage: confirmedCommand.detectedLanguage || prefLang,
+            replyText:
+              confirmedCommand.replyText ||
+              `Confirmed ${confirmedCommand.intent} entry.`,
+          }
+        : await parseVoiceCommandWithGemini(transcript.trim(), prefLang, currentSnap);
 
     if (parsed.needsClarification || previewOnly) {
       res.json({
@@ -740,9 +766,15 @@ app.post('/api/voice/command', async (req, res) => {
           parsed.paymentMode === 'UPI' || parsed.paymentMode === 'Udhaar' || parsed.paymentMode === 'Mixed'
             ? parsed.paymentMode
             : 'Cash';
+        if ((paymentMode === 'Udhaar' || paymentMode === 'Mixed') && !parsed.customerName?.trim()) {
+          res.status(400).json({
+            error: 'Customer name is required for Udhaar or Mixed credit sales.',
+          });
+          return;
+        }
         const unitPrice = parsed.unitPrice && parsed.unitPrice > 0 ? parsed.unitPrice : computedAmount / qty;
         const saleInput: CreateSaleInput = {
-          customerName: parsed.customerName,
+          customerName: parsed.customerName?.trim() || undefined,
           paymentMode,
           discountAmount: parsed.discountAmount || 0,
           source: 'voice',
@@ -764,7 +796,8 @@ app.post('/api/voice/command', async (req, res) => {
             : await dbCreateSale(ctx.user, saleInput);
         actionSummary = `Recorded Sale: ${saleInput.items[0].productName} · ₹${computedAmount.toLocaleString('en-IN')} (${paymentMode})`;
       } else {
-        actionSummary = 'Amount is needed before saving this sale.';
+        res.status(400).json({ error: 'A positive Rupee amount is needed before saving this sale.' });
+        return;
       }
     } else if (parsed.intent === 'RECORD_EXPENSE') {
       if (parsed.amount && parsed.amount > 0) {
@@ -902,8 +935,8 @@ app.post('/api/voice/speak', async (req, res) => {
       res.status(400).json({ error: 'Text is required.' });
       return;
     }
-    const audioBase64 = await synthesizeSpeechWithGemini(text.trim());
-    res.json({ audioBase64, mimeType: 'audio/wav' });
+    const { audioBase64, mimeType } = await synthesizeSpeechWithGemini(text.trim());
+    res.json({ audioBase64, mimeType });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to synthesize speech.' });
   }
@@ -1000,10 +1033,13 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: {
-          server: httpServer,
-          clientPort: 443,
-        },
+        hmr:
+          process.env.DISABLE_HMR === 'true'
+            ? false
+            : {
+                server: httpServer,
+                clientPort: 443,
+              },
       },
       appType: 'spa',
     });

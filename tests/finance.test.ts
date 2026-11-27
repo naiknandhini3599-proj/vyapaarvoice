@@ -253,3 +253,106 @@ test('Health score, Cash Flow Forecast, and Stock Predictions handle empty & act
   assert.equal(stockPred.length, 1);
   assert.equal(stockPred[0].estimatedDaysRemaining, null);
 });
+
+test('demoStore exact customer matching, edit, Udhaar sale + cancel credit reversal, and returns', async () => {
+  const {
+    demoCancelSale,
+    demoCreateSale,
+    demoFindOrCreateCustomer,
+    demoRecordSalesReturn,
+    demoUpsertCustomer,
+    demoUpsertProduct,
+    getDemoWorkspaceSnapshot,
+  } = await import('../server/demoStore.ts');
+
+  const initial = getDemoWorkspaceSnapshot();
+  assert.ok(initial.customers.length > 0);
+
+  // Exact match check: "Ram" must NOT match "Ramesh Patil"
+  const ramesh = demoFindOrCreateCustomer('Ramesh Patil');
+  const ram = demoFindOrCreateCustomer('Ram');
+  assert.notEqual(ram.id, ramesh.id);
+  assert.equal(ram.name, 'Ram');
+
+  // Edit customer by ID
+  const editedSnap = demoUpsertCustomer({
+    id: ram.id,
+    name: 'Ram Verma',
+    phone: '9876543210',
+    address: 'Pune Camp',
+  }).snapshot;
+  const updatedRam = editedSnap.customers.find((c) => c.id === ram.id);
+  assert.equal(updatedRam?.name, 'Ram Verma');
+  assert.equal(updatedRam?.phone, '9876543210');
+
+  // Create & Edit product by ID (with rename)
+  const prodRes = demoUpsertProduct({
+    name: 'Test Toor Dal',
+    category: 'Pulses',
+    unit: 'kg',
+    purchasePrice: 120,
+    sellingPrice: 150,
+    availableStock: 20,
+    minStockLevel: 4,
+    mode: 'set',
+  });
+  const testProd = prodRes.product;
+  const renamedSnap = demoUpsertProduct({
+    id: testProd.id,
+    name: 'Premium Toor Dal',
+    availableStock: 25,
+    mode: 'set',
+  }).snapshot;
+  assert.equal(renamedSnap.products.find((p) => p.id === testProd.id)?.name, 'Premium Toor Dal');
+
+  // Udhaar sale without customer throws
+  assert.throws(() =>
+    demoCreateSale({
+      paymentMode: 'Udhaar',
+      items: [{ productId: testProd.id, productName: 'Premium Toor Dal', quantity: 2, unitPrice: 150 }],
+    })
+  );
+
+  // Udhaar sale with customer reduces stock and adds credit, then cancel reverses BOTH stock & credit
+  const beforeCredit = renamedSnap.customers.find((c) => c.id === ram.id)!.outstandingBalance;
+  const udhaarSaleRes = demoCreateSale({
+    customerId: ram.id,
+    customerName: 'Ram Verma',
+    paymentMode: 'Udhaar',
+    items: [{ productId: testProd.id, productName: 'Premium Toor Dal', quantity: 3, unitPrice: 150 }],
+  });
+  assert.equal(udhaarSaleRes.snapshot.products.find((p) => p.id === testProd.id)?.availableStock, 22);
+  assert.equal(
+    udhaarSaleRes.snapshot.customers.find((c) => c.id === ram.id)?.outstandingBalance,
+    beforeCredit + 450
+  );
+
+  const cancelledSnap = demoCancelSale(udhaarSaleRes.sale.id)!;
+  assert.equal(cancelledSnap.products.find((p) => p.id === testProd.id)?.availableStock, 25);
+  assert.equal(cancelledSnap.customers.find((c) => c.id === ram.id)?.outstandingBalance, beforeCredit);
+
+  // Cash sale + partial sales return restores stock and prevents over-return
+  const cashSaleRes = demoCreateSale({
+    paymentMode: 'Cash',
+    items: [{ productId: testProd.id, productName: 'Premium Toor Dal', quantity: 4, unitPrice: 150 }],
+  });
+  const cashItem = cashSaleRes.sale.items[0];
+  const retSnap = demoRecordSalesReturn({
+    saleId: cashSaleRes.sale.id,
+    saleItemId: cashItem.id,
+    returnedQuantity: 1,
+    refundMode: 'Cash',
+    reason: 'Opened pack',
+  }).snapshot;
+  assert.equal(retSnap.products.find((p) => p.id === testProd.id)?.availableStock, 22);
+  assert.throws(() =>
+    demoRecordSalesReturn({
+      saleId: cashSaleRes.sale.id,
+      saleItemId: cashItem.id,
+      returnedQuantity: 5,
+      refundMode: 'Cash',
+      reason: 'Over return',
+    })
+  );
+});
+

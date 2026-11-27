@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { Loader2, Minus, Package, Plus, RotateCcw, Trash2 } from 'lucide-react';
-import type { BusinessWorkspaceSnapshot } from '../../../shared/types.ts';
+import { Loader2, Minus, Package, Pencil, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import type { BusinessWorkspaceSnapshot, ProductRecord } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
 
@@ -24,6 +24,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [filterLowOnly, setFilterLowOnly] = useState(false);
 
   // Inventory form
+  const [editingProdId, setEditingProdId] = useState<string | null>(null);
   const [prodName, setProdName] = useState('');
   const [prodCategory, setProdCategory] = useState('Grains & Staples');
   const [prodUnit, setProdUnit] = useState('kg');
@@ -33,15 +34,40 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [prodMin, setProdMin] = useState('5');
 
   // Sales Return form
-  const returnableSales = snapshot.sales.filter((s) => s.status !== 'cancelled' && s.items.length > 0);
+  const returnableSales = snapshot.sales.filter(
+    (s) => s.status !== 'cancelled' && s.items.some((it) => it.quantity - it.returnedQuantity > 0.0001)
+  );
   const [retSaleId, setRetSaleId] = useState(returnableSales[0]?.id || '');
   const selectedSale = returnableSales.find((s) => s.id === retSaleId) || returnableSales[0];
   const [retItemId, setRetItemId] = useState('');
   const selectedItem =
-    selectedSale?.items.find((i) => i.id === retItemId) || selectedSale?.items[0];
+    selectedSale?.items.find((i) => i.id === retItemId && i.quantity - i.returnedQuantity > 0.0001) ||
+    selectedSale?.items.find((i) => i.quantity - i.returnedQuantity > 0.0001) ||
+    selectedSale?.items[0];
   const [retQty, setRetQty] = useState('1');
   const [retRefundMode, setRetRefundMode] = useState<'Cash' | 'UPI' | 'CreditAdjustment'>('Cash');
   const [retReason, setRetReason] = useState('');
+
+  const handleStartEditProduct = (p: ProductRecord) => {
+    setEditingProdId(p.id);
+    setProdName(p.name);
+    setProdCategory(p.category);
+    setProdUnit(p.unit);
+    setProdCost(String(p.purchasePrice));
+    setProdSell(String(p.sellingPrice));
+    setProdStock(String(p.availableStock));
+    setProdMin(String(p.minStockLevel));
+    setError(null);
+  };
+
+  const handleCancelEditProduct = () => {
+    setEditingProdId(null);
+    setProdName('');
+    setProdCost('');
+    setProdSell('');
+    setProdStock('');
+    setProdMin('5');
+  };
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,6 +79,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...apiHeaders },
         body: JSON.stringify({
+          id: editingProdId || undefined,
           name: prodName.trim(),
           category: prodCategory,
           unit: prodUnit,
@@ -65,10 +92,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       });
       if (!json.snapshot) throw new Error(json.error || 'Failed to save product.');
       onSnapshotUpdate(json.snapshot);
-      setProdName('');
-      setProdCost('');
-      setProdSell('');
-      setProdStock('');
+      handleCancelEditProduct();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save product.');
     } finally {
@@ -160,9 +184,23 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
         )}
 
         <form onSubmit={handleSaveProduct} className="vv-surface-3d rounded-2xl p-6 space-y-4">
-          <div className="flex items-center gap-2 border-b border-amber-200/60 pb-3">
-            <Package className="w-5 h-5 text-orange-600" />
-            <h2 className="text-lg font-bold text-stone-900">Add / Update Inventory Product</h2>
+          <div className="flex items-center justify-between gap-2 border-b border-amber-200/60 pb-3">
+            <div className="flex items-center gap-2">
+              <Package className="w-5 h-5 text-orange-600" />
+              <h2 className="text-lg font-bold text-stone-900">
+                {editingProdId ? 'Edit Inventory Product' : 'Add / Update Inventory Product'}
+              </h2>
+            </div>
+            {editingProdId && (
+              <button
+                type="button"
+                onClick={handleCancelEditProduct}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-stone-600 hover:text-stone-900"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancel Edit</span>
+              </button>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
@@ -257,7 +295,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
               className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
             >
               {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-              <span>Save Product</span>
+              <span>{editingProdId ? 'Update Product' : 'Save Product'}</span>
             </button>
           </div>
         </form>
@@ -332,6 +370,14 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                               title="Increase 1"
                             >
                               <Plus className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditProduct(p)}
+                              className="p-1 text-stone-700 hover:bg-amber-100 rounded-md"
+                              title="Edit Product"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
                             </button>
                             <button
                               type="button"

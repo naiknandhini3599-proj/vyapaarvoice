@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentParameters } from '@google/genai';
 import type {
   BusinessWorkspaceSnapshot,
   LanguageCode,
@@ -15,21 +15,141 @@ const LANGUAGE_LABELS: Record<LanguageCode, string> = {
   ta: 'Tamil (தமிழ்)',
 };
 
-function getAiClient(): GoogleGenAI {
+const PRIMARY_TEXT_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_TEXT_MODEL = 'gemini-3.1-flash-lite';
+
+function getAiClient(apiVersion?: 'v1beta'): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Add GEMINI_API_KEY in AI Studio Settings > Secrets and restart the server. Manual ledger and accounting features remain available.'
+      'GEMINI_API_KEY is not configured. Add GEMINI_API_KEY in Settings > Secrets and restart the server. Manual ledger and accounting features remain available.'
     );
   }
   return new GoogleGenAI({
     apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
+}
+
+function formatGeminiError(err: unknown): { status: number; message: string; retryable: boolean; modelUnavailable: boolean } {
+  const raw = err instanceof Error ? err.message : String(err || 'Gemini request failed');
+  let parsedCode: number | undefined;
+  let parsedStatus: string | undefined;
+  let parsedMessage: string | undefined;
+
+  try {
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const obj = JSON.parse(jsonMatch[0]) as {
+        error?: { code?: number; message?: string; status?: string };
+        code?: number;
+        message?: string;
+        status?: string;
+      };
+      const inner = obj.error || obj;
+      parsedCode = inner.code;
+      parsedStatus = inner.status;
+      parsedMessage = inner.message;
+    }
+  } catch {
+    // Keep raw message if not JSON
+  }
+
+  const lower = `${raw} ${parsedMessage || ''} ${parsedStatus || ''}`.toLowerCase();
+  if (parsedCode === 400 && lower.includes('api_key')) {
+    return {
+      status: 400,
+      message: 'Invalid Gemini API key. Check GEMINI_API_KEY in Settings > Secrets.',
+      retryable: false,
+      modelUnavailable: false,
+    };
+  }
+  if (parsedCode === 403 || lower.includes('permission_denied')) {
+    return {
+      status: 403,
+      message: 'Gemini API permission denied. Verify GEMINI_API_KEY in Settings > Secrets.',
+      retryable: false,
+      modelUnavailable: false,
+    };
+  }
+  if (parsedCode === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    return {
+      status: 429,
+      message: 'Gemini API rate limit reached temporarily. Please wait a moment and try again.',
+      retryable: true,
+      modelUnavailable: true,
+    };
+  }
+  if (
+    parsedCode === 503 ||
+    parsedCode === 502 ||
+    parsedCode === 504 ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('fetch failed') ||
+    lower.includes('timeout')
+  ) {
+    return {
+      status: 503,
+      message: parsedMessage || 'AI service is temporarily busy due to high demand. Please try again in a few seconds.',
+      retryable: true,
+      modelUnavailable: true,
+    };
+  }
+
+  return {
+    status: parsedCode && parsedCode >= 400 && parsedCode < 600 ? parsedCode : 500,
+    message: parsedMessage || raw,
+    retryable: false,
+    modelUnavailable: false,
+  };
+}
+
+async function sleep(ms: number) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function generateTextWithResilience(
+  buildParams: (model: string, thinkingLevel: ThinkingLevel) => GenerateContentParameters
+) {
+  const ai = getAiClient();
+  const attempts: { model: string; thinking: ThinkingLevel; delayMs: number }[] = [
+    { model: PRIMARY_TEXT_MODEL, thinking: ThinkingLevel.LOW, delayMs: 0 },
+    { model: PRIMARY_TEXT_MODEL, thinking: ThinkingLevel.LOW, delayMs: 600 },
+    { model: FALLBACK_TEXT_MODEL, thinking: ThinkingLevel.MINIMAL, delayMs: 300 },
+  ];
+
+  let lastError: unknown;
+  for (const attempt of attempts) {
+    if (attempt.delayMs > 0) {
+      await sleep(attempt.delayMs);
+    }
+    try {
+      const params = buildParams(attempt.model, attempt.thinking);
+      return await ai.models.generateContent({
+        ...params,
+        config: {
+          ...params.config,
+          thinkingConfig: { thinkingLevel: attempt.thinking },
+        },
+      });
+    } catch (err) {
+      lastError = err;
+      const info = formatGeminiError(err);
+      if (!info.retryable) {
+        throw new Error(info.message);
+      }
+    }
+  }
+
+  const finalInfo = formatGeminiError(lastError);
+  throw new Error(finalInfo.message);
 }
 
 function summarizeSnapshotForPrompt(snap: BusinessWorkspaceSnapshot): string {
@@ -79,25 +199,29 @@ export async function transcribeAudioWithGemini(
 ): Promise<string> {
   const ai = getAiClient();
   const langLabel = LANGUAGE_LABELS[languageHint] || 'Hindi, Marathi, Gujarati, Kannada, Telugu, Tamil, or English';
+  const normalizedMime = (mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-3.5-transcribe',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: mimeType || 'audio/webm',
-            data: base64Audio,
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.5-transcribe',
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: normalizedMime,
+              data: base64Audio,
+            },
           },
-        },
-        {
-          text: `Transcribe this Indian small-business voice command accurately in its spoken language (${langLabel}). Preserve numbers, Rupee amounts, customer names, and product names faithfully. Return only the clean transcription text without quotes or extra commentary.`,
-        },
-      ],
-    },
-  });
-
-  return (response.text ?? '').trim();
+          {
+            text: `Transcribe this Indian small-business voice command accurately in its spoken language (${langLabel}). Preserve numbers, Rupee amounts, customer names, and product names faithfully. Return only the clean transcription text without quotes or extra commentary.`,
+          },
+        ],
+      },
+    });
+    return (response.text ?? '').trim();
+  } catch (err) {
+    throw new Error(formatGeminiError(err).message);
+  }
 }
 
 function parseModelJson<T>(rawText: string, contextLabel: string): T {
@@ -123,7 +247,6 @@ export async function parseVoiceCommandWithGemini(
   preferredLanguage: LanguageCode,
   snapshot: BusinessWorkspaceSnapshot
 ): Promise<ParsedVoiceCommand> {
-  const ai = getAiClient();
   const langName = LANGUAGE_LABELS[preferredLanguage] || 'English';
   const todayIso = new Date().toISOString().slice(0, 10);
 
@@ -141,15 +264,15 @@ Classify the user's command into exactly one intent:
 - QUERY_REPORT: Asking about today's sales, profit, expenses, udhaar total, or low stock.
 - UNKNOWN: Unrelated or unclear.
 
-If a critical financial detail is missing or ambiguous (e.g., sale/expense/udhaar with no Rupee amount and no matching product price, or udhaar without a customer name), set needsClarification = true and write clarificationQuestion in ${langName}. Never invent missing amounts.
+If a critical financial detail is missing or ambiguous (e.g., sale/expense/udhaar with no Rupee amount and no matching product price, or udhaar/payment without a customer name), set needsClarification = true and write clarificationQuestion in ${langName}. Never invent missing amounts.
 
 Live Store Context:
 ${summarizeSnapshotForPrompt(snapshot)}
 
 Write "replyText" in natural, warm ${langName} confirming the extracted entry or answering the report question with exact ₹ numbers.`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateTextWithResilience((model) => ({
+    model,
     contents: `Command: "${transcript}"`,
     config: {
       systemInstruction,
@@ -184,7 +307,7 @@ Write "replyText" in natural, warm ${langName} confirming the extracted entry or
         required: ['intent', 'detectedLanguage', 'replyText'],
       },
     },
-  });
+  }));
 
   const raw = response.text ?? '{}';
   return parseModelJson<ParsedVoiceCommand>(raw, 'Voice command parser');
@@ -195,20 +318,19 @@ export async function askBusinessCopilotWithGemini(
   snapshot: BusinessWorkspaceSnapshot,
   language: LanguageCode
 ): Promise<string> {
-  const ai = getAiClient();
   const langName = LANGUAGE_LABELS[language] || 'English';
 
   const systemInstruction = `You are the VyapaarVoice AI Business Co-Pilot for "${snapshot.business.name}".
 Answer the user's question in ${langName} strictly using the verified database figures provided below.
 Never invent numbers, fake transactions, or unsupported estimates. If the user asks about a period or product with no recorded data, say so clearly and tell them what to record. Keep the answer concise, structured, and actionable.`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateTextWithResilience((model) => ({
+    model,
     contents: `Verified Business Snapshot:\n${summarizeSnapshotForPrompt(snapshot)}\n\nUser Question: ${question}`,
     config: {
       systemInstruction,
     },
-  });
+  }));
 
   return (response.text ?? '').trim();
 }
@@ -217,7 +339,6 @@ export async function generateBusinessInsightsWithGemini(
   snapshot: BusinessWorkspaceSnapshot,
   language: LanguageCode
 ): Promise<string> {
-  const ai = getAiClient();
   const langName = LANGUAGE_LABELS[language] || 'English';
 
   const prompt = `Analyze this Indian business's live financial snapshot and provide structured Business Insights in ${langName}.
@@ -235,10 +356,10 @@ Strict rule: Only cite figures present in the snapshot below. Clearly distinguis
 Snapshot:
 ${summarizeSnapshotForPrompt(snapshot)}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateTextWithResilience((model) => ({
+    model,
     contents: prompt,
-  });
+  }));
 
   return (response.text ?? '').trim();
 }
@@ -247,17 +368,16 @@ export async function generateDailyBriefingWithGemini(
   snapshot: BusinessWorkspaceSnapshot,
   language: LanguageCode
 ): Promise<string> {
-  const ai = getAiClient();
   const langName = LANGUAGE_LABELS[language] || 'English';
 
   const prompt = `Write a concise, practical daily shop briefing in ${langName} (4-5 bullet points max) for "${snapshot.business.name}" using ONLY the verified snapshot below. Highlight today's sales/profit, pending customer credit follow-ups, low stock alerts, and any urgent reminders or audit alerts.
 
 ${summarizeSnapshotForPrompt(snapshot)}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateTextWithResilience((model) => ({
+    model,
     contents: prompt,
-  });
+  }));
 
   return (response.text ?? '').trim();
 }
@@ -275,11 +395,10 @@ export async function designBusinessCardWithGemini(
   accentColor: string;
   templateId: 'golden-3d' | 'saffron-classic' | 'charcoal-amber';
 }> {
-  const ai = getAiClient();
   const langName = LANGUAGE_LABELS[language] || 'English';
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+  const response = await generateTextWithResilience((model) => ({
+    model,
     contents: `Create a professional digital business card & mini storefront profile for "${snapshot.business.name}" (${snapshot.business.businessType}, ${snapshot.business.location}).
 User's design instructions: "${promptText}"
 Write tagline and description in ${langName}. Suggest golden-yellow, warm-orange, amber, or deep-charcoal hex colors matching the brand.`,
@@ -299,7 +418,7 @@ Write tagline and description in ${langName}. Suggest golden-yellow, warm-orange
         required: ['tagline', 'description', 'openingHours', 'categories', 'primaryColor', 'accentColor', 'templateId'],
       },
     },
-  });
+  }));
 
   return parseModelJson<{
     tagline: string;
@@ -312,50 +431,46 @@ Write tagline and description in ${langName}. Suggest golden-yellow, warm-orange
   }>(response.text ?? '{}', 'Business card designer');
 }
 
-export async function synthesizeSpeechWithGemini(text: string): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Add GEMINI_API_KEY in AI Studio Settings > Secrets and restart the server.'
-    );
-  }
-  const ai = new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-  const response = await ai.models.generateContent({
-    model: 'gemini-3.8-flash-lite-tts',
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            text,
-            speechMetadata: {
-              style: 'Warm, clear, helpful Indian business assistant',
+export async function synthesizeSpeechWithGemini(
+  text: string
+): Promise<{ audioBase64: string; mimeType: string }> {
+  const ai = getAiClient('v1beta');
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text,
+              speechMetadata: {
+                style: 'Warm, clear, helpful Indian business assistant',
+              },
             },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: 'Kore' },
           },
-        ],
-      },
-    ],
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: 'Kore' },
         },
       },
-    },
-  });
+    });
 
-  const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-  if (!base64Audio) {
-    throw new Error('Speech synthesis did not return audio data.');
+    const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+    const base64Audio = inline?.data;
+    if (!base64Audio) {
+      throw new Error('Speech synthesis did not return audio data.');
+    }
+    return {
+      audioBase64: base64Audio,
+      mimeType: inline?.mimeType || 'audio/wav',
+    };
+  } catch (err) {
+    throw new Error(formatGeminiError(err).message);
   }
-  return base64Audio;
 }

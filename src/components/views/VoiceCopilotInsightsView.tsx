@@ -56,11 +56,13 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const [transcript, setTranscript] = useState('');
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [voiceEngine, setVoiceEngine] = useState<'gemini' | 'browser'>('gemini');
   const [previewCmd, setPreviewCmd] = useState<ParsedVoiceCommand | null>(null);
   const [lastResult, setLastResult] = useState<VoiceActionResult | null>(null);
   const [speakingBusy, setSpeakingBusy] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
+  const speechRecRef = useRef<{ stop: () => void } | null>(null);
 
   // Co-Pilot Q&A states
   const [copilotQ, setCopilotQ] = useState('');
@@ -70,21 +72,85 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const [insightsText, setInsightsText] = useState<string | null>(null);
 
   const activeLangMeta = SUPPORTED_LANGUAGES.find((l) => l.code === language) || SUPPORTED_LANGUAGES[0];
-  const browserSpeechSupported =
-    typeof window !== 'undefined' &&
-    Boolean(
-      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
-        .SpeechRecognition ||
-        (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
-          .webkitSpeechRecognition
-    );
+  const getSpeechRecognitionCtor = () => {
+    if (typeof window === 'undefined') return null;
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((ev: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((ev: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+  };
+  const browserSpeechSupported = Boolean(getSpeechRecognitionCtor());
 
   const handleToggleMic = async () => {
     setError(null);
     if (isRecording) {
-      recorderRef.current?.stop();
+      speechRecRef.current?.stop();
+      speechRecRef.current = null;
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        recorderRef.current.stop();
+      }
       setIsRecording(false);
       return;
+    }
+
+    const SpeechCtor = getSpeechRecognitionCtor();
+    const useBrowserEngine = (voiceEngine === 'browser' && Boolean(SpeechCtor)) || (!navigator.mediaDevices?.getUserMedia && Boolean(SpeechCtor));
+
+    if (useBrowserEngine && SpeechCtor) {
+      try {
+        const recognition = new SpeechCtor();
+        recognition.lang = activeLangMeta.bcp47;
+        recognition.interimResults = true;
+        recognition.continuous = true;
+        recognition.onresult = (ev) => {
+          const joined = Array.from(ev.results)
+            .map((r) => r[0]?.transcript || '')
+            .join(' ')
+            .trim();
+          if (joined) {
+            setTranscript(joined);
+            setPreviewCmd(null);
+          }
+        };
+        recognition.onerror = (ev) => {
+          if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+            setError('Microphone permission was denied. Allow mic access in browser settings or type your command below.');
+          } else if (ev.error && ev.error !== 'aborted') {
+            setError(`Browser speech recognition error (${ev.error}). Try Gemini Audio or type your command.`);
+          }
+          setIsRecording(false);
+        };
+        recognition.onend = () => {
+          setIsRecording(false);
+          speechRecRef.current = null;
+        };
+        speechRecRef.current = recognition;
+        recognition.start();
+        setIsRecording(true);
+        return;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to start browser speech recognition.');
+        return;
+      }
     }
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -141,9 +207,9 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     }
   };
 
-  const handleAnalyzeCommand = async (previewOnly: boolean) => {
+  const handleAnalyzeCommand = async (previewOnly: boolean, confirmedOverride?: ParsedVoiceCommand) => {
     setError(null);
-    if (!transcript.trim()) {
+    if (!transcript.trim() && !confirmedOverride) {
       setError('Speak or type a command first.');
       return;
     }
@@ -156,7 +222,12 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       }>('/api/voice/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({ transcript: transcript.trim(), language, previewOnly }),
+        body: JSON.stringify({
+          transcript: transcript.trim(),
+          language,
+          previewOnly,
+          confirmedCommand: !previewOnly ? confirmedOverride || previewCmd || undefined : undefined,
+        }),
       });
       if (json.preview) {
         setPreviewCmd(json.preview);
@@ -207,6 +278,18 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       const audio = new Audio(`data:${json.mimeType || 'audio/wav'};base64,${json.audioBase64}`);
       await audio.play();
     } catch (err) {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(textToSpeak);
+          utter.lang = activeLangMeta.bcp47;
+          window.speechSynthesis.speak(utter);
+          setSpeakingBusy(false);
+          return;
+        } catch {
+          // Fall through to error message
+        }
+      }
       setError(err instanceof Error ? err.message : 'Audio playback failed.');
     } finally {
       setSpeakingBusy(false);
@@ -296,9 +379,35 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
             </button>
           </div>
 
-          <div className="text-[11px] text-[#5C4328] bg-[#FFFDF5]/85 border border-amber-300/70 rounded-xl px-3.5 py-2">
-            Voice Speech Recognition: Using Gemini Server Transcription ({diagnostics?.geminiConfigured ? 'Ready' : 'Fallback Mode'})
-            {browserSpeechSupported ? ` · Browser Speech API (${activeLangMeta.bcp47}) detected.` : ' · Browser native SpeechRecognition unavailable; server recording + editable transcript enabled.'}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5C4328] bg-[#FFFDF5]/85 border border-amber-300/70 rounded-xl px-3.5 py-2">
+            <span>
+              Speech Engine:{' '}
+              {voiceEngine === 'browser' && browserSpeechSupported
+                ? `Browser Live Speech (${activeLangMeta.bcp47})`
+                : `Gemini Server Audio (${diagnostics?.geminiConfigured ? 'Ready' : 'Check Key'})`}
+            </span>
+            {browserSpeechSupported && (
+              <div className="inline-flex p-0.5 bg-amber-100/80 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setVoiceEngine('gemini')}
+                  className={`px-2 py-0.5 rounded-md font-semibold ${
+                    voiceEngine === 'gemini' ? 'bg-[#FFFDF5] text-[#291D14] shadow-xs' : 'text-[#6E4E37]'
+                  }`}
+                >
+                  Gemini Audio
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVoiceEngine('browser')}
+                  className={`px-2 py-0.5 rounded-md font-semibold ${
+                    voiceEngine === 'browser' ? 'bg-[#FFFDF5] text-[#291D14] shadow-xs' : 'text-[#6E4E37]'
+                  }`}
+                >
+                  Browser Live ({activeLangMeta.bcp47})
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -344,12 +453,12 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
           </div>
         </div>
 
-        {/* Structured Confirmation Preview Card */}
+        {/* Structured Editable Confirmation Preview Card */}
         {previewCmd && (
           <div className="vv-surface-3d rounded-2xl p-6 space-y-4 border-2 border-orange-400">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/70 pb-3">
               <div>
-                <div className="text-xs font-bold text-orange-700">REVIEW BEFORE SAVING</div>
+                <div className="text-xs font-bold text-orange-700">REVIEW &amp; EDIT BEFORE SAVING</div>
                 <h3 className="text-lg font-bold text-stone-900">Detected Action: {previewCmd.intent}</h3>
               </div>
               <button
@@ -363,52 +472,123 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
 
             {previewCmd.needsClarification && (
               <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 font-medium">
-                {previewCmd.clarificationQuestion || 'Please clarify missing details in the text box above.'}
+                {previewCmd.clarificationQuestion || 'Please fill or clarify the missing fields below before saving.'}
               </div>
             )}
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="p-3 bg-amber-50/70 rounded-xl">
-                <div className="text-stone-500">Item / Title</div>
-                <div className="font-semibold text-stone-900 mt-0.5">
-                  {previewCmd.itemName || previewCmd.title || '-'}
-                </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 bg-amber-50/70 rounded-xl space-y-1">
+                <label className="block text-stone-500">Item / Title</label>
+                <input
+                  type="text"
+                  value={previewCmd.itemName ?? previewCmd.title ?? ''}
+                  onChange={(e) =>
+                    setPreviewCmd((prev) =>
+                      prev ? { ...prev, itemName: e.target.value, title: e.target.value } : prev
+                    )
+                  }
+                  placeholder="Item or expense title"
+                  className="w-full px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-semibold text-stone-900"
+                />
               </div>
-              <div className="p-3 bg-amber-50/70 rounded-xl">
-                <div className="text-stone-500">Amount</div>
-                <div className="font-mono font-bold text-stone-900 mt-0.5 tabular-nums">
-                  {previewCmd.amount ? `₹${previewCmd.amount.toLocaleString('en-IN')}` : '-'}
-                </div>
+              <div className="p-3 bg-amber-50/70 rounded-xl space-y-1">
+                <label className="block text-stone-500">Amount (₹)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={previewCmd.amount ?? ''}
+                  onChange={(e) =>
+                    setPreviewCmd((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            amount: e.target.value === '' ? undefined : Number(e.target.value),
+                            needsClarification: false,
+                          }
+                        : prev
+                    )
+                  }
+                  placeholder="0"
+                  className="w-full px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-mono font-bold text-stone-900"
+                />
               </div>
-              <div className="p-3 bg-amber-50/70 rounded-xl">
-                <div className="text-stone-500">Customer / Mode</div>
-                <div className="font-semibold text-stone-900 mt-0.5">
-                  {previewCmd.customerName || previewCmd.paymentMode || 'General'}
-                </div>
+              <div className="p-3 bg-amber-50/70 rounded-xl space-y-1">
+                <label className="block text-stone-500">Customer Name</label>
+                <input
+                  type="text"
+                  value={previewCmd.customerName ?? ''}
+                  onChange={(e) =>
+                    setPreviewCmd((prev) =>
+                      prev ? { ...prev, customerName: e.target.value, needsClarification: false } : prev
+                    )
+                  }
+                  placeholder="Walk-in or Customer"
+                  className="w-full px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-semibold text-stone-900"
+                />
               </div>
-              <div className="p-3 bg-amber-50/70 rounded-xl">
-                <div className="text-stone-500">Qty / Date</div>
-                <div className="font-semibold text-stone-900 mt-0.5">
-                  {previewCmd.quantity
-                    ? `${previewCmd.quantity} ${previewCmd.unit || ''}`
-                    : previewCmd.reminderDate || '-'}
-                </div>
+              <div className="p-3 bg-amber-50/70 rounded-xl space-y-1">
+                <label className="block text-stone-500">
+                  {previewCmd.intent === 'CREATE_REMINDER' ? 'Reminder Date' : 'Payment Mode / Qty'}
+                </label>
+                {previewCmd.intent === 'CREATE_REMINDER' ? (
+                  <input
+                    type="date"
+                    value={previewCmd.reminderDate ?? new Date().toISOString().slice(0, 10)}
+                    onChange={(e) =>
+                      setPreviewCmd((prev) => (prev ? { ...prev, reminderDate: e.target.value } : prev))
+                    }
+                    className="w-full px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-semibold text-stone-900"
+                  />
+                ) : (
+                  <div className="flex gap-1.5">
+                    <select
+                      value={previewCmd.paymentMode || 'Cash'}
+                      onChange={(e) =>
+                        setPreviewCmd((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                paymentMode: e.target.value as ParsedVoiceCommand['paymentMode'],
+                              }
+                            : prev
+                        )
+                      }
+                      className="w-1/2 px-2 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-semibold text-stone-900"
+                    >
+                      <option value="Cash">Cash</option>
+                      <option value="UPI">UPI</option>
+                      <option value="Udhaar">Udhaar</option>
+                      <option value="Mixed">Mixed</option>
+                    </select>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={previewCmd.quantity ?? 1}
+                      onChange={(e) =>
+                        setPreviewCmd((prev) =>
+                          prev ? { ...prev, quantity: Number(e.target.value) || 1 } : prev
+                        )
+                      }
+                      className="w-1/2 px-2 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-mono text-stone-900"
+                    />
+                  </div>
+                )}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-stone-600">{previewCmd.replyText}</p>
-              {!previewCmd.needsClarification && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleAnalyzeCommand(false)}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
-                >
-                  {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                  <span>{t.voice.confirmSave}</span>
-                </button>
-              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleAnalyzeCommand(false, previewCmd)}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              >
+                {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                <span>{t.voice.confirmSave}</span>
+              </button>
             </div>
           </div>
         )}

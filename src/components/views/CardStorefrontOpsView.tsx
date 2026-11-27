@@ -96,6 +96,27 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     typeof window !== 'undefined' ? `${window.location.origin}/?store=${encodeURIComponent(storeSlug)}` : '';
 
   useEffect(() => {
+    setTemplateId(snapshot.businessCard.templateId || 'golden-3d');
+    setTagline(snapshot.businessCard.tagline || '');
+    setDescription(snapshot.businessCard.description || '');
+    setOpeningHours(snapshot.businessCard.openingHours || '8:00 AM - 9:30 PM');
+    setCardAddress(snapshot.businessCard.address || snapshot.business.location || '');
+    setCardContact(snapshot.businessCard.contactNumber || snapshot.business.phone || '');
+    setIsPublished(Boolean(snapshot.businessCard.isPublished));
+  }, [snapshot.businessCard, snapshot.business.location, snapshot.business.phone]);
+
+  useEffect(() => {
+    setProfName(snapshot.business.name);
+    setProfOwner(snapshot.business.ownerName);
+    setProfType(snapshot.business.businessType);
+    setProfLoc(snapshot.business.location);
+    setProfAddr(snapshot.business.address);
+    setProfPhone(snapshot.business.phone);
+    setProfGstReg(snapshot.business.gstRegistered);
+    setProfGstin(snapshot.business.gstin || '');
+  }, [snapshot.business]);
+
+  useEffect(() => {
     if (!publicStoreUrl) return;
     QRCode.toDataURL(publicStoreUrl, { width: 170, margin: 1 })
       .then((url) => setQrUrl(url))

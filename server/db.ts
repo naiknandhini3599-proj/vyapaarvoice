@@ -544,15 +544,16 @@ export async function dbUpdateBusiness(user: User, patch: Partial<BusinessProfil
 async function dbFindOrCreateCustomer(bizId: string, name: string, phone = ''): Promise<string> {
   const admin = requireAdmin();
   const clean = name.trim();
+  if (!clean) {
+    throw new Error('Customer name is required.');
+  }
   const { data: existingList } = await admin
     .from('customers')
     .select('id, name')
     .eq('business_id', bizId);
 
   const q = clean.toLowerCase();
-  const match = (existingList || []).find(
-    (c) => c.name.toLowerCase() === q || c.name.toLowerCase().includes(q)
-  );
+  const match = (existingList || []).find((c) => c.name.trim().toLowerCase() === q);
   if (match) return match.id;
 
   const { data: created, error } = await admin
@@ -614,6 +615,11 @@ export async function dbCreateSale(user: User, input: CreateSaleInput) {
       : input.paymentMode === 'Mixed'
         ? roundCurrency(Math.min(netAmount, Number(input.paidAmount || 0)))
         : netAmount;
+
+  const creditDueCheck = roundCurrency(Math.max(0, netAmount - paidAmount));
+  if ((input.paymentMode === 'Udhaar' || creditDueCheck > 0) && !customerId) {
+    throw new Error('Customer selection or customer name is required for Udhaar / credit sales.');
+  }
 
   const { count } = await admin
     .from('sales')
@@ -774,7 +780,73 @@ export async function dbCancelSale(user: User, saleId: string) {
       }
     }
   }
-  await logAudit(biz.id, user.id, 'sale', saleId, 'sale.cancelled', { status: sale.status }, { status: 'cancelled' });
+  // Reverse customer credit issued on this cancelled sale
+  const { data: creditRows } = await admin
+    .from('credit_transactions')
+    .select('amount')
+    .eq('sale_id', saleId)
+    .eq('entry_type', 'credit_given');
+  const creditToReverse =
+    creditRows && creditRows.length > 0
+      ? roundCurrency(creditRows.reduce((s, r) => s + num(r.amount), 0))
+      : roundCurrency(Math.max(0, num(sale.net_amount) - num(sale.paid_amount)));
+
+  if (sale.customer_id && creditToReverse > 0) {
+    const { data: cust } = await admin
+      .from('customers')
+      .select('total_adjustments')
+      .eq('id', sale.customer_id)
+      .maybeSingle();
+    if (cust) {
+      await admin
+        .from('customers')
+        .update({ total_adjustments: roundCurrency(num(cust.total_adjustments) + creditToReverse) })
+        .eq('id', sale.customer_id);
+      await admin.from('credit_transactions').insert({
+        business_id: biz.id,
+        customer_id: sale.customer_id,
+        sale_id: saleId,
+        entry_type: 'adjustment',
+        amount: creditToReverse,
+        transaction_date: new Date().toISOString().slice(0, 10),
+        note: `Cancelled invoice ${sale.invoice_number} — credit reversed`,
+        source: 'manual',
+        created_by: user.id,
+      });
+    }
+  }
+
+  // Reverse incoming cash/UPI payment linked to this cancelled sale
+  const { data: incomingPays } = await admin
+    .from('payments')
+    .select('amount')
+    .eq('sale_id', saleId)
+    .eq('payment_direction', 'incoming');
+  const paidToReverse = roundCurrency((incomingPays || []).reduce((s, p) => s + num(p.amount), 0));
+  if (paidToReverse > 0) {
+    await admin.from('payments').insert({
+      business_id: biz.id,
+      customer_id: sale.customer_id || null,
+      sale_id: saleId,
+      payment_direction: 'outgoing_refund',
+      amount: paidToReverse,
+      payment_mode: sale.payment_mode === 'UPI' ? 'UPI' : 'Cash',
+      payment_date: new Date().toISOString().slice(0, 10),
+      note: `Payment reversal for cancelled invoice ${sale.invoice_number}`,
+      source: 'manual',
+      created_by: user.id,
+    });
+  }
+
+  await logAudit(
+    biz.id,
+    user.id,
+    'sale',
+    saleId,
+    'sale.cancelled',
+    { status: sale.status },
+    { status: 'cancelled', creditReversed: creditToReverse, paymentReversed: paidToReverse }
+  );
   return fetchWorkspaceSnapshot(user);
 }
 
@@ -1117,9 +1189,13 @@ export async function dbUpsertProduct(
   const biz = await ensureUserBusiness(user);
   const { data: existingList } = await admin.from('products').select('*').eq('business_id', biz.id);
   const q = input.name.trim().toLowerCase();
-  const existing =
-    (input.id ? (existingList || []).find((p) => p.id === input.id) : undefined) ||
-    (existingList || []).find((p) => p.name.toLowerCase() === q);
+  let existing = input.id ? (existingList || []).find((p) => p.id === input.id) : undefined;
+  if (input.id && !existing) {
+    throw new Error('Product not found.');
+  }
+  if (!input.id) {
+    existing = (existingList || []).find((p) => p.name.toLowerCase() === q);
+  }
 
   if (existing) {
     const prevStock = num(existing.available_stock);
@@ -1131,7 +1207,14 @@ export async function dbUpsertProduct(
           : Math.max(0, roundQty(input.availableStock));
 
     const updates: Record<string, unknown> = { available_stock: nextStock };
-    if (input.name.trim()) updates.name = input.name.trim();
+    if (input.name.trim()) {
+      const cleanName = input.name.trim();
+      updates.name = cleanName;
+      const curAliases = Array.isArray(existing.aliases) ? existing.aliases : [];
+      if (!curAliases.includes(cleanName.toLowerCase())) {
+        updates.aliases = [...curAliases, cleanName.toLowerCase()];
+      }
+    }
     if (input.category?.trim()) updates.category = input.category.trim();
     if (input.unit?.trim()) updates.unit = input.unit.trim();
     if (input.purchasePrice !== undefined) updates.purchase_price = roundCurrency(input.purchasePrice);
@@ -1282,6 +1365,39 @@ export async function dbApplyAccountingFix(user: User, issueId: string) {
         .eq('id', issue.entityId)
         .eq('business_id', snap.business.id);
     }
+  } else if (issue.issueType === 'customer_balance_mismatch') {
+    const { data: custCreditRows } = await admin
+      .from('credit_transactions')
+      .select('entry_type, amount')
+      .eq('business_id', snap.business.id)
+      .eq('customer_id', issue.entityId);
+    const { data: custPayRows } = await admin
+      .from('payments')
+      .select('amount')
+      .eq('business_id', snap.business.id)
+      .eq('customer_id', issue.entityId)
+      .eq('payment_direction', 'incoming')
+      .is('sale_id', null);
+    const totalCredit = roundCurrency(
+      (custCreditRows || [])
+        .filter((r) => r.entry_type === 'credit_given')
+        .reduce((s, r) => s + num(r.amount), 0)
+    );
+    const totalAdj = roundCurrency(
+      (custCreditRows || [])
+        .filter((r) => r.entry_type === 'adjustment')
+        .reduce((s, r) => s + num(r.amount), 0)
+    );
+    const totalPaid = roundCurrency((custPayRows || []).reduce((s, p) => s + num(p.amount), 0));
+    await admin
+      .from('customers')
+      .update({
+        total_credit: totalCredit,
+        total_paid: totalPaid,
+        total_adjustments: totalAdj,
+      })
+      .eq('id', issue.entityId)
+      .eq('business_id', snap.business.id);
   }
 
   await logAudit(snap.business.id, user.id, issue.entityType, issue.entityId, `audit_fix.${issue.issueType}`, null, {

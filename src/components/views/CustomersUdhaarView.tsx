@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Copy, CreditCard, Loader2, MessageCircle, Plus, Search, UserCheck, Users } from 'lucide-react';
+import { Check, Copy, CreditCard, Loader2, MessageCircle, Pencil, Plus, Search, UserCheck, Users, X } from 'lucide-react';
 import type { BusinessWorkspaceSnapshot, CustomerRecord, LanguageCode } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
@@ -30,6 +30,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
   const [copiedReminderId, setCopiedReminderId] = useState<string | null>(null);
 
   // Add/Edit Customer form
+  const [editingCustId, setEditingCustId] = useState<string | null>(null);
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
   const [custAddress, setCustAddress] = useState('');
@@ -56,6 +57,23 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
   const selectedCustomer: CustomerRecord | undefined =
     snapshot.customers.find((c) => c.id === selectedCustomerId) || filteredCustomers[0];
 
+  const handleStartEditCustomer = (cust: CustomerRecord) => {
+    setEditingCustId(cust.id);
+    setCustName(cust.name);
+    setCustPhone(cust.phone || '');
+    setCustAddress(cust.address || '');
+    setCustNotes(cust.notes || '');
+    setError(null);
+  };
+
+  const handleCancelEditCustomer = () => {
+    setEditingCustId(null);
+    setCustName('');
+    setCustPhone('');
+    setCustAddress('');
+    setCustNotes('');
+  };
+
   const handleAddCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -66,18 +84,16 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...apiHeaders },
         body: JSON.stringify({
+          id: editingCustId || undefined,
           name: custName.trim(),
           phone: custPhone.trim(),
           address: custAddress.trim(),
           notes: custNotes.trim(),
         }),
       });
-      if (!json.snapshot) throw new Error(json.error || 'Failed to add customer.');
+      if (!json.snapshot) throw new Error(json.error || 'Failed to save customer.');
       onSnapshotUpdate(json.snapshot);
-      setCustName('');
-      setCustPhone('');
-      setCustAddress('');
-      setCustNotes('');
+      handleCancelEditCustomer();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save customer.');
     } finally {
@@ -172,9 +188,23 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
       {/* Top Forms: Customer Directory vs Udhaar/Payment */}
       {mode === 'customers' ? (
         <form onSubmit={handleAddCustomer} className="vv-surface-3d rounded-2xl p-6 space-y-4">
-          <div className="flex items-center gap-2 border-b border-amber-200/60 pb-3">
-            <Users className="w-5 h-5 text-orange-600" />
-            <h2 className="text-lg font-bold text-stone-900">Add Customer Profile</h2>
+          <div className="flex items-center justify-between gap-2 border-b border-amber-200/60 pb-3">
+            <div className="flex items-center gap-2">
+              <Users className="w-5 h-5 text-orange-600" />
+              <h2 className="text-lg font-bold text-stone-900">
+                {editingCustId ? 'Edit Customer Profile' : 'Add Customer Profile'}
+              </h2>
+            </div>
+            {editingCustId && (
+              <button
+                type="button"
+                onClick={handleCancelEditCustomer}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-stone-600 hover:text-stone-900"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Cancel Edit</span>
+              </button>
+            )}
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <input
@@ -214,7 +244,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
               className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl hover:brightness-105"
             >
               {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-              <span>Add Customer</span>
+              <span>{editingCustId ? 'Update Customer' : 'Add Customer'}</span>
             </button>
           </div>
         </form>
@@ -394,7 +424,19 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
             <>
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-amber-200/60 pb-4">
                 <div>
-                  <h3 className="text-lg font-bold text-stone-900">{selectedCustomer.name}</h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-lg font-bold text-stone-900">{selectedCustomer.name}</h3>
+                    {mode === 'customers' && (
+                      <button
+                        type="button"
+                        onClick={() => handleStartEditCustomer(selectedCustomer)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-100 hover:bg-amber-200 text-amber-950 rounded-lg"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>Edit</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="text-xs text-stone-500 mt-0.5">
                     {selectedCustomer.phone || 'No phone'} · {selectedCustomer.address || 'No address'}
                   </div>
