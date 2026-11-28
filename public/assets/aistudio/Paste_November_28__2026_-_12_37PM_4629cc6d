@@ -1,0 +1,823 @@
+VYAPAARVOICE – CRITICAL FUNCTIONAL FIXES AND REAL-WORLD APPLICATION IMPROVEMENTS
+
+PROJECT OWNER'S INSTRUCTIONS
+
+We are continuing development of the existing VyapaarVoice application.
+
+The application already has a frontend, backend, Supabase integration, Gemini integration, voice assistant, authentication, business management modules and a warm saffron/amber/cream visual identity.
+
+I do NOT want you to rebuild the application.
+
+I do NOT want you to redesign the frontend.
+
+I do NOT want you to delete existing modules or working functionality.
+
+Preserve the existing design, layout, landing page, sidebar, navigation, components, colours and overall user experience.
+
+Your responsibility is to inspect the existing code, identify the actual root causes of the problems described below, and repair the existing implementation.
+
+Do not simply add buttons or make the UI look functional.
+
+Every requested feature must work end to end.
+
+Do not use fake data, simulated success messages, hardcoded customer products or dummy notifications as substitutes for real functionality.
+
+Work carefully and test every change.
+
+---
+
+1. GOOGLE SIGN-IN – CRITICAL AUTHENTICATION ISSUE
+
+Google Sign-In is still not working correctly.
+
+The previous implementation report stated that Google OAuth was configured, but actual interactive authentication has not been successfully verified.
+
+The application currently displays a message explaining that Google Sign-In cannot complete inside the embedded AI Studio Preview iframe.
+
+I understand that embedded iframe restrictions can prevent OAuth navigation.
+
+However, this explanation must not become the normal user-facing experience of the actual deployed application.
+
+Required behaviour
+
+A. When a user opens the deployed application in a normal browser:
+
+1. The user should see the Login and Register options.
+2. Existing users should be able to log in using email and password.
+3. New users should be able to register.
+4. Users should also be able to choose Continue with Google.
+5. Google authentication should follow the normal OAuth redirect process.
+6. After successful Google authentication, the user should return to VyapaarVoice.
+7. The authenticated session should be restored.
+8. The user should enter their own business workspace.
+
+B. Persistent login:
+
+If a user has already logged in successfully:
+
+- Closing the application must not automatically log them out.
+- Reopening the application should restore the valid session.
+- Refreshing the page should not unnecessarily ask for login.
+- Reopening the shared application URL on the same device should restore the session while it remains valid.
+- If the session expires, use secure token refresh where supported.
+- If the user explicitly logs out, clear the session.
+
+C. Multiple users:
+
+This application must support multiple independent users.
+
+It must not be restricted to one specific Google account.
+
+Each registered user must have their own authenticated identity and isolated business records.
+
+D. Technical investigation:
+
+Inspect:
+
+- Supabase Google provider.
+- Google OAuth Client ID and Secret configuration.
+- Authorized redirect URI.
+- Supabase Site URL.
+- Additional Redirect URLs.
+- PKCE callback handling.
+- Session persistence.
+- Auth state listeners.
+- Callback error handling.
+- Production and development URLs.
+
+Do not use manual cross-origin window.location or window.top navigation workarounds.
+
+Do not claim Google authentication is fixed until the complete redirect, callback, session restoration and logout flow has been tested in a normal browser.
+
+If the actual deployed URL or Google Cloud configuration is incorrect, identify the exact setting that needs correction.
+
+Do not expose OAuth errors unnecessarily to normal customers.
+
+---
+
+2. VOICE ASSISTANT – MICROPHONE AND SPEECH-TO-TEXT REPAIR
+
+This is one of the most important features of VyapaarVoice.
+
+The application is designed for small shopkeepers, including people who may not be comfortable typing.
+
+Voice input must work reliably on both mobile phones and laptops.
+
+Current problems
+
+- Mobile recording sometimes starts.
+- Laptop microphone recording is not reliably detecting spoken words.
+- Sometimes recording appears to work, but the user's actual speech is not detected.
+- Speech-to-text results must preserve the spoken language.
+- Voice recording, transcription and transaction processing must be connected properly.
+
+Required workflow
+
+STEP 1: User opens Voice Assistant.
+
+STEP 2: User selects their preferred language.
+
+STEP 3: User grants microphone permission.
+
+STEP 4: User presses Start Recording.
+
+STEP 5: The application captures actual microphone input.
+
+STEP 6: The application records audio using a supported audio format.
+
+STEP 7: The recorded audio is sent to the configured speech-to-text model.
+
+STEP 8: The recognised words automatically appear in the existing text area.
+
+STEP 9: The user can review and edit the transcription.
+
+STEP 10: The user can select Analyze and Preview.
+
+STEP 11: AI identifies the transaction type and extracts the required information.
+
+STEP 12: The user confirms the transaction.
+
+STEP 13: The backend saves it.
+
+STEP 14: The dashboard updates.
+
+Important language requirement
+
+The language spoken by the user must be preserved.
+
+Examples:
+
+Example 1 – English:
+
+Spoken:
+"Today I made sales of 2,500 rupees."
+
+Transcription:
+"Today I made sales of 2,500 rupees."
+
+Example 2 – Hindi:
+
+Spoken:
+"आज ढाई हजार रुपये की बिक्री हुई।"
+
+Transcription:
+"आज ढाई हजार रुपये की बिक्री हुई।"
+
+Example 3 – Marathi:
+
+Spoken:
+"आज अडीच हजार रुपयांची विक्री झाली."
+
+Transcription:
+"आज अडीच हजार रुपयांची विक्री झाली."
+
+Do not automatically translate all speech into English.
+
+The shopkeeper must be able to understand the displayed transcription.
+
+The original spoken language must remain the default language for the transcript.
+
+Laptop microphone investigation
+
+Do not assume that the laptop microphone works simply because MediaRecorder starts.
+
+Inspect:
+
+- navigator.mediaDevices.getUserMedia().
+- Actual microphone permission.
+- Selected audio input device.
+- MediaRecorder MIME type support.
+- Audio stream tracks.
+- Audio recording duration.
+- Audio blob size.
+- Audio encoding.
+- Correct MIME type sent to the backend.
+- Gemini transcription request.
+- API response.
+- Empty transcription handling.
+- Browser console errors.
+- Network request failures.
+
+Check whether the browser is using the correct microphone.
+
+If microphone permission is denied, show a clear message explaining how to grant permission.
+
+If no microphone is available, show a useful error.
+
+If the microphone captures silence, detect and report it rather than pretending transcription succeeded.
+
+Provide a Retry option.
+
+Test on laptop Chrome/Edge and mobile Chrome where available.
+
+Do not replace real microphone detection with typed text or simulated audio.
+
+---
+
+3. LANGUAGE-AWARE AI BUSINESS CO-PILOT CHAT
+
+The existing AI Business Co-Pilot has a chat section.
+
+I want a microphone recording button inside the chat input area.
+
+This will allow shopkeepers to speak directly to the AI instead of typing.
+
+Required functionality
+
+1. Add a microphone button beside the existing chat input.
+2. User can type or speak.
+3. Voice input must be transcribed into the chat input.
+4. User can review the transcription before sending.
+5. The message must be processed using the existing Gemini integration.
+6. The AI must respond in the language used by the user.
+
+Language examples
+
+If the user speaks English:
+
+- Transcription in English.
+- Chat message in English.
+- AI response in English.
+
+If the user speaks Hindi:
+
+- Transcription in Hindi.
+- Chat message in Hindi.
+- AI response in Hindi.
+
+If the user speaks Marathi:
+
+- Transcription in Marathi.
+- Chat message in Marathi.
+- AI response in Marathi.
+
+Apply the same behaviour for Gujarati, Kannada, Telugu and Tamil.
+
+Conversation language memory
+
+The AI must identify the language of the current message.
+
+It should maintain the conversation in that language unless the user explicitly changes language.
+
+Do not force English responses on users who communicate in regional languages.
+
+Voice response
+
+Where supported, allow the AI to read its response aloud in the same language.
+
+Provide a Stop Speaking control.
+
+If the configured TTS model does not support a language, clearly report the limitation and provide the text response.
+
+Do not pretend that unsupported language audio was generated.
+
+Business context
+
+The Co-Pilot must use the authenticated business's actual records.
+
+It must not invent sales figures, expenses, customer balances or inventory information.
+
+---
+
+4. INVOICE MANAGEMENT – PRINT AND SAVE BUTTONS
+
+The existing Invoice Management section has Print and Save buttons.
+
+These buttons are currently not working correctly.
+
+Inspect the existing invoice generation and printing implementation.
+
+Print functionality
+
+When the user clicks Print:
+
+- Generate the correct invoice.
+- Display the business name and details.
+- Display invoice number.
+- Display invoice date.
+- Display customer information.
+- Display product names.
+- Display quantities.
+- Display individual prices.
+- Display subtotal.
+- Display discounts and applicable taxes.
+- Display final payable amount.
+- Display payment status.
+- Display outstanding amount, if applicable.
+
+The printed invoice must have a clean professional layout.
+
+It must not print the entire application sidebar, navigation or unrelated screen content.
+
+Use a dedicated print layout.
+
+Verify browser print behaviour.
+
+Save functionality
+
+The Save button must actually save or download the invoice in a usable format, preferably PDF.
+
+The saved invoice must be readable and must contain the same correct information as the printed invoice.
+
+Do not show success unless the PDF generation or save operation succeeds.
+
+Ensure invoice records remain associated with the correct business.
+
+---
+
+5. PAYMENT MANAGEMENT – PRINT RECEIPT
+
+The existing Payment Management section contains a Print Receipt button.
+
+It is currently not working correctly.
+
+Repair the actual receipt generation and printing workflow.
+
+Receipt requirements
+
+A receipt must contain:
+
+- Business name.
+- Business contact information.
+- Receipt number.
+- Payment date and time.
+- Customer name.
+- Related invoice or transaction reference.
+- Amount received.
+- Payment method.
+- Previous outstanding balance, where applicable.
+- Remaining outstanding balance.
+- Payment status.
+
+Required behaviour
+
+1. User opens a payment record.
+2. User clicks Print Receipt.
+3. The application generates a dedicated receipt layout.
+4. The browser print dialog opens.
+5. The user can print or save the receipt as PDF.
+6. The receipt must contain the correct transaction information.
+
+Do not print the whole application page.
+
+Test both normal browser printing and PDF saving.
+
+---
+
+6. DIGITAL BUSINESS CARD – PRINT OPTION
+
+The existing AI Digital Business Card Builder must retain its current functionality.
+
+Add a professional Print option to the digital card.
+
+Required behaviour
+
+The business owner should be able to:
+
+- Preview the digital business card.
+- Print the card.
+- Save it as PDF where supported.
+- Share the card.
+- Display its QR code.
+
+The printed card must preserve the existing design and business details.
+
+Do not print unnecessary dashboard elements or application navigation.
+
+---
+
+7. CUSTOMER QR SCAN – REAL PUBLIC STOREFRONT
+
+This is an important real-world requirement.
+
+The shopkeeper creates a Digital Business Card.
+
+The card contains a QR code.
+
+A customer scans that QR code using their phone.
+
+Currently, the expected customer-facing shop website is not displaying the proper shop details and product catalogue.
+
+Fix this complete workflow.
+
+Required customer experience
+
+When a customer scans the shopkeeper's QR code:
+
+1. The customer's phone opens a public storefront URL.
+2. The storefront displays the correct shop.
+3. The customer does not need to log in.
+4. The customer can view the shop's business information.
+5. The customer can view the available products.
+6. The customer can see the current selling prices.
+7. The customer can see which products are available.
+8. The customer can see relevant product details.
+
+Public storefront information
+
+Display:
+
+- Shop name.
+- Shop logo, if available.
+- Shop description.
+- Owner or contact details, according to the owner's public-sharing settings.
+- Shop address, if published.
+- Business hours, if published.
+- Product catalogue.
+- Product images, if available.
+- Product names.
+- Product descriptions.
+- Selling prices.
+- Availability.
+- Relevant categories.
+
+Use a professional, mobile-responsive customer-facing website.
+
+Important privacy requirement
+
+Public customers must only see information intentionally published by the shopkeeper.
+
+Never expose:
+
+- Private financial records.
+- Customer credit balances.
+- Internal sales records.
+- Expenses.
+- Private customer information.
+- Internal business analytics.
+
+---
+
+8. SALES MANAGEMENT – NEW ITEMS MUST AUTOMATICALLY APPEAR IN STOREFRONT
+
+This is directly connected to the QR storefront.
+
+Currently, the shopkeeper can create new items in Sales/Inventory Management.
+
+However, the public storefront must reflect the actual items created by the shopkeeper.
+
+Example
+
+A shopkeeper creates:
+
+Product: Marigold Biscuit
+
+Category: Biscuits
+
+Selling Price: ₹20
+
+Available Stock: 50 packets
+
+The shopkeeper saves the product.
+
+Expected result:
+
+1. The product is saved in the authenticated business database.
+2. The product appears in Inventory Management.
+3. The product appears in the business product catalogue.
+4. The public storefront displays Marigold Biscuit.
+5. The storefront displays the correct ₹20 selling price.
+6. The storefront displays its availability.
+7. When stock changes, the storefront reflects the updated availability.
+8. When stock becomes zero, the product must not be presented as available.
+
+Dynamic catalogue requirement
+
+Do not use a predefined hardcoded product list.
+
+The storefront must fetch products from the authenticated shopkeeper's actual business catalogue through a secure public API.
+
+The displayed product list must be dynamic.
+
+Every newly created product should be eligible for public display according to its publication settings.
+
+Include:
+
+- Product name.
+- Category.
+- Selling price.
+- Description.
+- Product image.
+- Availability.
+- Stock-based availability.
+
+The shopkeeper should be able to control whether an item is published in the public storefront.
+
+Data consistency
+
+Product creation, product editing, stock updates, sales and returns must stay synchronised.
+
+Avoid stale cached product information.
+
+Ensure public storefront data belongs to the correct business slug.
+
+Test with multiple businesses to ensure that one shop's products never appear in another shop's storefront.
+
+---
+
+9. SUPPORT AND FEEDBACK – ACTUAL MESSAGE DESTINATION
+
+The existing application has Support/Feedback functionality.
+
+I need clarity and a real implementation of where submitted feedback goes.
+
+Currently, it is not clear who receives the submitted feedback.
+
+Required behaviour
+
+When a shopkeeper submits feedback:
+
+1. Validate the feedback.
+2. Save it in the database.
+3. Associate it with the correct authenticated user and business.
+4. Generate a feedback reference ID.
+5. Show confirmation only after successful database persistence.
+
+Admin/support destination
+
+Implement a proper support inbox for authorised administrators.
+
+The administrator should be able to view:
+
+- Feedback ID.
+- User/business name.
+- Feedback category.
+- Subject.
+- Description.
+- Submission date.
+- Status.
+- Priority, if supported.
+
+Allow authorised administrators to:
+
+- View feedback.
+- Change status.
+- Add an internal note.
+- Record a response.
+- Mark the issue as resolved.
+
+Important
+
+Do not send feedback to an imaginary email address.
+
+Do not claim that an administrator has received feedback unless it is actually stored and accessible to the authorised support system.
+
+If email notifications are required, identify the missing email provider configuration and ask me for it.
+
+Also explain exactly where feedback is stored and how an administrator can access it.
+
+Normal shopkeepers must not be able to view another business's private feedback.
+
+---
+
+10. REMINDER ASSISTANT – ACTUAL NOTIFICATIONS AND SOUND
+
+The existing Business Reminder Assistant allows users to add reminders with a date and time.
+
+However, no notification sound is being played when a reminder becomes due.
+
+I want a real notification experience similar to normal mobile application notifications.
+
+Required workflow
+
+1. User creates a reminder.
+2. User enters reminder title.
+3. User enters date.
+4. User enters time.
+5. User saves the reminder.
+6. The reminder is stored persistently.
+7. The application schedules the reminder.
+8. When the reminder becomes due, a notification is triggered.
+9. A notification sound should play where browser/device permissions allow.
+10. The user can open the application and see the reminder.
+
+Notification requirements
+
+Implement:
+
+- In-app notification.
+- Visible notification banner.
+- Notification sound.
+- Reminder status.
+- Mark as completed.
+- Snooze option, if supported.
+- Delete reminder.
+- Prevent duplicate notifications.
+
+Browser notifications
+
+Use the browser Notification API with permission handling.
+
+Explain how notification permission is requested.
+
+If the user denies notification permission, show a clear explanation and allow them to enable it later.
+
+Background behaviour
+
+The reminder system must not depend only on a React component being open.
+
+Investigate:
+
+- Service Worker.
+- Background notification support.
+- Scheduled reminder persistence.
+- Server-side scheduling or a reliable scheduled job.
+- Push notification requirements.
+- Device/browser limitations.
+
+Important: Do not claim that notifications will ring when the browser is completely closed unless the required push infrastructure and device support are actually implemented and tested.
+
+If Web Push requires additional credentials, VAPID keys or a provider, ask me for the exact configuration.
+
+For the hackathon MVP, implement the most reliable supported notification flow first.
+
+Sound
+
+Use a short, appropriate notification sound.
+
+Provide a way to test notification sound.
+
+Respect device volume, browser restrictions and user preferences.
+
+Do not attempt to bypass browser autoplay restrictions.
+
+---
+
+11. DATABASE AND INTEGRATION REQUIREMENTS
+
+All the above features must be properly connected.
+
+Inspect the current Supabase database and existing migration.
+
+Previously, the application reported:
+
+supabaseSchemaReady: false
+
+Do not ignore this.
+
+Verify that the migration has actually been executed.
+
+Ensure the following are properly integrated:
+
+- Supabase authentication.
+- User profiles.
+- Business records.
+- Products.
+- Inventory.
+- Sales.
+- Expenses.
+- Customer records.
+- Payments.
+- Invoices.
+- Feedback.
+- Reminders.
+- Digital business cards.
+- Public storefront.
+
+All private data must be protected by proper Row Level Security.
+
+Public storefront endpoints must expose only intentionally published data.
+
+Use actual database records rather than Demo Mode records when authenticated production mode is active.
+
+Do not claim persistent storage is working unless actual database CRUD tests pass.
+
+If database access, migration permissions or credentials are missing, tell me precisely what is needed.
+
+Do not ask me to paste secret keys into ordinary chat.
+
+---
+12. EXTERNAL API AND MODEL REQUIREMENTS
+Inspect the existing Gemini integration before changing it.
+The existing project previously reported these configured models:
+gemini-4-hydrogen
+gemini-3.1-flash-lite
+gemini-3.5-transcribe
+gemini-3.8-flash-lite-tts
+Verify whether these model identifiers are currently supported by the configured API and whether each is being used for the correct task.
+Do not assume that a model is available simply because its name exists in the code.
+If a model is deprecated, unavailable, quota-limited or incompatible:
+Identify the exact failing API request.
+Report the HTTP status and actual error.
+Recommend a currently supported replacement.
+Tell me the provider and exact model name needed.
+Tell me whether a new API key or paid service is required.
+Wait for the required configuration where necessary.
+Do not silently substitute a different model.
+Do not claim a feature is working if its required external service is unavailable.
+13. TESTING REQUIREMENTS
+After implementing the fixes, perform real tests wherever the environment permits.
+Test A – Google authentication
+Open the application in a normal browser.
+Register a new user.
+Test Google Sign-In.
+Complete OAuth redirect.
+Verify callback.
+Verify session persistence.
+Refresh.
+Reopen.
+Test logout.
+Test B – Voice assistant
+Test laptop microphone.
+Test mobile microphone.
+Test English speech.
+Test Hindi speech.
+Test Marathi speech.
+Test the remaining supported languages where possible.
+Verify actual transcription.
+Verify language preservation.
+Verify transaction preview.
+Verify database save.
+Verify dashboard update.
+Test C – AI Co-Pilot
+Send an English message.
+Send a Hindi voice message.
+Send a Marathi voice message.
+Verify that AI responds in the corresponding language.
+Verify voice response where supported.
+Test D – Invoice
+Generate an invoice.
+Print it.
+Save it as PDF.
+Verify its contents.
+Test E – Payment receipt
+Generate a receipt.
+Print it.
+Save it as PDF.
+Verify payment and outstanding balance.
+Test F – Digital card and storefront
+Create a business card.
+Print the card.
+Scan its QR code using a separate device or browser.
+Verify that the public storefront opens.
+Create a new product.
+Verify that the product appears in the storefront.
+Update its price and stock.
+Verify that the storefront reflects the update.
+Test another business to verify data isolation.
+Test G – Feedback
+Submit feedback.
+Verify database persistence.
+Verify administrator access.
+Verify status updates.
+Test H – Reminders
+Create a reminder for a near-future time.
+Verify scheduling.
+Verify notification.
+Verify sound where supported.
+Verify that duplicate notifications do not occur.
+14. FRONTEND PRESERVATION – STRICT REQUIREMENT
+Do not redesign or replace the existing interface.
+Preserve:
+Existing warm saffron/amber/cream colour palette.
+Existing landing page.
+Existing sidebar and navigation.
+Existing module layout.
+Existing dashboard.
+Existing components.
+Existing responsive design.
+Only make minimal UI changes necessary to add the requested controls and repair broken functionality.
+Do not remove the existing 26 modules.
+Do not break working functionality while repairing another module.
+15. FINAL REPORT AND REQUIRED ACTIONS
+After completing the implementation, provide a detailed report.
+For each requested issue, report:
+Original root cause.
+Files modified.
+Actual repair performed.
+API integration used.
+Database integration used.
+Test performed.
+Test result.
+Use these labels:
+PASS – Fully implemented and tested.
+PARTIALLY WORKING – Implemented, but some real-world testing remains.
+BLOCKED – Requires an external credential, permission or configuration.
+NOT TESTED – No actual verification performed.
+Also provide a separate section titled:
+INFORMATION REQUIRED FROM PROJECT OWNER
+List only genuinely missing requirements, such as:
+API provider.
+Exact model name.
+API key configuration.
+Supabase database access.
+Google OAuth configuration.
+Email provider.
+VAPID keys.
+Other required service configuration.
+For every missing item, explain:
+Why it is needed.
+Which feature depends on it.
+Where it must be configured.
+Whether it is free or potentially paid, if known.
+Do not ask me for information that is already available in the project.
+Continue working on independent tasks while waiting for external configuration.
+FINAL INSTRUCTION
+I want a real, connected, usable business application.
+A shopkeeper must be able to speak in their own language, understand the transcription, communicate with the AI in that language, record business transactions, print invoices and receipts, create a digital business card, and let customers scan a QR code to view the shop's actual available products.
+Feedback must reach an authorised support inbox.
+Reminders must trigger genuine notifications wherever the device and browser support them.
+Google login must follow a proper OAuth flow in the deployed application.
+Preserve everything already working.
+Inspect first. Identify root causes. Repair the existing implementation. Test the complete workflows. Report honestly.
+Do not stop after changing the UI.
