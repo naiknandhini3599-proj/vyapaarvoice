@@ -554,6 +554,10 @@ export interface SystemDiagnostics {
   localPersistenceEnabled?: boolean;
   pushConfigured?: boolean;
   vapidPublicKeyConfigured?: boolean;
+  pushStatus?: 'configured' | 'not_configured' | 'configuration_error';
+  pushError?: string;
+  reminderSchedulerStatus?: 'running' | 'disabled_not_configured' | 'disabled_config_error';
+  serviceWorkerExpectedPath?: string;
   missingTables?: string[];
   schemaError?: string;
   viteHmrMode: string;

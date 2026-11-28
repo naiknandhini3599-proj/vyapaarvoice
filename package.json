@@ -8,7 +8,8 @@
     "build": "NODE_ENV=production vite build",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
-    "test": "node --test tests/finance.test.ts"
+    "test": "node --test tests/finance.test.ts",
+    "vapid:generate": "tsx -e \"import { generateValidatedVapidKeys } from './server/push.ts'; const k = generateValidatedVapidKeys(); console.log(JSON.stringify({ VAPID_PUBLIC_KEY: k.publicKey, VAPID_PRIVATE_KEY: k.privateKey, VAPID_SUBJECT: k.subject }, null, 2));\""
   },
   "dependencies": {
     "@google/genai": ">=2.29.1",

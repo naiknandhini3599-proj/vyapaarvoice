@@ -637,3 +637,148 @@ test('Server Firebase verifier loads project config, detects Firebase JWTs, and 
   assert.ok(forgedRes.errorCode === 'INVALID_FIREBASE_TOKEN' || forgedRes.errorCode === 'FIREBASE_TOKEN_EXPIRED');
 });
 
+test('VAPID configuration validation handles valid, missing, malformed, mismatched, and quoted keys safely', async () => {
+  const {
+    generateValidatedVapidKeys,
+    getPushDiagnostics,
+    getVapidPublicKey,
+    initPushService,
+    resetPushServiceCacheForTests,
+    startReminderPushScheduler,
+    stopReminderPushScheduler,
+    validateVapidConfig,
+  } = await import('../server/push.ts');
+
+  const pair1 = generateValidatedVapidKeys();
+  const pair2 = generateValidatedVapidKeys();
+
+  // 1. Valid public/private key pair
+  const validRes = validateVapidConfig({
+    publicKey: pair1.publicKey,
+    privateKey: pair1.privateKey,
+    subject: 'mailto:alerts@vyapaarvoice.in',
+  });
+  assert.equal(validRes.validation.status, 'configured');
+  assert.equal(validRes.validation.configured, true);
+  assert.equal(validRes.validation.publicKeyConfigured, true);
+  assert.equal(validRes.validation.publicKey, pair1.publicKey);
+  assert.equal(validRes.validation.subject, 'mailto:alerts@vyapaarvoice.in');
+  assert.equal(pair1.subject, 'mailto:support@vyapaarvoice.local');
+  assert.equal(validRes.validation.error, undefined);
+
+  // 2. Missing both keys -> not_configured (non-fatal)
+  const bothMissing = validateVapidConfig({ publicKey: '', privateKey: '', subject: '' });
+  assert.equal(bothMissing.validation.status, 'not_configured');
+  assert.equal(bothMissing.validation.configured, false);
+  assert.equal(bothMissing.validation.publicKey, null);
+
+  // 3a. Missing public key when private key present -> configuration_error
+  const missingPub = validateVapidConfig({ publicKey: '', privateKey: pair1.privateKey });
+  assert.equal(missingPub.validation.status, 'configuration_error');
+  assert.match(missingPub.validation.error || '', /VAPID_PUBLIC_KEY is missing/i);
+
+  // 3b. Missing private key when public key present -> configuration_error
+  const missingPriv = validateVapidConfig({ publicKey: pair1.publicKey, privateKey: '' });
+  assert.equal(missingPriv.validation.status, 'configuration_error');
+  assert.match(missingPriv.validation.error || '', /VAPID_PRIVATE_KEY is missing/i);
+
+  // 4. Invalid public key (wrong length != 65 bytes / bad base64url / wrong prefix)
+  const shortPub = validateVapidConfig({
+    publicKey: Buffer.alloc(32, 7).toString('base64url'),
+    privateKey: pair1.privateKey,
+  });
+  assert.equal(shortPub.validation.status, 'configuration_error');
+  assert.match(shortPub.validation.error || '', /32 bytes|65 bytes/i);
+
+  const wrongPrefixPubBuf = Buffer.from(pair1.publicKey, 'base64url');
+  wrongPrefixPubBuf[0] = 0x02;
+  const wrongPrefix = validateVapidConfig({
+    publicKey: wrongPrefixPubBuf.toString('base64url'),
+    privateKey: pair1.privateKey,
+  });
+  assert.equal(wrongPrefix.validation.status, 'configuration_error');
+  assert.match(wrongPrefix.validation.error || '', /0x04/i);
+
+  // 5. Invalid private key
+  const badPriv = validateVapidConfig({
+    publicKey: pair1.publicKey,
+    privateKey: 'not+valid/base64==',
+  });
+  assert.equal(badPriv.validation.status, 'configuration_error');
+  assert.match(badPriv.validation.error || '', /Base64URL/i);
+
+  // 6. Incompatible mismatched public/private key pair
+  const mismatched = validateVapidConfig({
+    publicKey: pair1.publicKey,
+    privateKey: pair2.privateKey,
+  });
+  assert.equal(mismatched.validation.status, 'configuration_error');
+  assert.match(mismatched.validation.error || '', /same EC P-256 key pair/i);
+  assert.ok(!mismatched.validation.error?.includes(pair1.privateKey));
+  assert.ok(!mismatched.validation.error?.includes(pair2.privateKey));
+
+  // 7. Whitespace / surrounding quotes / malformed env values
+  const wrappedValid = validateVapidConfig({
+    publicKey: `  "${pair1.publicKey}"  `,
+    privateKey: ` '${pair1.privateKey}' \n`,
+    subject: 'support@vyapaarvoice.in',
+  });
+  assert.equal(wrappedValid.validation.status, 'configured');
+  assert.equal(wrappedValid.validation.subject, 'mailto:support@vyapaarvoice.in');
+
+  const unmatchedQuote = validateVapidConfig({
+    publicKey: `"${pair1.publicKey}`,
+    privateKey: pair1.privateKey,
+  });
+  assert.equal(unmatchedQuote.validation.status, 'configuration_error');
+  assert.match(unmatchedQuote.validation.error || '', /unmatched quotation mark/i);
+
+  const internalSpace = validateVapidConfig({
+    publicKey: `${pair1.publicKey.slice(0, 10)} ${pair1.publicKey.slice(10)}`,
+    privateKey: pair1.privateKey,
+  });
+  assert.equal(internalSpace.validation.status, 'configuration_error');
+  assert.match(internalSpace.validation.error || '', /whitespace/i);
+
+  // Verify scheduler + initPushService never throw across env transitions
+  const origPub = process.env.VAPID_PUBLIC_KEY;
+  const origPriv = process.env.VAPID_PRIVATE_KEY;
+  const origSub = process.env.VAPID_SUBJECT;
+  try {
+    process.env.VAPID_PUBLIC_KEY = 'invalid-short-key';
+    process.env.VAPID_PRIVATE_KEY = pair1.privateKey;
+    resetPushServiceCacheForTests();
+    const errDiag = startReminderPushScheduler(async () => []);
+    assert.equal(errDiag.status, 'configuration_error');
+    assert.equal(errDiag.schedulerStatus, 'disabled_config_error');
+    assert.equal(getVapidPublicKey(), null);
+
+    delete process.env.VAPID_PUBLIC_KEY;
+    delete process.env.VAPID_PRIVATE_KEY;
+    resetPushServiceCacheForTests();
+    const unsetDiag = initPushService();
+    assert.equal(unsetDiag.status, 'not_configured');
+    assert.equal(unsetDiag.schedulerStatus, 'disabled_not_configured');
+
+    process.env.VAPID_PUBLIC_KEY = pair1.publicKey;
+    process.env.VAPID_PRIVATE_KEY = pair1.privateKey;
+    process.env.VAPID_SUBJECT = pair1.subject;
+    resetPushServiceCacheForTests();
+    const okDiag = startReminderPushScheduler(async () => []);
+    assert.equal(okDiag.status, 'configured');
+    assert.equal(okDiag.schedulerStatus, 'running');
+    assert.equal(getPushDiagnostics().configured, true);
+    assert.equal(getVapidPublicKey(), pair1.publicKey);
+  } finally {
+    stopReminderPushScheduler();
+    if (origPub === undefined) delete process.env.VAPID_PUBLIC_KEY;
+    else process.env.VAPID_PUBLIC_KEY = origPub;
+    if (origPriv === undefined) delete process.env.VAPID_PRIVATE_KEY;
+    else process.env.VAPID_PRIVATE_KEY = origPriv;
+    if (origSub === undefined) delete process.env.VAPID_SUBJECT;
+    else process.env.VAPID_SUBJECT = origSub;
+    resetPushServiceCacheForTests();
+  }
+});
+
+

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { generateVAPIDKeys, sendNotification, setVapidDetails } from 'web-push';
@@ -13,13 +14,46 @@ export interface StoredPushSubscription {
   updatedAt: string;
 }
 
-interface VapidKeyPair {
+export type PushConfigStatus = 'configured' | 'not_configured' | 'configuration_error';
+export type ReminderSchedulerStatus =
+  | 'running'
+  | 'disabled_not_configured'
+  | 'disabled_config_error';
+
+export interface VapidValidationResult {
+  status: PushConfigStatus;
+  configured: boolean;
+  publicKeyConfigured: boolean;
+  subjectConfigured: boolean;
+  publicKey: string | null;
+  subject: string;
+  error?: string;
+}
+
+export interface PushDiagnostics {
+  status: PushConfigStatus;
+  configured: boolean;
+  publicKeyConfigured: boolean;
+  schedulerStatus: ReminderSchedulerStatus;
+  subjectConfigured: boolean;
+  error?: string;
+}
+
+interface ValidatedVapidInternal {
   publicKey: string;
   privateKey: string;
   subject: string;
 }
 
-let cachedVapidKeys: VapidKeyPair | null = null;
+const DEFAULT_VAPID_SUBJECT = 'mailto:support@vyapaarvoice.local';
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const BARE_EMAIL_RE = /^[^\s@:/]+@[^\s@:/]+\.[^\s@:/]+$/;
+const PLACEHOLDER_RE = /(?:your[-_]|placeholder|example|changeme|replace[-_]?me|<vapid)/i;
+
+let cachedSignature: string | null = null;
+let cachedValidation: VapidValidationResult | null = null;
+let cachedInternalKeys: ValidatedVapidInternal | null = null;
+
 const localSubscriptions = new Map<string, StoredPushSubscription>();
 const sentReminderNotificationMap = new Map<string, number>();
 let schedulerTimer: NodeJS.Timeout | null = null;
@@ -31,10 +65,6 @@ function getDataDirectory(): string {
 
 function getPushStoreFilePath(): string {
   return path.join(getDataDirectory(), 'push-subscriptions.json');
-}
-
-function getVapidKeysFilePath(): string {
-  return path.join(getDataDirectory(), 'vapid-keys.json');
 }
 
 function hydrateLocalSubscriptions() {
@@ -72,57 +102,390 @@ function persistLocalSubscriptions() {
 
 hydrateLocalSubscriptions();
 
-function ensureVapidConfigured(): VapidKeyPair {
-  if (cachedVapidKeys) return cachedVapidKeys;
+function normalizeEnvSecret(raw: string | undefined, varName: string): { value: string; error?: string } {
+  if (raw === undefined || raw === null) return { value: '' };
+  let trimmed = String(raw).trim();
+  if (!trimmed) return { value: '' };
 
-  const envPub = process.env.VAPID_PUBLIC_KEY?.trim();
-  const envPriv = process.env.VAPID_PRIVATE_KEY?.trim();
-  const subject = (process.env.VAPID_SUBJECT || 'mailto:support@vyapaarvoice.local').trim();
+  const startsQuote = trimmed[0] === '"' || trimmed[0] === "'";
+  const endsQuote = trimmed[trimmed.length - 1] === '"' || trimmed[trimmed.length - 1] === "'";
 
-  if (envPub && envPriv) {
-    cachedVapidKeys = { publicKey: envPub, privateKey: envPriv, subject };
-  } else {
-    let loaded: VapidKeyPair | null = null;
-    try {
-      const file = getVapidKeysFilePath();
-      if (fs.existsSync(file)) {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<VapidKeyPair>;
-        if (parsed.publicKey && parsed.privateKey) {
-          loaded = {
-            publicKey: parsed.publicKey,
-            privateKey: parsed.privateKey,
-            subject: parsed.subject || subject,
-          };
-        }
-      }
-    } catch {
-      loaded = null;
+  if (startsQuote && endsQuote && trimmed.length >= 2) {
+    if (trimmed[0] !== trimmed[trimmed.length - 1]) {
+      return { value: '', error: `${varName} has mismatched surrounding quotation marks.` };
     }
-
-    if (!loaded) {
-      const generated = generateVAPIDKeys();
-      loaded = {
-        publicKey: generated.publicKey,
-        privateKey: generated.privateKey,
-        subject,
-      };
-      try {
-        const file = getVapidKeysFilePath();
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(loaded, null, 2), 'utf8');
-      } catch {
-        // Ephemeral filesystem fallback — keys remain active in memory for this process
-      }
-    }
-    cachedVapidKeys = loaded;
+    trimmed = trimmed.slice(1, -1).trim();
+  } else if (startsQuote || endsQuote) {
+    return { value: '', error: `${varName} has an unmatched quotation mark.` };
   }
 
-  setVapidDetails(cachedVapidKeys.subject, cachedVapidKeys.publicKey, cachedVapidKeys.privateKey);
-  return cachedVapidKeys;
+  return { value: trimmed };
 }
 
-export function getVapidPublicKey(): string {
-  return ensureVapidConfigured().publicKey;
+function validateVapidKeyString(
+  key: string,
+  varName: 'VAPID_PUBLIC_KEY' | 'VAPID_PRIVATE_KEY',
+  expectedBytes: 65 | 32
+): { buffer?: Buffer; error?: string } {
+  if (PLACEHOLDER_RE.test(key)) {
+    return {
+      error: `${varName} appears to contain a placeholder value. Generate a real key pair with "npm run vapid:generate".`,
+    };
+  }
+  if (/\s/.test(key)) {
+    return {
+      error: `${varName} contains internal whitespace or newlines. Remove all spaces/line breaks.`,
+    };
+  }
+  if (/[+/=]/.test(key)) {
+    return {
+      error: `${varName} must use unpadded Base64URL encoding (- and _ instead of + and /, with no = padding).`,
+    };
+  }
+  if (!BASE64URL_RE.test(key)) {
+    return {
+      error: `${varName} contains invalid characters; expected unpadded Base64URL.`,
+    };
+  }
+
+  const decoded = Buffer.from(key, 'base64url');
+  if (decoded.toString('base64url') !== key) {
+    return {
+      error: `${varName} is not a canonical Base64URL string.`,
+    };
+  }
+
+  if (decoded.length !== expectedBytes) {
+    if (expectedBytes === 65 && decoded.length === 32) {
+      return {
+        error: `VAPID_PUBLIC_KEY decoded to 32 bytes (looks like a private key); expected 65 bytes for an uncompressed P-256 public key.`,
+      };
+    }
+    if (expectedBytes === 32 && decoded.length === 65) {
+      return {
+        error: `VAPID_PRIVATE_KEY decoded to 65 bytes (looks like a public key); expected 32 bytes for a P-256 private key.`,
+      };
+    }
+    return {
+      error: `${varName} decoded to ${decoded.length} bytes; expected ${expectedBytes} bytes.`,
+    };
+  }
+
+  if (expectedBytes === 65 && decoded[0] !== 0x04) {
+    return {
+      error: `VAPID_PUBLIC_KEY must represent an uncompressed EC P-256 point (leading byte 0x04).`,
+    };
+  }
+
+  return { buffer: decoded };
+}
+
+function normalizeAndValidateSubject(rawSubject: string | undefined): {
+  subject: string;
+  configured: boolean;
+  error?: string;
+} {
+  const norm = normalizeEnvSecret(rawSubject, 'VAPID_SUBJECT');
+  if (norm.error) {
+    return { subject: DEFAULT_VAPID_SUBJECT, configured: false, error: norm.error };
+  }
+  if (!norm.value) {
+    return { subject: DEFAULT_VAPID_SUBJECT, configured: false };
+  }
+  const candidate = BARE_EMAIL_RE.test(norm.value) ? `mailto:${norm.value}` : norm.value;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'mailto:' && parsed.protocol !== 'https:') {
+      return {
+        subject: DEFAULT_VAPID_SUBJECT,
+        configured: true,
+        error: `VAPID_SUBJECT must use a mailto: or https: URL (received protocol "${parsed.protocol}").`,
+      };
+    }
+    return { subject: candidate, configured: true };
+  } catch {
+    return {
+      subject: DEFAULT_VAPID_SUBJECT,
+      configured: true,
+      error: 'VAPID_SUBJECT is not a valid mailto: or https: URL.',
+    };
+  }
+}
+
+export function validateVapidConfig(input?: {
+  publicKey?: string;
+  privateKey?: string;
+  subject?: string;
+}): { validation: VapidValidationResult; internal: ValidatedVapidInternal | null } {
+  const rawPub = input ? input.publicKey : process.env.VAPID_PUBLIC_KEY;
+  const rawPriv = input ? input.privateKey : process.env.VAPID_PRIVATE_KEY;
+  const rawSub = input ? input.subject : process.env.VAPID_SUBJECT;
+
+  const subjectCheck = normalizeAndValidateSubject(rawSub);
+  const pubNorm = normalizeEnvSecret(rawPub, 'VAPID_PUBLIC_KEY');
+  const privNorm = normalizeEnvSecret(rawPriv, 'VAPID_PRIVATE_KEY');
+
+  if (pubNorm.error) {
+    return {
+      validation: {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+        error: pubNorm.error,
+      },
+      internal: null,
+    };
+  }
+  if (privNorm.error) {
+    return {
+      validation: {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+        error: privNorm.error,
+      },
+      internal: null,
+    };
+  }
+
+  const pub = pubNorm.value;
+  const priv = privNorm.value;
+
+  if (!pub && !priv) {
+    return {
+      validation: {
+        status: 'not_configured',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+      },
+      internal: null,
+    };
+  }
+
+  if (!pub && priv) {
+    return {
+      validation: {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+        error: 'VAPID_PUBLIC_KEY is missing while VAPID_PRIVATE_KEY is set.',
+      },
+      internal: null,
+    };
+  }
+
+  if (pub && !priv) {
+    return {
+      validation: {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+        error: 'VAPID_PRIVATE_KEY is missing while VAPID_PUBLIC_KEY is set.',
+      },
+      internal: null,
+    };
+  }
+
+  const pubDecoded = validateVapidKeyString(pub, 'VAPID_PUBLIC_KEY', 65);
+  if (pubDecoded.error || !pubDecoded.buffer) {
+    return {
+      validation: {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+        error: pubDecoded.error || 'VAPID_PUBLIC_KEY is invalid.',
+      },
+      internal: null,
+    };
+  }
+
+  const privDecoded = validateVapidKeyString(priv, 'VAPID_PRIVATE_KEY', 32);
+  if (privDecoded.error || !privDecoded.buffer) {
+    return {
+      validation: {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+        error: privDecoded.error || 'VAPID_PRIVATE_KEY is invalid.',
+      },
+      internal: null,
+    };
+  }
+
+  try {
+    const ecdh = crypto.createECDH('prime256v1');
+    ecdh.setPrivateKey(privDecoded.buffer);
+    const derivedPublic = ecdh.getPublicKey();
+    if (derivedPublic.length !== 65 || Buffer.compare(derivedPublic, pubDecoded.buffer) !== 0) {
+      return {
+        validation: {
+          status: 'configuration_error',
+          configured: false,
+          publicKeyConfigured: false,
+          subjectConfigured: subjectCheck.configured,
+          publicKey: null,
+          subject: subjectCheck.subject,
+          error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY do not belong to the same EC P-256 key pair.',
+        },
+        internal: null,
+      };
+    }
+  } catch {
+    return {
+      validation: {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+        error: 'VAPID_PRIVATE_KEY is not a valid EC P-256 private scalar.',
+      },
+      internal: null,
+    };
+  }
+
+  if (subjectCheck.error) {
+    return {
+      validation: {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: subjectCheck.configured,
+        publicKey: null,
+        subject: subjectCheck.subject,
+        error: subjectCheck.error,
+      },
+      internal: null,
+    };
+  }
+
+  return {
+    validation: {
+      status: 'configured',
+      configured: true,
+      publicKeyConfigured: true,
+      subjectConfigured: subjectCheck.configured,
+      publicKey: pub,
+      subject: subjectCheck.subject,
+    },
+    internal: {
+      publicKey: pub,
+      privateKey: priv,
+      subject: subjectCheck.subject,
+    },
+  };
+}
+
+function evaluateCurrentEnvAndApply(): VapidValidationResult {
+  const sig = `${process.env.VAPID_PUBLIC_KEY ?? ''}\0${process.env.VAPID_PRIVATE_KEY ?? ''}\0${process.env.VAPID_SUBJECT ?? ''}`;
+  if (cachedSignature === sig && cachedValidation) {
+    return cachedValidation;
+  }
+
+  const { validation, internal } = validateVapidConfig();
+  if (validation.status === 'configured' && internal) {
+    try {
+      setVapidDetails(internal.subject, internal.publicKey, internal.privateKey);
+      cachedInternalKeys = internal;
+      cachedValidation = validation;
+      cachedSignature = sig;
+      return validation;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to apply VAPID details.';
+      const failed: VapidValidationResult = {
+        status: 'configuration_error',
+        configured: false,
+        publicKeyConfigured: false,
+        subjectConfigured: validation.subjectConfigured,
+        publicKey: null,
+        subject: validation.subject,
+        error: msg,
+      };
+      cachedInternalKeys = null;
+      cachedValidation = failed;
+      cachedSignature = sig;
+      return failed;
+    }
+  }
+
+  cachedInternalKeys = null;
+  cachedValidation = validation;
+  cachedSignature = sig;
+  return validation;
+}
+
+export function resetPushServiceCacheForTests(): void {
+  cachedSignature = null;
+  cachedValidation = null;
+  cachedInternalKeys = null;
+}
+
+export function initPushService(): PushDiagnostics {
+  evaluateCurrentEnvAndApply();
+  return getPushDiagnostics();
+}
+
+export function getPushDiagnostics(): PushDiagnostics {
+  const res = evaluateCurrentEnvAndApply();
+  const schedulerStatus: ReminderSchedulerStatus =
+    schedulerTimer && res.status === 'configured'
+      ? 'running'
+      : res.status === 'configuration_error'
+        ? 'disabled_config_error'
+        : 'disabled_not_configured';
+
+  return {
+    status: res.status,
+    configured: res.configured,
+    publicKeyConfigured: res.publicKeyConfigured,
+    schedulerStatus,
+    subjectConfigured: res.subjectConfigured,
+    error: res.error,
+  };
+}
+
+export function getVapidPublicKey(): string | null {
+  const res = evaluateCurrentEnvAndApply();
+  return res.status === 'configured' ? res.publicKey : null;
+}
+
+export function generateValidatedVapidKeys(): {
+  publicKey: string;
+  privateKey: string;
+  subject: string;
+} {
+  const generated = generateVAPIDKeys();
+  const checked = validateVapidConfig({
+    publicKey: generated.publicKey,
+    privateKey: generated.privateKey,
+    subject: DEFAULT_VAPID_SUBJECT,
+  });
+  if (checked.validation.status !== 'configured' || !checked.internal) {
+    throw new Error(checked.validation.error || 'Generated VAPID keys failed cryptographic validation.');
+  }
+  return checked.internal;
 }
 
 export function saveLocalPushSubscription(sub: StoredPushSubscription) {
@@ -151,10 +514,15 @@ export async function sendPushNotificationToTargets(
   },
   onInvalidEndpoint?: (endpoint: string) => Promise<void> | void
 ): Promise<{ sent: number; failed: number; removed: number }> {
+  const status = evaluateCurrentEnvAndApply();
+  if (status.status !== 'configured' || !cachedInternalKeys) {
+    throw new Error(
+      status.error || 'Web Push notifications are not configured on the server.'
+    );
+  }
   if (targets.length === 0) {
     return { sent: 0, failed: 0, removed: 0 };
   }
-  ensureVapidConfigured();
 
   let sent = 0;
   let failed = 0;
@@ -209,12 +577,24 @@ export function startReminderPushScheduler(
       onNotified?: (reminderId: string) => Promise<void> | void;
     }>
   >
-) {
-  if (schedulerTimer) return;
-  ensureVapidConfigured();
+): PushDiagnostics {
+  const status = evaluateCurrentEnvAndApply();
+  if (status.status !== 'configured') {
+    stopReminderPushScheduler();
+    if (status.status === 'configuration_error') {
+      console.warn(`[push] Web Push disabled (configuration_error): ${status.error || 'Invalid VAPID configuration.'}`);
+    } else {
+      console.info('[push] Web Push not_configured (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY unset); reminder push scheduler skipped.');
+    }
+    return getPushDiagnostics();
+  }
+
+  if (schedulerTimer) return getPushDiagnostics();
 
   const runTick = async () => {
     try {
+      const current = evaluateCurrentEnvAndApply();
+      if (current.status !== 'configured') return;
       const jobs = await fetchJobs();
       const nowMs = Date.now();
       for (const job of jobs) {
@@ -251,6 +631,8 @@ export function startReminderPushScheduler(
     void runTick();
   }, 60_000);
   schedulerTimer.unref?.();
+  console.info('[push] Reminder Web Push scheduler started.');
+  return getPushDiagnostics();
 }
 
 export function stopReminderPushScheduler() {

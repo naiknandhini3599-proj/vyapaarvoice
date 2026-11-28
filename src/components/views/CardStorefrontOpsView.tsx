@@ -1011,9 +1011,13 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <div className="text-[11px] text-[#6E4E37]">
                 {!pushSupported
                   ? 'Web Push is unavailable in this browser/session (requires HTTPS/localhost with Push API).'
-                  : pushSubscribed
-                    ? 'Active: This device receives background push notifications even when VyapaarVoice tab is closed.'
-                    : 'Not subscribed on this device yet. Enable to receive due-reminder pushes in background.'}
+                  : diagnostics?.pushStatus === 'configuration_error'
+                    ? `Server Web Push has a VAPID configuration error (${diagnostics.pushError || 'check server VAPID keys'}). In-app & foreground alerts still work.`
+                    : diagnostics?.pushStatus === 'not_configured'
+                      ? 'Background Web Push is not configured on the server yet. In-app chimes & open-tab alerts remain active.'
+                      : pushSubscribed
+                        ? 'Active: This device receives background push notifications even when VyapaarVoice tab is closed.'
+                        : 'Not subscribed on this device yet. Enable to receive due-reminder pushes in background.'}
               </div>
             </div>
             {pushSupported && (
@@ -1861,8 +1865,21 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
             </div>
             <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between">
               <span>Background Web Push</span>
-              <span className="font-semibold text-orange-700">
-                {diagnostics?.vapidPublicKeyConfigured ? 'Ready' : 'Not Set'}
+              <span
+                className={`font-semibold ${
+                  diagnostics?.pushStatus === 'configuration_error'
+                    ? 'text-red-700'
+                    : diagnostics?.vapidPublicKeyConfigured
+                      ? 'text-emerald-700'
+                      : 'text-orange-700'
+                }`}
+                title={diagnostics?.pushError || undefined}
+              >
+                {diagnostics?.pushStatus === 'configuration_error'
+                  ? 'Config Error'
+                  : diagnostics?.vapidPublicKeyConfigured
+                    ? 'Ready'
+                    : 'Not Set'}
               </span>
             </div>
             <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between sm:col-span-2 lg:col-span-4">

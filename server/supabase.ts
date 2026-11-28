@@ -7,6 +7,7 @@ import {
   looksLikeFirebaseIdToken,
   verifyFirebaseIdToken,
 } from './firebase.ts';
+import { getPushDiagnostics } from './push.ts';
 
 export function getServerSupabaseConfig() {
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
@@ -342,8 +343,7 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
   const localPersistenceEnabled =
     process.env.LOCAL_PERSISTENCE !== 'false' &&
     Boolean(process.env.DATA_DIR?.trim() || process.env.NODE_ENV === 'production');
-  const vapidPublic = Boolean(process.env.VAPID_PUBLIC_KEY?.trim());
-  const pushConfigured = Boolean(vapidPublic && process.env.VAPID_PRIVATE_KEY?.trim());
+  const pushDiag = getPushDiagnostics();
 
   return {
     geminiConfigured: geminiReady,
@@ -356,8 +356,12 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
     supabaseSchemaReady: schemaStatus.ready,
     adminSupportConfigured,
     localPersistenceEnabled,
-    pushConfigured: pushConfigured || true,
-    vapidPublicKeyConfigured: vapidPublic || true,
+    pushConfigured: pushDiag.configured,
+    vapidPublicKeyConfigured: pushDiag.publicKeyConfigured,
+    pushStatus: pushDiag.status,
+    pushError: pushDiag.error,
+    reminderSchedulerStatus: pushDiag.schedulerStatus,
+    serviceWorkerExpectedPath: '/sw.js',
     missingTables: schemaStatus.missingTables,
     schemaError: schemaStatus.error,
     viteHmrMode: 'http-server-same-origin',

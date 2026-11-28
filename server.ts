@@ -119,7 +119,9 @@ import {
   transcribeAudioWithGemini,
 } from './server/gemini.ts';
 import {
+  getPushDiagnostics,
   getVapidPublicKey,
+  initPushService,
   listLocalPushSubscriptions,
   removeLocalPushSubscription,
   saveLocalPushSubscription,
@@ -375,6 +377,7 @@ app.get('/api/public-config', async (_req, res) => {
   const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
   const supabaseAnonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
   const firebaseConfig = getFirebasePublicConfig();
+  const pushDiag = getPushDiagnostics();
   res.json({
     supabaseUrl,
     supabaseAnonKey,
@@ -384,6 +387,7 @@ app.get('/api/public-config', async (_req, res) => {
     geminiConfigured: diagnostics.geminiConfigured,
     adminSupportConfigured: Boolean(diagnostics.adminSupportConfigured),
     vapidPublicKey: getVapidPublicKey(),
+    pushStatus: pushDiag.status,
   });
 });
 
@@ -1199,13 +1203,38 @@ app.patch('/api/orders/:id/status', async (req, res) => {
 
 // Web Push Notifications Subscription & Test
 app.get('/api/push/vapid-public-key', (_req, res) => {
-  res.json({ publicKey: getVapidPublicKey() });
+  const pushDiag = getPushDiagnostics();
+  const publicKey = getVapidPublicKey();
+  if (!publicKey || pushDiag.status !== 'configured') {
+    res.status(503).json({
+      code: pushDiag.status === 'configuration_error' ? 'PUSH_CONFIG_ERROR' : 'PUSH_NOT_CONFIGURED',
+      status: pushDiag.status,
+      error:
+        pushDiag.status === 'configuration_error'
+          ? `Background Web Push configuration error: ${pushDiag.error || 'Invalid VAPID key pair.'}`
+          : 'Background Web Push is not configured on this server. In-app reminders and browser alerts remain active.',
+    });
+    return;
+  }
+  res.json({ publicKey, status: 'configured' });
 });
 
 app.post('/api/push/subscribe', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
+    const pushDiag = getPushDiagnostics();
+    if (pushDiag.status !== 'configured') {
+      res.status(503).json({
+        code: pushDiag.status === 'configuration_error' ? 'PUSH_CONFIG_ERROR' : 'PUSH_NOT_CONFIGURED',
+        status: pushDiag.status,
+        error:
+          pushDiag.status === 'configuration_error'
+            ? `Background Web Push is disabled due to invalid VAPID keys: ${pushDiag.error || 'Check server VAPID configuration.'}`
+            : 'Background Web Push is not configured on the server.',
+      });
+      return;
+    }
     const { endpoint, keys } = req.body as {
       endpoint?: string;
       keys?: { p256dh?: string; auth?: string };
@@ -1259,6 +1288,18 @@ app.post('/api/push/test', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
+    const pushDiag = getPushDiagnostics();
+    if (pushDiag.status !== 'configured') {
+      res.status(503).json({
+        code: pushDiag.status === 'configuration_error' ? 'PUSH_CONFIG_ERROR' : 'PUSH_NOT_CONFIGURED',
+        status: pushDiag.status,
+        error:
+          pushDiag.status === 'configuration_error'
+            ? `Cannot send Web Push: ${pushDiag.error || 'Invalid VAPID configuration.'}`
+            : 'Background Web Push is not configured on the server.',
+      });
+      return;
+    }
     const snap = await getSnapshotForContext(ctx);
     const targets =
       ctx.mode === 'demo'
@@ -2066,11 +2107,13 @@ async function startServer() {
     app.use(apiFallbackGuard);
 
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: {
-          server: httpServer,
+        hmr: hmrDisabled ? false : { server: httpServer },
+        watch: {
+          ignored: ['**/data/**', '**/.git/**', '**/vyapaarvoice-local-state.json*'],
         },
       },
       appType: 'spa',
@@ -2187,23 +2230,31 @@ async function startServer() {
   process.once('SIGTERM', () => void shutdown());
   process.once('SIGINT', () => void shutdown());
 
-  startReminderPushScheduler(async () => {
-    const jobs = [];
-    const demoSnap = getDemoWorkspaceSnapshot();
-    const demoSubs = listLocalPushSubscriptions(demoSnap.business.id);
-    if (demoSubs.length > 0) {
-      jobs.push({
-        businessId: demoSnap.business.id,
-        businessName: demoSnap.business.name,
-        reminders: demoSnap.reminders,
-        subscriptions: demoSubs,
-        onExpired: removeLocalPushSubscription,
-      });
-    }
-    const dbJobs = await dbListDuePushJobs();
-    jobs.push(...dbJobs);
-    return jobs;
-  });
+  try {
+    initPushService();
+    startReminderPushScheduler(async () => {
+      const jobs = [];
+      const demoSnap = getDemoWorkspaceSnapshot();
+      const demoSubs = listLocalPushSubscriptions(demoSnap.business.id);
+      if (demoSubs.length > 0) {
+        jobs.push({
+          businessId: demoSnap.business.id,
+          businessName: demoSnap.business.name,
+          reminders: demoSnap.reminders,
+          subscriptions: demoSubs,
+          onExpired: removeLocalPushSubscription,
+        });
+      }
+      const dbJobs = await dbListDuePushJobs();
+      jobs.push(...dbJobs);
+      return jobs;
+    });
+  } catch (pushErr) {
+    console.warn(
+      '[push] Push initialization skipped:',
+      pushErr instanceof Error ? pushErr.message : 'Unknown error'
+    );
+  }
 
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`VyapaarVoice server running on http://0.0.0.0:${port}`);
