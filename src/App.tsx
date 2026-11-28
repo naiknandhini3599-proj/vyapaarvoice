@@ -140,10 +140,15 @@ export function App() {
   const passwordRecoveryModeRef = useRef(false);
   const manualSignOutRef = useRef(false);
   const authModeRef = useRef<'supabase' | 'demo' | null>(null);
+  const languageRef = useRef<LanguageCode>(language);
 
   useEffect(() => {
     authModeRef.current = authUser?.mode || null;
   }, [authUser]);
+
+  useEffect(() => {
+    languageRef.current = language;
+  }, [language]);
 
   const t = TRANSLATIONS[language];
 
@@ -287,7 +292,9 @@ export function App() {
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
       if (callbackInfo.hasAuthParams && typeof window !== 'undefined') {
-        const cleanUrl = window.location.search.includes('store=') ? window.location.search : '/';
+        const sp = new URLSearchParams(window.location.search);
+        const storeParam = sp.get('store');
+        const cleanUrl = storeParam ? `/?store=${encodeURIComponent(storeParam)}` : '/';
         window.history.replaceState({}, '', cleanUrl);
       }
       setAuthChecking(false);
@@ -306,8 +313,12 @@ export function App() {
       }
 
       if (session?.user) {
-        const profile = buildAuthUserFromSessionUser(session.user);
-        setLanguage((curr) => profile.preferredLanguage || curr);
+        const metaLang = session.user.user_metadata?.preferred_language as LanguageCode | undefined;
+        const hasExplicitLang = Boolean(metaLang && SUPPORTED_LANGUAGES.some((l) => l.code === metaLang));
+        const profile = buildAuthUserFromSessionUser(session.user, languageRef.current);
+        if (hasExplicitLang && metaLang) {
+          setLanguage(metaLang);
+        }
         setAccessToken(session.access_token);
         setAuthUser(profile);
         setAuthBannerMsg(null);

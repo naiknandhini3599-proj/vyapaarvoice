@@ -101,26 +101,32 @@ export async function checkSupabaseSchemaReady(): Promise<{
   return { ready: true, missingTables: [] };
 }
 
-async function checkSupabaseAuthReachable(url: string, anonKey: string): Promise<boolean> {
-  if (!url || !anonKey) return false;
+async function checkSupabaseAuthStatus(
+  url: string,
+  anonKey: string
+): Promise<{ reachable: boolean; googleEnabled?: boolean }> {
+  if (!url || !anonKey) return { reachable: false };
   try {
     const res = await fetch(`${url}/auth/v1/settings`, {
       headers: { apikey: anonKey },
       signal: AbortSignal.timeout(4000),
     });
-    return res.ok;
+    if (!res.ok) return { reachable: false };
+    const data = (await res.json().catch(() => null)) as { external?: { google?: boolean } } | null;
+    const googleEnabled = typeof data?.external?.google === 'boolean' ? data.external.google : undefined;
+    return { reachable: true, googleEnabled };
   } catch {
-    return false;
+    return { reachable: false };
   }
 }
 
 export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
   const { url, anonKey, serviceRoleKey } = getServerSupabaseConfig();
-  const [schemaStatus, authReachable] = await Promise.all([
+  const [schemaStatus, authStatus] = await Promise.all([
     url && serviceRoleKey
       ? checkSupabaseSchemaReady()
       : Promise.resolve({ ready: false, missingTables: [...REQUIRED_TABLES], error: undefined }),
-    checkSupabaseAuthReachable(url, anonKey),
+    checkSupabaseAuthStatus(url, anonKey),
   ]);
   const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
 
@@ -129,7 +135,8 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
     speechConfigured: geminiReady,
     supabaseConfigured: Boolean(url && anonKey),
     supabaseAdminConfigured: Boolean(url && serviceRoleKey),
-    supabaseAuthReachable: authReachable,
+    supabaseAuthReachable: authStatus.reachable,
+    googleAuthEnabled: authStatus.googleEnabled,
     supabaseSchemaReady: schemaStatus.ready,
     missingTables: schemaStatus.missingTables,
     schemaError: schemaStatus.error,

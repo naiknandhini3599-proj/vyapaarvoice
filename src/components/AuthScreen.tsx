@@ -32,6 +32,7 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function mapAuthError(err: unknown, context: 'login' | 'register' | 'oauth' | 'forgot' | 'recovery'): string {
   const raw = err instanceof Error ? err.message : String(err || 'Authentication request failed.');
+  const errName = err instanceof Error ? err.name.toLowerCase() : '';
   const lower = raw.toLowerCase();
 
   if (lower.includes('invalid login credentials')) {
@@ -50,7 +51,13 @@ function mapAuthError(err: unknown, context: 'login' | 'register' | 'oauth' | 'f
     return 'Please enter a valid email address.';
   }
   if (lower.includes('provider is not enabled') || lower.includes('unsupported provider')) {
-    return 'Google Sign-In is not enabled in the authentication provider settings yet.';
+    return 'Google Sign-In is not enabled in Supabase Authentication → Providers → Google yet.';
+  }
+  if (lower.includes('redirect_uri') || lower.includes('redirect url')) {
+    return 'Google OAuth redirect URL is not allowlisted. Verify Supabase Redirect URLs and Google Cloud Authorized Redirect URIs.';
+  }
+  if (lower.includes('pkce') || lower.includes('code verifier')) {
+    return 'Sign-in verification expired before returning to the app. Please try Continue with Google again.';
   }
   if (lower.includes('access_denied') || lower.includes('cancelled') || lower.includes('canceled')) {
     return 'Google Sign-In was cancelled before completion. You can try again anytime.';
@@ -61,8 +68,14 @@ function mapAuthError(err: unknown, context: 'login' | 'register' | 'oauth' | 'f
   if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('network')) {
     return 'Network error while contacting the authentication server. Check your internet connection and try again.';
   }
-  if (context === 'oauth' && lower.includes('securityerror')) {
-    return 'Google Sign-In must open in a standalone browser window because the embedded preview frame restricts top-level redirects.';
+  if (
+    context === 'oauth' &&
+    (errName === 'securityerror' ||
+      lower.includes('securityerror') ||
+      lower.includes('permission to navigate') ||
+      lower.includes('x-frame-options'))
+  ) {
+    return 'Google Sign-In cannot run inside an embedded preview iframe because Google blocks framing and browsers restrict top-window navigation. Open the deployed or shared app URL directly in a standalone browser tab to test Google Sign-In.';
   }
   return raw;
 }
@@ -111,6 +124,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   }, [externalBannerMsg]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        setBusy(false);
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, []);
+
   const switchView = (next: AuthView) => {
     setView(next);
     setErrorMsg(null);
@@ -137,40 +161,57 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
-    const isFramed = typeof window !== 'undefined' && window.self !== window.top;
+    if (diagnostics?.supabaseAuthReachable && diagnostics.googleAuthEnabled === false) {
+      setErrorMsg('Google Sign-In is not enabled in Supabase Authentication → Providers → Google yet.');
+      return;
+    }
+
     const redirectTo = getCallbackUrl();
+    const isFramed = (() => {
+      if (typeof window === 'undefined') return false;
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
 
     setBusy(true);
     try {
-      const { data, error } = await supabase.auth.signInWithOAuth({
+      if (isFramed) {
+        // Validate the Supabase OAuth endpoint without navigating the embedded preview frame
+        // (Google blocks rendering inside iframes via X-Frame-Options and browsers disallow cross-origin top navigation).
+        const { data, error } = await supabase.auth.signInWithOAuth({
+          provider: 'google',
+          options: {
+            redirectTo,
+            queryParams: {
+              prompt: 'select_account',
+            },
+            skipBrowserRedirect: true,
+          },
+        });
+        if (error) throw error;
+        if (!data?.url) {
+          throw new Error('Authentication redirect URL could not be generated.');
+        }
+        setErrorMsg(
+          'Google Sign-In cannot complete inside the embedded AI Studio Preview iframe because Google blocks sign-in inside frames. To test Google Sign-In directly, open the deployed or shared app URL in a standalone browser tab—or sign in with Email & Password here.'
+        );
+        setBusy(false);
+        return;
+      }
+
+      const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
           redirectTo,
           queryParams: {
             prompt: 'select_account',
           },
-          skipBrowserRedirect: isFramed,
         },
       });
       if (error) throw error;
-
-      if (isFramed) {
-        if (!data?.url) {
-          throw new Error('Authentication redirect URL could not be generated.');
-        }
-        try {
-          if (window.top) {
-            window.top.location.href = data.url;
-            return;
-          }
-        } catch (navErr) {
-          throw new Error(
-            navErr instanceof Error && navErr.message
-              ? navErr.message
-              : 'SecurityError: top-level redirect blocked inside embedded preview frame.'
-          );
-        }
-      }
     } catch (err) {
       setErrorMsg(mapAuthError(err, 'oauth'));
       setBusy(false);

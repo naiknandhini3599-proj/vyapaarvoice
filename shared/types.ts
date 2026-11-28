@@ -417,6 +417,7 @@ export interface SystemDiagnostics {
   supabaseConfigured: boolean;
   supabaseAdminConfigured: boolean;
   supabaseAuthReachable?: boolean;
+  googleAuthEnabled?: boolean;
   supabaseSchemaReady: boolean;
   missingTables?: string[];
   schemaError?: string;
