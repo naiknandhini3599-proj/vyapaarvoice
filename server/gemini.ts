@@ -112,6 +112,15 @@ function formatGeminiError(err: unknown): { status: number; message: string; ret
     };
   }
 
+  if (parsedCode === 404 || lower.includes('not_found') || lower.includes('is not found')) {
+    return {
+      status: 404,
+      message: parsedMessage || raw,
+      retryable: true,
+      modelUnavailable: true,
+    };
+  }
+
   return {
     status: parsedCode && parsedCode >= 400 && parsedCode < 600 ? parsedCode : 500,
     message: parsedMessage || raw,
@@ -206,9 +215,15 @@ export async function transcribeAudioWithGemini(
   mimeType: string,
   languageHint: LanguageCode
 ): Promise<string> {
-  const langLabel = LANGUAGE_LABELS[languageHint] || 'Hindi, Marathi, Gujarati, Kannada, Telugu, Tamil, or English';
+  const langLabel = LANGUAGE_LABELS[languageHint] || 'English';
   const normalizedMime = (mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
-  const promptText = `Transcribe this Indian small-business voice command accurately in its spoken language (${langLabel}). Preserve numbers, Rupee amounts, customer names, and product names faithfully. Return only the clean transcription text without quotes or extra commentary.`;
+  const promptText = `Transcribe the spoken audio verbatim in the exact language spoken by the user (which may be English, Hindi, Marathi, Gujarati, Kannada, Telugu, Tamil, or natural Indian retail Hinglish).
+CRITICAL RULES:
+- Do NOT translate English speech into Hindi/Marathi/etc., and do NOT translate Indian-language speech into English.
+- Interface hint (only if audio script is genuinely ambiguous): ${langLabel}.
+- Preserve numbers, Rupee amounts, customer names, and product names faithfully.
+- If the audio contains only silence, background noise, or no intelligible speech, return exactly an empty string ("").
+- Return only the clean transcription text without quotes or extra commentary.`;
 
   const attempts: Array<{
     apiVersion?: 'v1beta';
@@ -216,8 +231,8 @@ export async function transcribeAudioWithGemini(
     thinking?: ThinkingLevel;
     delayMs?: number;
   }> = [
-    { apiVersion: 'v1beta', model: 'gemini-3.5-transcribe', delayMs: 0 },
-    { apiVersion: 'v1beta', model: 'gemini-3.5-transcribe', delayMs: 600 },
+    { model: 'gemini-3.5-transcribe', delayMs: 0 },
+    { apiVersion: 'v1beta', model: 'gemini-3.5-transcribe', delayMs: 500 },
     { model: PRIMARY_TEXT_MODEL, thinking: ThinkingLevel.LOW, delayMs: 300 },
     { model: FALLBACK_TEXT_MODEL, thinking: ThinkingLevel.MINIMAL, delayMs: 300 },
   ];
@@ -251,9 +266,13 @@ export async function transcribeAudioWithGemini(
             }
           : {}),
       });
-      const text = (response.text ?? '').trim();
-      if (text) return text;
-      sawEmptySuccess = true;
+      const rawText = (response.text ?? '').trim();
+      const cleaned = rawText.replace(/^["']|["']$/g, '').trim();
+      if (!cleaned || /^\[?(silence|no speech|inaudible|noise|blank audio|empty)\]?$/i.test(cleaned)) {
+        sawEmptySuccess = true;
+        return '';
+      }
+      return cleaned;
     } catch (err) {
       lastErr = err;
       const info = formatGeminiError(err);
@@ -362,26 +381,65 @@ Write "replyText" in natural, warm ${langName} confirming the extracted entry or
   return parseModelJson<ParsedVoiceCommand>(raw, 'Voice command parser');
 }
 
+function detectQuestionLanguage(text: string, fallback: LanguageCode): LanguageCode {
+  if (/[\u0A80-\u0AFF]/.test(text)) return 'gu';
+  if (/[\u0C80-\u0CFF]/.test(text)) return 'kn';
+  if (/[\u0C00-\u0C7F]/.test(text)) return 'te';
+  if (/[\u0B80-\u0BFF]/.test(text)) return 'ta';
+  if (/[\u0900-\u097F]/.test(text)) {
+    // Distinguish Marathi vs Hindi heuristics for Devanagari
+    if (/\b(आहे|नाही|माझा|माझी|किती|काय|आजचा|उधार|नफा|विक्री|खर्च|कर|सांगा)\b/.test(text) || text.includes('ळ')) {
+      return 'mr';
+    }
+    return fallback === 'mr' ? 'mr' : 'hi';
+  }
+  const lower = text.toLowerCase();
+  if (/\b(kya|kitna|kitne|kitni|aaj|munafa|udhaar|becha|kharcha|batao|hisab)\b/.test(lower)) return 'hi';
+  if (/\b(kiti|aajcha|napha|vikri|kharch|sanga|aahe|udhar)\b/.test(lower)) return 'mr';
+  if (/\b(ketlu|aajnu|nafo|vechan|kharcho|baki)\b/.test(lower)) return 'gu';
+  if (/\b(eshtu|ivattu|laabha|kharchu|saala)\b/.test(lower)) return 'kn';
+  if (/\b(entha|eroju|laabham|kharchu|appu)\b/.test(lower)) return 'te';
+  if (/\b(evvalavu|inru|laabam|selavu|kadan)\b/.test(lower)) return 'ta';
+  if (/[a-z]{2,}/i.test(text) && !/[^\x00-\x7F]/.test(text)) return 'en';
+  return fallback;
+}
+
 export async function askBusinessCopilotWithGemini(
   question: string,
   snapshot: BusinessWorkspaceSnapshot,
-  language: LanguageCode
-): Promise<string> {
-  const langName = LANGUAGE_LABELS[language] || 'English';
+  language: LanguageCode,
+  history: Array<{ role: 'user' | 'assistant'; text: string }> = []
+): Promise<{ answer: string; detectedLanguage: LanguageCode }> {
+  const detectedLang = detectQuestionLanguage(question, language);
+  const langName = LANGUAGE_LABELS[detectedLang] || LANGUAGE_LABELS[language] || 'English';
+  const recentHistory = history
+    .slice(-8)
+    .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.text}`)
+    .join('\n');
 
   const systemInstruction = `You are the VyapaarVoice AI Business Co-Pilot for "${snapshot.business.name}".
-Answer the user's question in ${langName} strictly using the verified database figures provided below.
-Never invent numbers, fake transactions, or unsupported estimates. If the user asks about a period or product with no recorded data, say so clearly and tell them what to record. Keep the answer concise, structured, and actionable.`;
+Language Policy:
+- Detect and respond strictly in the language of the user's current question (${langName}).
+- If the user asks in English, reply in English; if in Hindi, reply in Hindi (Devanagari); if in Marathi, reply in Marathi (Devanagari); if in Gujarati, Kannada, Telugu, or Tamil, reply in that matching language.
+- Maintain conversational continuity across the dialogue turns provided.
+Grounding Policy:
+- Rely strictly on the verified database figures provided below.
+- Never invent numbers, fake transactions, or unsupported estimates. If the user asks about a period or product with no recorded data, say so clearly and tell them what to record. Keep the answer concise, structured, and actionable.`;
 
   const response = await generateTextWithResilience((model) => ({
     model,
-    contents: `Verified Business Snapshot:\n${summarizeSnapshotForPrompt(snapshot)}\n\nUser Question: ${question}`,
+    contents: `Verified Business Snapshot:\n${summarizeSnapshotForPrompt(snapshot)}${
+      recentHistory ? `\n\nRecent Conversation:\n${recentHistory}` : ''
+    }\n\nCurrent User Question: ${question}`,
     config: {
       systemInstruction,
     },
   }));
 
-  return (response.text ?? '').trim();
+  return {
+    answer: (response.text ?? '').trim(),
+    detectedLanguage: detectedLang,
+  };
 }
 
 export async function generateBusinessInsightsWithGemini(
@@ -481,8 +539,10 @@ Write tagline and description in ${langName}. Suggest golden-yellow, warm-orange
 }
 
 export async function synthesizeSpeechWithGemini(
-  text: string
+  text: string,
+  language?: LanguageCode
 ): Promise<{ audioBase64: string; mimeType: string }> {
+  const langLabel = language ? LANGUAGE_LABELS[language] : undefined;
   const ai = getAiClient('v1beta');
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -497,7 +557,9 @@ export async function synthesizeSpeechWithGemini(
               {
                 text,
                 speechMetadata: {
-                  style: 'Warm, clear, helpful Indian business assistant',
+                  style: langLabel
+                    ? `Warm, clear, helpful Indian business assistant speaking ${langLabel}`
+                    : 'Warm, clear, helpful Indian business assistant',
                 },
               },
             ],

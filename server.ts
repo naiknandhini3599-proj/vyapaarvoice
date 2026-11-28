@@ -1,4 +1,5 @@
 import express, { type Request, type Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,10 +9,12 @@ import type {
   LanguageCode,
   ParsedVoiceCommand,
   PaymentMode,
+  SupportTicketItem,
   VoiceActionResult,
 } from './shared/types.ts';
 import {
   getSystemDiagnostics,
+  isSupabaseAdminConfigured,
   verifySupabaseUser,
 } from './server/supabase.ts';
 import {
@@ -28,11 +31,13 @@ import {
   demoDeleteProduct,
   demoDeleteReminder,
   demoFindProduct,
+  demoListAllSupportTickets,
   demoRecordCredit,
   demoRecordPayment,
   demoRecordSalesReturn,
   demoToggleReminder,
   demoUpdateBusiness,
+  demoUpdateSupportTicket,
   demoUpsertBusinessCard,
   demoUpsertCustomer,
   demoUpsertProduct,
@@ -57,11 +62,13 @@ import {
   dbDeleteProduct,
   dbDeleteReminder,
   dbFetchPublicStorefront,
+  dbListAllSupportTickets,
   dbRecordCredit,
   dbRecordPayment,
   dbRecordSalesReturn,
   dbToggleReminder,
   dbUpdateBusiness,
+  dbUpdateSupportTicket,
   dbUpsertBusinessCard,
   dbUpsertCustomer,
   dbUpsertProduct,
@@ -94,7 +101,145 @@ try {
 const VALID_LANGS: LanguageCode[] = ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'];
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '15mb' }));
+
+const ADMIN_SESSION_SIGNING_KEY = crypto.randomBytes(32);
+
+function getAllowedOrigins(): string[] {
+  return (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    const cleanOrigin = origin.replace(/\/+$/, '');
+    const hostHeader = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+    const requestOrigin = `${req.protocol}://${hostHeader}`.replace(/\/+$/, '');
+    const allowed = getAllowedOrigins();
+    if (cleanOrigin === requestOrigin || allowed.includes(cleanOrigin)) {
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Demo-Mode, X-Business-Id, X-Admin-Token'
+      );
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    }
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
+
+function sanitizeOptionalUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return trimmed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function getConfiguredAdminEmails(): Set<string> {
+  return new Set(
+    (process.env.ADMIN_EMAILS || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+function createSignedAdminToken(actor: string): { adminToken: string; expiresAt: string } {
+  const expMs = Date.now() + 8 * 60 * 60 * 1000;
+  const payloadB64 = Buffer.from(JSON.stringify({ sub: actor, exp: expMs }), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', ADMIN_SESSION_SIGNING_KEY)
+    .update(payloadB64)
+    .digest('base64url');
+  return {
+    adminToken: `${payloadB64}.${sig}`,
+    expiresAt: new Date(expMs).toISOString(),
+  };
+}
+
+function verifySignedAdminToken(token: string): { actor: string } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', ADMIN_SESSION_SIGNING_KEY)
+    .update(payloadB64)
+    .digest('base64url');
+  const a = Buffer.from(sigB64, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      sub?: string;
+      exp?: number;
+    };
+    if (!parsed.sub || !parsed.exp || parsed.exp <= Date.now()) return null;
+    return { actor: parsed.sub };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyAdminAccess(req: Request, res: Response): Promise<{ actor: string } | null> {
+  const tokenHeader = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'].trim() : '';
+  if (tokenHeader) {
+    const verified = verifySignedAdminToken(tokenHeader);
+    if (verified) return verified;
+  }
+
+  const adminEmails = getConfiguredAdminEmails();
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ') && adminEmails.size > 0) {
+    const user = await verifySupabaseUser(req);
+    if (user?.email && adminEmails.has(user.email.toLowerCase())) {
+      return { actor: user.email };
+    }
+  }
+
+  const passcodeSet = Boolean((process.env.ADMIN_SUPPORT_PASSCODE || '').trim());
+  if (!passcodeSet && adminEmails.size === 0) {
+    res.status(503).json({
+      code: 'ADMIN_NOT_CONFIGURED',
+      error: 'Support Admin Inbox requires ADMIN_SUPPORT_PASSCODE or ADMIN_EMAILS in server environment variables.',
+    });
+    return null;
+  }
+
+  res.status(401).json({
+    code: 'ADMIN_AUTH_REQUIRED',
+    error: 'Admin authentication required to inspect or manage support tickets.',
+  });
+  return null;
+}
 
 type WorkspaceContext =
   | { mode: 'demo'; user: null; businessId?: string }
@@ -156,6 +301,20 @@ app.get('/api/health', async (_req, res) => {
 
 app.get('/api/diagnostics', async (_req, res) => {
   res.json(await getSystemDiagnostics());
+});
+
+// Public runtime configuration for Docker/container builds where VITE_* vars are set at runtime
+app.get('/api/public-config', async (_req, res) => {
+  const diagnostics = await getSystemDiagnostics();
+  const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+  const supabaseAnonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+  res.json({
+    supabaseUrl,
+    supabaseAnonKey,
+    supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
+    geminiConfigured: diagnostics.geminiConfigured,
+    adminSupportConfigured: Boolean(diagnostics.adminSupportConfigured),
+  });
 });
 
 app.get('/api/setup/schema-sql', (_req, res) => {
@@ -496,7 +655,20 @@ app.post('/api/products', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
-    const { id, name, category, unit, purchasePrice, sellingPrice, availableStock, minStockLevel, mode } = req.body as {
+    const {
+      id,
+      name,
+      category,
+      unit,
+      purchasePrice,
+      sellingPrice,
+      availableStock,
+      minStockLevel,
+      description,
+      imageUrl,
+      showInStorefront,
+      mode,
+    } = req.body as {
       id?: string;
       name: string;
       category?: string;
@@ -505,6 +677,9 @@ app.post('/api/products', async (req, res) => {
       sellingPrice?: number;
       availableStock: number;
       minStockLevel?: number;
+      description?: string;
+      imageUrl?: string;
+      showInStorefront?: boolean;
       mode?: 'set' | 'add' | 'subtract';
     };
     if (!name?.trim() || availableStock === undefined || Number(availableStock) < 0) {
@@ -520,6 +695,9 @@ app.post('/api/products', async (req, res) => {
       sellingPrice: sellingPrice !== undefined ? Number(sellingPrice) : undefined,
       availableStock: Number(availableStock),
       minStockLevel: minStockLevel !== undefined ? Number(minStockLevel) : undefined,
+      description: description?.trim() || undefined,
+      imageUrl: sanitizeOptionalUrl(imageUrl),
+      showInStorefront: typeof showInStorefront === 'boolean' ? showInStorefront : undefined,
       mode,
     };
     const snapshot =
@@ -698,16 +876,21 @@ app.post('/api/feedback', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
-    const { title, description } = req.body as { title: string; description: string };
+    const { title, description, category, priority } = req.body as {
+      title: string;
+      description: string;
+      category?: string;
+      priority?: 'low' | 'medium' | 'high';
+    };
     if (!title?.trim() || !description?.trim()) {
       res.status(400).json({ error: 'Title and description are required.' });
       return;
     }
-    const snapshot =
+    const result =
       ctx.mode === 'demo'
-        ? demoCreateFeedback({ title, description }).snapshot
-        : await dbCreateFeedback(ctx.user, { title, description }, ctx.businessId);
-    res.status(201).json({ snapshot });
+        ? demoCreateFeedback({ title, description, category, priority })
+        : await dbCreateFeedback(ctx.user, { title, description, category, priority }, ctx.businessId);
+    res.status(201).json({ referenceCode: result.referenceCode, snapshot: result.snapshot });
   } catch (err) {
     sendRouteError(res, err, 400, 'Failed to submit feedback.');
   }
@@ -717,23 +900,138 @@ app.post('/api/issues', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
-    const { title, severity, description } = req.body as {
+    const { title, severity, description, category } = req.body as {
       title: string;
       severity?: 'low' | 'medium' | 'high';
       description: string;
+      category?: string;
     };
     if (!title?.trim() || !description?.trim()) {
       res.status(400).json({ error: 'Title and issue description are required.' });
       return;
     }
-    const payload = { title, severity: severity || 'medium', description };
-    const snapshot =
+    const payload = { title, severity: severity || 'medium', description, category };
+    const result =
       ctx.mode === 'demo'
-        ? demoCreateIssueReport(payload).snapshot
+        ? demoCreateIssueReport(payload)
         : await dbCreateIssueReport(ctx.user, payload, ctx.businessId);
-    res.status(201).json({ snapshot });
+    res.status(201).json({ referenceCode: result.referenceCode, snapshot: result.snapshot });
   } catch (err) {
     sendRouteError(res, err, 400, 'Failed to submit issue report.');
+  }
+});
+
+// Admin Support Inbox (server-verified ADMIN_EMAILS or ADMIN_SUPPORT_PASSCODE)
+app.post('/api/admin/login', (req, res) => {
+  const configured = (process.env.ADMIN_SUPPORT_PASSCODE || '').trim();
+  if (!configured) {
+    res.status(503).json({
+      code: 'ADMIN_PASSCODE_NOT_SET',
+      error: 'ADMIN_SUPPORT_PASSCODE is not configured on the server.',
+    });
+    return;
+  }
+  const supplied = typeof (req.body as { passcode?: string })?.passcode === 'string'
+    ? (req.body as { passcode: string }).passcode.trim()
+    : '';
+  const digestA = crypto.createHash('sha256').update(supplied, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(configured, 'utf8').digest();
+  if (!supplied || !crypto.timingSafeEqual(digestA, digestB)) {
+    res.status(401).json({
+      code: 'INVALID_ADMIN_PASSCODE',
+      error: 'Invalid admin support passcode.',
+    });
+    return;
+  }
+  res.json(createSignedAdminToken('support-admin'));
+});
+
+app.get('/api/admin/support', async (req, res) => {
+  try {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+    const kindFilter = typeof req.query.kind === 'string' ? req.query.kind.trim().toLowerCase() : '';
+    const searchFilter = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+    const combined: SupportTicketItem[] = [];
+    if (isSupabaseAdminConfigured()) {
+      const dbTickets = await dbListAllSupportTickets();
+      combined.push(...dbTickets);
+    }
+    const demoTickets = demoListAllSupportTickets();
+    for (const dt of demoTickets) {
+      if (!combined.some((t) => t.id === dt.id && t.kind === dt.kind)) {
+        combined.push(dt);
+      }
+    }
+
+    const filtered = combined
+      .filter((t) => (!statusFilter || statusFilter === 'all' ? true : t.status.toLowerCase() === statusFilter))
+      .filter((t) => (!kindFilter || kindFilter === 'all' ? true : t.kind === kindFilter))
+      .filter((t) => {
+        if (!searchFilter) return true;
+        return (
+          t.title.toLowerCase().includes(searchFilter) ||
+          t.description.toLowerCase().includes(searchFilter) ||
+          t.referenceCode.toLowerCase().includes(searchFilter) ||
+          (t.businessName || '').toLowerCase().includes(searchFilter) ||
+          (t.userEmail || '').toLowerCase().includes(searchFilter)
+        );
+      })
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+    res.json({ tickets: filtered, adminActor: admin.actor });
+  } catch (err) {
+    sendRouteError(res, err, 500, 'Failed to load admin support inbox.');
+  }
+});
+
+app.patch('/api/admin/support/:kind/:id', async (req, res) => {
+  try {
+    const admin = await verifyAdminAccess(req, res);
+    if (!admin) return;
+    const kind = req.params.kind === 'issue' ? 'issue' : req.params.kind === 'feedback' ? 'feedback' : null;
+    const id = String(req.params.id || '').trim();
+    if (!kind || !id) {
+      res.status(400).json({ error: 'Valid ticket kind (feedback or issue) and ID are required.' });
+      return;
+    }
+    const body = req.body as {
+      status?: string;
+      priority?: string;
+      adminResponse?: string;
+      internalNote?: string;
+    };
+    const VALID_STATUSES: SupportTicketItem['status'][] = ['Submitted', 'Under Review', 'In Progress', 'Resolved'];
+    const VALID_PRIORITIES: SupportTicketItem['priority'][] = ['low', 'medium', 'high'];
+    const statusRaw = typeof body.status === 'string' ? body.status.trim() : '';
+    const priorityRaw = typeof body.priority === 'string' ? body.priority.trim().toLowerCase() : '';
+    const updates = {
+      status: VALID_STATUSES.includes(statusRaw as SupportTicketItem['status'])
+        ? (statusRaw as SupportTicketItem['status'])
+        : undefined,
+      priority: VALID_PRIORITIES.includes(priorityRaw as SupportTicketItem['priority'])
+        ? (priorityRaw as SupportTicketItem['priority'])
+        : undefined,
+      adminResponse: typeof body.adminResponse === 'string' ? body.adminResponse.trim().slice(0, 2000) : undefined,
+      internalNote: typeof body.internalNote === 'string' ? body.internalNote.trim().slice(0, 2000) : undefined,
+    };
+
+    let updated: SupportTicketItem | null = null;
+    if (isSupabaseAdminConfigured()) {
+      updated = await dbUpdateSupportTicket(kind, id, updates);
+    }
+    if (!updated) {
+      updated = demoUpdateSupportTicket(kind, id, updates);
+    }
+    if (!updated) {
+      res.status(404).json({ error: 'Support ticket not found.' });
+      return;
+    }
+    res.json({ ticket: updated });
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Failed to update support ticket.');
   }
 });
 
@@ -998,12 +1296,13 @@ app.post('/api/voice/speak', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
-    const { text } = req.body as { text: string };
+    const { text, language } = req.body as { text: string; language?: LanguageCode };
     if (!text?.trim()) {
       res.status(400).json({ error: 'Text is required.' });
       return;
     }
-    const { audioBase64, mimeType } = await synthesizeSpeechWithGemini(text.trim());
+    const lang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
+    const { audioBase64, mimeType } = await synthesizeSpeechWithGemini(text.trim(), lang);
     res.json({ audioBase64, mimeType });
   } catch (err) {
     const status = err instanceof GeminiApiError ? err.statusCode : 500;
@@ -1016,15 +1315,30 @@ app.post('/api/copilot', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
-    const { question, language } = req.body as { question: string; language?: LanguageCode };
+    const { question, language, history } = req.body as {
+      question: string;
+      language?: LanguageCode;
+      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    };
     if (!question?.trim()) {
       res.status(400).json({ error: 'Question cannot be empty.' });
       return;
     }
     const lang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
+    const cleanHistory = Array.isArray(history)
+      ? history
+          .filter(
+            (h) =>
+              h &&
+              (h.role === 'user' || h.role === 'assistant') &&
+              typeof h.text === 'string' &&
+              h.text.trim().length > 0
+          )
+          .slice(-8)
+      : [];
     const snapshot = await getSnapshotForContext(ctx);
-    const answer = await askBusinessCopilotWithGemini(question.trim(), snapshot, lang);
-    res.json({ answer });
+    const result = await askBusinessCopilotWithGemini(question.trim(), snapshot, lang, cleanHistory);
+    res.json({ answer: result.answer, detectedLanguage: result.detectedLanguage });
   } catch (err) {
     const status = err instanceof GeminiApiError ? err.statusCode : 500;
     res.status(status).json({ error: err instanceof Error ? err.message : 'AI Co-Pilot error.' });

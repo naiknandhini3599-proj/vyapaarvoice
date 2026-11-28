@@ -75,7 +75,7 @@ function mapAuthError(err: unknown, context: 'login' | 'register' | 'oauth' | 'f
       lower.includes('permission to navigate') ||
       lower.includes('x-frame-options'))
   ) {
-    return 'Google Sign-In cannot run inside an embedded preview iframe because Google blocks framing and browsers restrict top-window navigation. Open the deployed or shared app URL directly in a standalone browser tab to test Google Sign-In.';
+    return 'Google Sign-In cannot run inside an embedded frame because Google blocks framing and browsers restrict top-window navigation. Open VyapaarVoice directly in a standalone browser tab to sign in with Google.';
   }
   return raw;
 }
@@ -196,7 +196,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           throw new Error('Authentication redirect URL could not be generated.');
         }
         setErrorMsg(
-          'Google Sign-In cannot complete inside the embedded AI Studio Preview iframe because Google blocks sign-in inside frames. To test Google Sign-In directly, open the deployed or shared app URL in a standalone browser tab—or sign in with Email & Password here.'
+          'Google Sign-In cannot complete inside an embedded frame because Google blocks sign-in inside frames. Open VyapaarVoice directly in a standalone browser tab to sign in with Google, or sign in with Email & Password here.'
         );
         setBusy(false);
         return;
@@ -606,7 +606,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     type="button"
                     onClick={handleGoogleSignIn}
                     disabled={busy}
-                    className="w-full flex items-center justify-center gap-3 px-4 py-2.5 bg-[#FFFDF5] border border-amber-300/80 rounded-xl text-sm font-medium text-[#291D14] hover:bg-[#FEF3C7] transition-colors shadow-xs disabled:opacity-60"
+                    className="w-full min-h-[44px] flex items-center justify-center gap-3 px-4 py-2.5 bg-[#FFFDF5] border border-amber-300/80 rounded-xl text-sm font-medium text-[#291D14] hover:bg-[#FEF3C7] transition-colors shadow-xs disabled:opacity-60"
                   >
                     <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
                       <path

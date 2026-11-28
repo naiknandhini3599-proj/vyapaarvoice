@@ -5,11 +5,22 @@ import type {
   AuthUserProfile,
   BusinessWorkspaceSnapshot,
   LanguageCode,
+  BusinessReminderRecord,
   SystemDiagnostics,
 } from '../shared/types.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from './i18n/translations.ts';
 import { apiFetchJson, ApiRequestError } from './lib/api.ts';
-import { getSupabaseBrowserClient } from './lib/supabase.ts';
+import { getSupabaseBrowserClient, initSupabaseRuntimeConfig } from './lib/supabase.ts';
+import {
+  ensureNotificationServiceWorker,
+  getNotifiedKeys,
+  getSnoozedMap,
+  isReminderDueNow,
+  markReminderNotified,
+  playReminderChime,
+  showReminderNotification,
+  snoozeReminderForMinutes,
+} from './utils/notifications.ts';
 import { LandingPage } from './components/LandingPage.tsx';
 import { PublicStorefrontView } from './components/PublicStorefrontView.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
@@ -136,11 +147,14 @@ export function App() {
   const [setupBusinessLocation, setSetupBusinessLocation] = useState('');
   const [setupBusy, setSetupBusy] = useState(false);
   const [setupError, setSetupError] = useState<string | null>(null);
+  const [dueAlertReminders, setDueAlertReminders] = useState<BusinessReminderRecord[]>([]);
+  const [dismissedReminderIds, setDismissedReminderIds] = useState<Record<string, boolean>>({});
 
   const passwordRecoveryModeRef = useRef(false);
   const manualSignOutRef = useRef(false);
   const authModeRef = useRef<'supabase' | 'demo' | null>(null);
   const languageRef = useRef<LanguageCode>(language);
+  const loadedWorkspaceKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     authModeRef.current = authUser?.mode || null;
@@ -289,105 +303,195 @@ export function App() {
       setScreenMode('auth');
     }
 
-    const supabase = getSupabaseBrowserClient();
-    if (!supabase) {
-      if (callbackInfo.hasAuthParams && typeof window !== 'undefined') {
-        const sp = new URLSearchParams(window.location.search);
-        const storeParam = sp.get('store');
-        const cleanUrl = storeParam ? `/?store=${encodeURIComponent(storeParam)}` : '/';
-        window.history.replaceState({}, '', cleanUrl);
-      }
-      setAuthChecking(false);
-      return;
-    }
+    let mounted = true;
+    let unsubscribe: (() => void) | null = null;
 
-    const applySession = (session: Session | null, eventName?: string) => {
-      if (eventName === 'PASSWORD_RECOVERY' || (passwordRecoveryModeRef.current && session?.user)) {
-        passwordRecoveryModeRef.current = true;
-        setAccessToken(session?.access_token || null);
-        setAuthUser(null);
-        setSnapshot(null);
-        setAuthInitialView('recovery');
-        setScreenMode('auth');
-        return;
-      }
-
-      if (session?.user) {
-        const metaLang = session.user.user_metadata?.preferred_language as LanguageCode | undefined;
-        const hasExplicitLang = Boolean(metaLang && SUPPORTED_LANGUAGES.some((l) => l.code === metaLang));
-        const profile = buildAuthUserFromSessionUser(session.user, languageRef.current);
-        if (hasExplicitLang && metaLang) {
-          setLanguage(metaLang);
-        }
-        setAccessToken(session.access_token);
-        setAuthUser(profile);
-        setAuthBannerMsg(null);
-        setScreenMode('workspace');
-        return;
-      }
-
-      setAccessToken(null);
-      if (eventName === 'SIGNED_OUT') {
-        const wasSupabase = authModeRef.current === 'supabase';
-        setAuthUser((prev) => (prev?.mode === 'demo' ? prev : null));
-        setSnapshot(null);
-        setNeedsBusinessSetup(false);
-        if (wasSupabase && !manualSignOutRef.current) {
-          setAuthBannerMsg('Your session has expired. Please sign in again.');
-          setAuthInitialView('login');
-          setScreenMode('auth');
-        }
-        manualSignOutRef.current = false;
-      } else {
-        setAuthUser((prev) => (prev?.mode === 'demo' ? prev : null));
-      }
+    const cleanCallbackUrl = () => {
+      if (!callbackInfo.hasAuthParams || typeof window === 'undefined') return;
+      const sp = new URLSearchParams(window.location.search);
+      const storeParam = sp.get('store');
+      const nextUrl = storeParam ? `/?store=${encodeURIComponent(storeParam)}` : '/';
+      window.history.replaceState({}, '', nextUrl);
     };
 
-    let mounted = true;
-    supabase.auth.getSession().then(({ data, error }) => {
+    const initAuth = async () => {
+      await initSupabaseRuntimeConfig();
+      if (!mounted) return;
+
+      const supabase = getSupabaseBrowserClient();
+      if (!supabase) {
+        cleanCallbackUrl();
+        setAuthChecking(false);
+        return;
+      }
+
+      const applySession = (session: Session | null, eventName?: string) => {
+        if (eventName === 'PASSWORD_RECOVERY' || (passwordRecoveryModeRef.current && session?.user)) {
+          passwordRecoveryModeRef.current = true;
+          setAccessToken(session?.access_token || null);
+          setAuthUser(null);
+          setSnapshot(null);
+          loadedWorkspaceKeyRef.current = null;
+          setAuthInitialView('recovery');
+          setScreenMode('auth');
+          return;
+        }
+
+        if (session?.user) {
+          const metaLang = session.user.user_metadata?.preferred_language as LanguageCode | undefined;
+          const hasExplicitLang = Boolean(metaLang && SUPPORTED_LANGUAGES.some((l) => l.code === metaLang));
+          const profile = buildAuthUserFromSessionUser(session.user, languageRef.current);
+          if (hasExplicitLang && metaLang) {
+            setLanguage(metaLang);
+          }
+          setAccessToken(session.access_token);
+          setAuthUser((prev) => {
+            if (eventName === 'TOKEN_REFRESHED' && prev?.mode === 'supabase' && prev.id === profile.id) {
+              return prev;
+            }
+            return profile;
+          });
+          setAuthBannerMsg(null);
+          setScreenMode('workspace');
+          return;
+        }
+
+        setAccessToken(null);
+        if (eventName === 'SIGNED_OUT') {
+          const wasSupabase = authModeRef.current === 'supabase';
+          loadedWorkspaceKeyRef.current = null;
+          setAuthUser((prev) => (prev?.mode === 'demo' ? prev : null));
+          setSnapshot(null);
+          setNeedsBusinessSetup(false);
+          if (wasSupabase && !manualSignOutRef.current) {
+            setAuthBannerMsg('Your session has expired. Please sign in again.');
+            setAuthInitialView('login');
+            setScreenMode('auth');
+          }
+          manualSignOutRef.current = false;
+        } else {
+          setAuthUser((prev) => (prev?.mode === 'demo' ? prev : null));
+        }
+      };
+
+      const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+      const pkceCode = searchParams?.get('code');
+      let pkceResolved = !pkceCode;
+
+      const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+        if (event === 'PASSWORD_RECOVERY') {
+          passwordRecoveryModeRef.current = true;
+        }
+        if (callbackInfo.errorText && !session) {
+          return;
+        }
+        applySession(session, event);
+        if (pkceCode && (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session) {
+          pkceResolved = true;
+          cleanCallbackUrl();
+          setAuthChecking(false);
+        }
+      });
+      unsubscribe = () => sub.subscription.unsubscribe();
+
+      const { data, error } = await supabase.auth.getSession();
       if (!mounted) return;
       if (error && callbackInfo.hasAuthParams) {
         setAuthBannerMsg(error.message || 'Authentication callback failed. Please try signing in again.');
         setAuthInitialView('login');
         setScreenMode('auth');
       }
-      if (!callbackInfo.errorText) {
+      if (!callbackInfo.errorText && data.session) {
         applySession(data.session);
+        pkceResolved = true;
       }
-      if (callbackInfo.hasAuthParams && typeof window !== 'undefined') {
-        const sp = new URLSearchParams(window.location.search);
-        const storeParam = sp.get('store');
-        const nextUrl = storeParam ? `/?store=${encodeURIComponent(storeParam)}` : '/';
-        window.history.replaceState({}, '', nextUrl);
-      }
-      setAuthChecking(false);
-    });
 
-    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'PASSWORD_RECOVERY') {
-        passwordRecoveryModeRef.current = true;
-      }
-      if (callbackInfo.errorText && !session) {
+      if (!pkceResolved && pkceCode) {
+        // Give Supabase PKCE code exchange a brief moment to complete before clearing URL params
+        window.setTimeout(() => {
+          if (!mounted) return;
+          cleanCallbackUrl();
+          setAuthChecking(false);
+        }, 900);
         return;
       }
-      applySession(session, event);
-    });
+
+      cleanCallbackUrl();
+      setAuthChecking(false);
+    };
+
+    void initAuth();
 
     return () => {
       mounted = false;
-      sub.subscription.unsubscribe();
+      unsubscribe?.();
     };
   }, []);
 
-  // Load workspace snapshot when authenticated or in Demo Mode (skipped during password recovery)
+  // Load workspace snapshot when authenticated or in Demo Mode (skipped during password recovery or background token refresh)
   useEffect(() => {
     if (!authUser || passwordRecoveryModeRef.current) {
-      if (!authUser) setSnapshot(null);
+      if (!authUser) {
+        loadedWorkspaceKeyRef.current = null;
+        setSnapshot(null);
+      }
       return;
     }
     if (authUser.mode === 'supabase' && !accessToken) return;
+    const workspaceKey = `${authUser.mode}:${authUser.id}:${requestedBusinessId || 'default'}`;
+    if (loadedWorkspaceKeyRef.current === workspaceKey) {
+      return;
+    }
+    loadedWorkspaceKeyRef.current = workspaceKey;
     void loadWorkspace(authUser.mode, accessToken, requestedBusinessId);
   }, [authUser, accessToken, requestedBusinessId, loadWorkspace]);
+
+  // Global due-reminder scheduler (checks every 15s, plays sound + browser/SW notification + banner)
+  useEffect(() => {
+    if (!snapshot || publicStoreSlug) {
+      setDueAlertReminders([]);
+      return;
+    }
+    void ensureNotificationServiceWorker();
+
+    const checkDueReminders = () => {
+      const nowMs = Date.now();
+      const snoozed = getSnoozedMap();
+      const notified = getNotifiedKeys();
+
+      const dueList = snapshot.reminders.filter((r) => {
+        if (!isReminderDueNow(r, nowMs)) return false;
+        const snoozeUntil = snoozed[r.id];
+        if (snoozeUntil && snoozeUntil > nowMs) return false;
+        return true;
+      });
+
+      const visibleAlerts = dueList.filter((r) => !dismissedReminderIds[r.id]);
+      setDueAlertReminders(visibleAlerts);
+
+      let newlyTriggered = false;
+      for (const r of dueList) {
+        const snoozeBucket = snoozed[r.id] ? String(snoozed[r.id]) : '0';
+        const key = `${r.id}:${r.dueDate}:${r.dueTime || '09:00'}:${snoozeBucket}`;
+        if (!notified.has(key)) {
+          markReminderNotified(key);
+          newlyTriggered = true;
+          void showReminderNotification(
+            `VyapaarVoice Reminder (${r.category})`,
+            `${r.title} · Due ${r.dueDate}${r.dueTime ? ` at ${r.dueTime}` : ''}`,
+            `vv-rem-${r.id}`
+          );
+        }
+      }
+      if (newlyTriggered) {
+        void playReminderChime(false);
+      }
+    };
+
+    checkDueReminders();
+    const timer = window.setInterval(checkDueReminders, 15000);
+    return () => window.clearInterval(timer);
+  }, [snapshot, publicStoreSlug, dismissedReminderIds]);
 
   const handleLanguageChange = async (newLang: LanguageCode) => {
     setLanguage(newLang);
@@ -768,6 +872,77 @@ export function App() {
       }}
       onSignOut={handleSignOut}
     >
+      {dueAlertReminders.length > 0 && (
+        <div className="no-print vv-surface-apricot border border-orange-400/80 rounded-2xl px-4 py-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-[#9A3412]">
+              Due Reminder Alert ({dueAlertReminders.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveModule('reminders')}
+              className="text-xs font-semibold text-[#C2410C] underline"
+            >
+              Open Reminders
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            {dueAlertReminders.slice(0, 3).map((r) => (
+              <div
+                key={r.id}
+                className="flex flex-wrap items-center justify-between gap-2 bg-[#FFFDF5] border border-amber-300/70 rounded-xl px-3 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <span className="font-semibold text-[#291D14]">{r.title}</span>
+                  <span className="text-[#6E4E37] ml-2">
+                    ({r.category} · {r.dueDate} {r.dueTime || ''})
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>(
+                          `/api/reminders/${r.id}/toggle`,
+                          { method: 'PATCH', headers: { ...apiHeaders } }
+                        );
+                        if (json.snapshot) setSnapshot(json.snapshot);
+                      } catch {
+                        // Ignore transient error
+                      }
+                    }}
+                    className="px-2.5 py-1.5 min-h-[36px] text-[11px] font-semibold text-white vv-amber-glow rounded-lg"
+                  >
+                    Mark Done
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      snoozeReminderForMinutes(r.id, 10);
+                      setDueAlertReminders((prev) => prev.filter((item) => item.id !== r.id));
+                    }}
+                    className="px-2.5 py-1.5 min-h-[36px] text-[11px] font-semibold bg-amber-100 text-amber-950 rounded-lg"
+                  >
+                    Snooze 10m
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedReminderIds((prev) => ({ ...prev, [r.id]: true }));
+                      setDueAlertReminders((prev) => prev.filter((item) => item.id !== r.id));
+                    }}
+                    className="px-2 py-1.5 min-h-[36px] text-[11px] text-[#6E4E37] hover:text-[#291D14]"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {errorMsg && !schemaNotReady && !needsBusinessSetup && (
         <div className="no-print bg-red-50 border border-red-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-4 text-xs text-red-700">
           <span>{errorMsg}</span>
@@ -944,7 +1119,7 @@ export function App() {
             </div>
           </form>
         </div>
-      ) : loadingWorkspace || !snapshot ? (
+      ) : !snapshot ? (
         <div className="space-y-4">
           <div className="h-40 vv-surface-butter rounded-3xl animate-pulse" />
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">

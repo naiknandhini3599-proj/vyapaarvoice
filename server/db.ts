@@ -18,6 +18,7 @@ import type {
   SaleRecord,
   SalesReturnRecord,
   StockMovementRecord,
+  SupportTicketItem,
 } from '../shared/types.ts';
 import {
   calculateLineTotal,
@@ -423,6 +424,9 @@ export async function fetchWorkspaceSnapshot(
     availableStock: num(p.available_stock),
     minStockLevel: num(p.min_stock_level),
     isActive: p.is_active !== false,
+    description: typeof p.description === 'string' ? p.description : '',
+    imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+    showInStorefront: p.show_in_storefront !== false,
     updatedAt: p.updated_at,
   }));
 
@@ -598,10 +602,16 @@ export async function fetchWorkspaceSnapshot(
     id: f.id,
     businessId: f.business_id,
     userId: f.user_id,
+    referenceCode: f.reference_code || `VV-FB-${String(f.id).slice(0, 6).toUpperCase()}`,
+    category: f.category || 'Feature',
+    priority: (f.priority || 'medium') as FeedbackRequestRecord['priority'],
     title: f.title,
     description: f.description,
     status: f.status,
     adminResponse: f.admin_response,
+    internalNote: f.internal_note || null,
+    businessName: f.business_name || business.name,
+    userEmail: f.user_email || user.email || '',
     createdAt: f.created_at,
   }));
 
@@ -609,11 +619,15 @@ export async function fetchWorkspaceSnapshot(
     id: i.id,
     businessId: i.business_id,
     userId: i.user_id,
+    referenceCode: i.reference_code || `VV-ISS-${String(i.id).slice(0, 6).toUpperCase()}`,
     title: i.title,
     severity: i.severity,
     description: i.description,
     status: i.status,
     adminResponse: i.admin_response,
+    internalNote: i.internal_note || null,
+    businessName: i.business_name || business.name,
+    userEmail: i.user_email || user.email || '',
     createdAt: i.created_at,
   }));
 
@@ -1357,6 +1371,9 @@ export async function dbUpsertProduct(
     sellingPrice?: number;
     availableStock: number;
     minStockLevel?: number;
+    description?: string;
+    imageUrl?: string;
+    showInStorefront?: boolean;
     mode?: 'set' | 'add' | 'subtract';
   },
   requestedBusinessId?: string
@@ -1396,8 +1413,17 @@ export async function dbUpsertProduct(
     if (input.purchasePrice !== undefined) updates.purchase_price = roundCurrency(input.purchasePrice);
     if (input.sellingPrice !== undefined) updates.selling_price = roundCurrency(input.sellingPrice);
     if (input.minStockLevel !== undefined) updates.min_stock_level = roundQty(input.minStockLevel);
+    if (input.description !== undefined) updates.description = input.description.trim();
+    if (input.imageUrl !== undefined) updates.image_url = input.imageUrl.trim();
+    if (typeof input.showInStorefront === 'boolean') updates.show_in_storefront = input.showInStorefront;
 
-    const { error } = await admin.from('products').update(updates).eq('id', existing.id);
+    let { error } = await admin.from('products').update(updates).eq('id', existing.id);
+    if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+      delete updates.description;
+      delete updates.image_url;
+      delete updates.show_in_storefront;
+      ({ error } = await admin.from('products').update(updates).eq('id', existing.id));
+    }
     if (error) throw new Error(error.message);
 
     const delta = roundQty(nextStock - prevStock);
@@ -1414,22 +1440,32 @@ export async function dbUpsertProduct(
     }
   } else {
     const stock = Math.max(0, roundQty(input.availableStock));
-    const { data: created, error } = await admin
+    const insertRow: Record<string, unknown> = {
+      business_id: biz.id,
+      name: input.name.trim(),
+      aliases: [input.name.trim().toLowerCase()],
+      category: input.category?.trim() || 'General Groceries',
+      unit: input.unit?.trim() || 'pcs',
+      purchase_price: roundCurrency(input.purchasePrice ?? 0),
+      selling_price: roundCurrency(input.sellingPrice ?? 0),
+      opening_stock: stock,
+      available_stock: stock,
+      min_stock_level: roundQty(input.minStockLevel ?? 5),
+      description: input.description?.trim() || '',
+      image_url: input.imageUrl?.trim() || '',
+      show_in_storefront: input.showInStorefront !== false,
+    };
+    let { data: created, error } = await admin
       .from('products')
-      .insert({
-        business_id: biz.id,
-        name: input.name.trim(),
-        aliases: [input.name.trim().toLowerCase()],
-        category: input.category?.trim() || 'General Groceries',
-        unit: input.unit?.trim() || 'pcs',
-        purchase_price: roundCurrency(input.purchasePrice ?? 0),
-        selling_price: roundCurrency(input.sellingPrice ?? 0),
-        opening_stock: stock,
-        available_stock: stock,
-        min_stock_level: roundQty(input.minStockLevel ?? 5),
-      })
+      .insert(insertRow)
       .select('*')
       .single();
+    if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+      delete insertRow.description;
+      delete insertRow.image_url;
+      delete insertRow.show_in_storefront;
+      ({ data: created, error } = await admin.from('products').insert(insertRow).select('*').single());
+    }
     if (error || !created) throw new Error(error?.message || 'Unable to create product.');
 
     await admin.from('stock_movements').insert({
@@ -1667,20 +1703,37 @@ export async function dbUpsertBusinessCard(
 
 export async function dbCreateFeedback(
   user: User,
-  input: { title: string; description: string },
+  input: { title: string; description: string; category?: string; priority?: 'low' | 'medium' | 'high' },
   requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
   const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
-  const { error } = await admin.from('feedback_requests').insert({
+  const referenceCode = `VV-FB-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+  const row: Record<string, unknown> = {
     business_id: biz.id,
     user_id: user.id,
     title: input.title.trim(),
     description: input.description.trim(),
     status: 'Submitted',
-  });
+    reference_code: referenceCode,
+    category: input.category?.trim() || 'Feature',
+    priority: input.priority || 'medium',
+    business_name: biz.name,
+    user_email: user.email || '',
+  };
+  let { error } = await admin.from('feedback_requests').insert(row);
+  if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+    ({ error } = await admin.from('feedback_requests').insert({
+      business_id: biz.id,
+      user_id: user.id,
+      title: input.title.trim(),
+      description: input.description.trim(),
+      status: 'Submitted',
+    }));
+  }
   if (error) throw new Error(error.message);
-  return fetchWorkspaceSnapshot(user, biz.id);
+  const snapshot = await fetchWorkspaceSnapshot(user, biz.id);
+  return { referenceCode, snapshot };
 }
 
 export async function dbCreateIssueReport(
@@ -1690,16 +1743,118 @@ export async function dbCreateIssueReport(
 ) {
   const admin = requireAdmin();
   const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
-  const { error } = await admin.from('issue_reports').insert({
+  const referenceCode = `VV-ISS-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+  const row: Record<string, unknown> = {
     business_id: biz.id,
     user_id: user.id,
     title: input.title.trim(),
     severity: input.severity || 'medium',
     description: input.description.trim(),
     status: 'Submitted',
-  });
+    reference_code: referenceCode,
+    business_name: biz.name,
+    user_email: user.email || '',
+  };
+  let { error } = await admin.from('issue_reports').insert(row);
+  if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+    ({ error } = await admin.from('issue_reports').insert({
+      business_id: biz.id,
+      user_id: user.id,
+      title: input.title.trim(),
+      severity: input.severity || 'medium',
+      description: input.description.trim(),
+      status: 'Submitted',
+    }));
+  }
   if (error) throw new Error(error.message);
-  return fetchWorkspaceSnapshot(user, biz.id);
+  const snapshot = await fetchWorkspaceSnapshot(user, biz.id);
+  return { referenceCode, snapshot };
+}
+
+export async function dbListAllSupportTickets(): Promise<SupportTicketItem[]> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return [];
+
+  const [{ data: fbRows }, { data: issRows }, { data: bizRows }] = await Promise.all([
+    admin.from('feedback_requests').select('*').order('created_at', { ascending: false }).limit(200),
+    admin.from('issue_reports').select('*').order('created_at', { ascending: false }).limit(200),
+    admin.from('businesses').select('id, name'),
+  ]);
+  const bizMap = new Map((bizRows || []).map((b) => [b.id as string, b.name as string]));
+
+  const fbItems: SupportTicketItem[] = (fbRows || []).map((f) => ({
+    kind: 'feedback',
+    id: f.id,
+    referenceCode: f.reference_code || `VV-FB-${String(f.id).slice(0, 6).toUpperCase()}`,
+    businessId: f.business_id,
+    businessName: f.business_name || bizMap.get(f.business_id) || 'Business Account',
+    userId: f.user_id,
+    userEmail: f.user_email || '',
+    category: f.category || 'Feature',
+    priority: (f.priority || 'medium') as SupportTicketItem['priority'],
+    title: f.title,
+    description: f.description,
+    status: f.status,
+    adminResponse: f.admin_response || null,
+    internalNote: f.internal_note || null,
+    createdAt: f.created_at,
+  }));
+
+  const issItems: SupportTicketItem[] = (issRows || []).map((i) => ({
+    kind: 'issue',
+    id: i.id,
+    referenceCode: i.reference_code || `VV-ISS-${String(i.id).slice(0, 6).toUpperCase()}`,
+    businessId: i.business_id,
+    businessName: i.business_name || bizMap.get(i.business_id) || 'Business Account',
+    userId: i.user_id,
+    userEmail: i.user_email || '',
+    category: 'Bug / Support',
+    priority: (i.severity || 'medium') as SupportTicketItem['priority'],
+    title: i.title,
+    description: i.description,
+    status: i.status,
+    adminResponse: i.admin_response || null,
+    internalNote: i.internal_note || null,
+    createdAt: i.created_at,
+  }));
+
+  return [...fbItems, ...issItems].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export async function dbUpdateSupportTicket(
+  kind: 'feedback' | 'issue',
+  id: string,
+  patch: {
+    status?: SupportTicketItem['status'];
+    priority?: 'low' | 'medium' | 'high';
+    adminResponse?: string;
+    internalNote?: string;
+  }
+): Promise<SupportTicketItem | null> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return null;
+
+  const table = kind === 'feedback' ? 'feedback_requests' : 'issue_reports';
+  const updates: Record<string, unknown> = {};
+  if (patch.status) updates.status = patch.status;
+  if (patch.adminResponse !== undefined) updates.admin_response = patch.adminResponse;
+  if (patch.internalNote !== undefined) updates.internal_note = patch.internalNote;
+  if (patch.priority) {
+    if (kind === 'feedback') updates.priority = patch.priority;
+    else updates.severity = patch.priority;
+  }
+
+  let { data, error } = await admin.from(table).update(updates).eq('id', id).select('*').maybeSingle();
+  if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+    delete updates.internal_note;
+    if (kind === 'feedback') delete updates.priority;
+    ({ data, error } = await admin.from(table).update(updates).eq('id', id).select('*').maybeSingle());
+  }
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+
+  const all = await dbListAllSupportTickets();
+  return all.find((t) => t.kind === kind && t.id === id) || null;
 }
 
 export async function dbFetchPublicStorefront(slug: string) {
@@ -1717,24 +1872,26 @@ export async function dbFetchPublicStorefront(slug: string) {
 
   const { data: biz } = await admin
     .from('businesses')
-    .select('id, name, business_type, location, phone, address, slug')
+    .select('id, name, owner_name, business_type, location, phone, address, logo_url, slug')
     .eq('id', card.business_id)
     .maybeSingle();
   if (!biz) return null;
 
   const { data: prods } = await admin
     .from('products')
-    .select('id, name, category, unit, selling_price, available_stock, is_active')
+    .select('*')
     .eq('business_id', biz.id)
     .eq('is_active', true);
 
   return {
     business: {
       name: biz.name,
+      ownerName: biz.owner_name || '',
       businessType: biz.business_type,
       location: biz.location,
       phone: biz.phone,
       address: biz.address,
+      logoUrl: biz.logo_url || '',
       slug: biz.slug,
     },
     card: {
@@ -1752,13 +1909,21 @@ export async function dbFetchPublicStorefront(slug: string) {
       isPublished: true,
       publicSlug: card.public_slug,
     },
-    products: (prods || []).map((p) => ({
-      id: p.id,
-      name: p.name,
-      category: p.category,
-      unit: p.unit,
-      sellingPrice: num(p.selling_price),
-      inStock: num(p.available_stock) > 0,
-    })),
+    products: (prods || [])
+      .filter((p) => p.show_in_storefront !== false)
+      .map((p) => {
+        const stock = num(p.available_stock);
+        return {
+          id: p.id,
+          name: p.name,
+          description: typeof p.description === 'string' ? p.description : '',
+          imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+          category: p.category,
+          unit: p.unit,
+          sellingPrice: num(p.selling_price),
+          availableStock: stock,
+          inStock: stock > 0,
+        };
+      }),
   };
 }

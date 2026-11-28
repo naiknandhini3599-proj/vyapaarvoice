@@ -32,6 +32,9 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [prodSell, setProdSell] = useState('');
   const [prodStock, setProdStock] = useState('');
   const [prodMin, setProdMin] = useState('5');
+  const [prodDesc, setProdDesc] = useState('');
+  const [prodImageUrl, setProdImageUrl] = useState('');
+  const [prodShowInStorefront, setProdShowInStorefront] = useState(true);
 
   // Sales Return form
   const returnableSales = snapshot.sales.filter(
@@ -57,6 +60,9 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setProdSell(String(p.sellingPrice));
     setProdStock(String(p.availableStock));
     setProdMin(String(p.minStockLevel));
+    setProdDesc(p.description || '');
+    setProdImageUrl(p.imageUrl || '');
+    setProdShowInStorefront(p.showInStorefront !== false);
     setError(null);
   };
 
@@ -67,6 +73,9 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setProdSell('');
     setProdStock('');
     setProdMin('5');
+    setProdDesc('');
+    setProdImageUrl('');
+    setProdShowInStorefront(true);
   };
 
   const handleSaveProduct = async (e: React.FormEvent) => {
@@ -87,6 +96,9 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
           sellingPrice: Number(prodSell) || 0,
           availableStock: Number(prodStock),
           minStockLevel: Number(prodMin) || 5,
+          description: prodDesc.trim() || undefined,
+          imageUrl: prodImageUrl.trim() || undefined,
+          showInStorefront: prodShowInStorefront,
           mode: 'set',
         }),
       });
@@ -288,11 +300,44 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-1">
+            <div className="lg:col-span-3">
+              <label className="block text-xs font-medium text-stone-700 mb-1">Storefront Description (Optional)</label>
+              <input
+                type="text"
+                value={prodDesc}
+                onChange={(e) => setProdDesc(e.target.value)}
+                placeholder="e.g., Aged 1kg pack · Extra long grain"
+                className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+              />
+            </div>
+            <div className="lg:col-span-2">
+              <label className="block text-xs font-medium text-stone-700 mb-1">Product Image URL (Optional)</label>
+              <input
+                type="url"
+                value={prodImageUrl}
+                onChange={(e) => setProdImageUrl(e.target.value)}
+                placeholder="https://..."
+                className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+              />
+            </div>
+            <div className="flex items-end pb-1">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer min-h-[38px]">
+                <input
+                  type="checkbox"
+                  checked={prodShowInStorefront}
+                  onChange={(e) => setProdShowInStorefront(e.target.checked)}
+                />
+                <span>Show on Storefront</span>
+              </label>
+            </div>
+          </div>
+
           <div className="flex justify-end">
             <button
               type="submit"
               disabled={busy}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
             >
               {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
               <span>{editingProdId ? 'Update Product' : 'Save Product'}</span>
@@ -344,8 +389,13 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                     return (
                       <tr key={p.id}>
                         <td className="py-2.5 pr-3 font-semibold text-stone-900">
-                          {p.name}
-                          {isLow && <span className="ml-2 text-orange-700 font-medium">(Low Stock)</span>}
+                          <div>
+                            {p.name}
+                            {isLow && <span className="ml-2 text-orange-700 font-medium">(Low Stock)</span>}
+                          </div>
+                          <div className="text-[11px] font-normal text-stone-500">
+                            {p.showInStorefront === false ? 'Hidden from Storefront' : 'Visible on Storefront'}
+                          </div>
                         </td>
                         <td className="py-2.5 pr-3 text-stone-600">{p.category}</td>
                         <td className="py-2.5 pr-3 text-right font-mono tabular-nums">₹{p.purchasePrice}</td>

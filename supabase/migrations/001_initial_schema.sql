@@ -111,9 +111,16 @@ CREATE TABLE IF NOT EXISTS public.products (
   available_stock NUMERIC(12,3) NOT NULL DEFAULT 0 CHECK (available_stock >= 0),
   min_stock_level NUMERIC(12,3) NOT NULL DEFAULT 5 CHECK (min_stock_level >= 0),
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  description TEXT NOT NULL DEFAULT '',
+  image_url TEXT NOT NULL DEFAULT '',
+  show_in_storefront BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS show_in_storefront BOOLEAN NOT NULL DEFAULT TRUE;
 
 -- 6. SALES
 CREATE TABLE IF NOT EXISTS public.sales (
@@ -292,9 +299,22 @@ CREATE TABLE IF NOT EXISTS public.feedback_requests (
   status TEXT NOT NULL DEFAULT 'Submitted'
     CHECK (status IN ('Submitted', 'Under Review', 'In Progress', 'Resolved')),
   admin_response TEXT,
+  reference_code TEXT,
+  category TEXT NOT NULL DEFAULT 'Feature',
+  priority TEXT NOT NULL DEFAULT 'medium',
+  internal_note TEXT,
+  business_name TEXT,
+  user_email TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.feedback_requests ADD COLUMN IF NOT EXISTS reference_code TEXT;
+ALTER TABLE public.feedback_requests ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'Feature';
+ALTER TABLE public.feedback_requests ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'medium';
+ALTER TABLE public.feedback_requests ADD COLUMN IF NOT EXISTS internal_note TEXT;
+ALTER TABLE public.feedback_requests ADD COLUMN IF NOT EXISTS business_name TEXT;
+ALTER TABLE public.feedback_requests ADD COLUMN IF NOT EXISTS user_email TEXT;
 
 -- 16. ISSUE_REPORTS
 CREATE TABLE IF NOT EXISTS public.issue_reports (
@@ -308,9 +328,18 @@ CREATE TABLE IF NOT EXISTS public.issue_reports (
   status TEXT NOT NULL DEFAULT 'Submitted'
     CHECK (status IN ('Submitted', 'Under Review', 'In Progress', 'Resolved')),
   admin_response TEXT,
+  reference_code TEXT,
+  internal_note TEXT,
+  business_name TEXT,
+  user_email TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.issue_reports ADD COLUMN IF NOT EXISTS reference_code TEXT;
+ALTER TABLE public.issue_reports ADD COLUMN IF NOT EXISTS internal_note TEXT;
+ALTER TABLE public.issue_reports ADD COLUMN IF NOT EXISTS business_name TEXT;
+ALTER TABLE public.issue_reports ADD COLUMN IF NOT EXISTS user_email TEXT;
 
 -- 17. AUDIT_LOGS
 CREATE TABLE IF NOT EXISTS public.audit_logs (

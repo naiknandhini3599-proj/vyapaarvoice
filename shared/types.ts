@@ -47,6 +47,9 @@ export interface ProductRecord {
   availableStock: number;
   minStockLevel: number;
   isActive: boolean;
+  description?: string;
+  imageUrl?: string;
+  showInStorefront?: boolean;
   updatedAt: string;
 }
 
@@ -196,10 +199,16 @@ export interface FeedbackRequestRecord {
   id: string;
   businessId: string;
   userId: string;
+  referenceCode?: string;
+  category?: string;
+  priority?: 'low' | 'medium' | 'high';
   title: string;
   description: string;
   status: 'Submitted' | 'Under Review' | 'In Progress' | 'Resolved';
   adminResponse?: string | null;
+  internalNote?: string | null;
+  businessName?: string;
+  userEmail?: string;
   createdAt: string;
 }
 
@@ -207,11 +216,33 @@ export interface IssueReportRecord {
   id: string;
   businessId: string;
   userId: string;
+  referenceCode?: string;
   title: string;
   severity: 'low' | 'medium' | 'high';
   description: string;
   status: 'Submitted' | 'Under Review' | 'In Progress' | 'Resolved';
   adminResponse?: string | null;
+  internalNote?: string | null;
+  businessName?: string;
+  userEmail?: string;
+  createdAt: string;
+}
+
+export interface SupportTicketItem {
+  kind: 'feedback' | 'issue';
+  id: string;
+  referenceCode: string;
+  businessId: string;
+  businessName: string;
+  userId: string;
+  userEmail: string;
+  category: string;
+  priority: 'low' | 'medium' | 'high';
+  title: string;
+  description: string;
+  status: 'Submitted' | 'Under Review' | 'In Progress' | 'Resolved';
+  adminResponse?: string | null;
+  internalNote?: string | null;
   createdAt: string;
 }
 
@@ -394,19 +425,24 @@ export interface VoiceActionResult {
 export interface PublicStorefrontPayload {
   business: {
     name: string;
+    ownerName?: string;
     businessType: string;
     location: string;
     phone: string;
     address: string;
+    logoUrl?: string;
     slug: string;
   };
   card: BusinessCardRecord;
   products: {
     id: string;
     name: string;
+    description?: string;
+    imageUrl?: string;
     category: string;
     unit: string;
     sellingPrice: number;
+    availableStock: number;
     inStock: boolean;
   }[];
 }
@@ -419,6 +455,8 @@ export interface SystemDiagnostics {
   supabaseAuthReachable?: boolean;
   googleAuthEnabled?: boolean;
   supabaseSchemaReady: boolean;
+  adminSupportConfigured?: boolean;
+  localPersistenceEnabled?: boolean;
   missingTables?: string[];
   schemaError?: string;
   viteHmrMode: string;

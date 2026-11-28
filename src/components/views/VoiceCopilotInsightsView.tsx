@@ -12,6 +12,7 @@ import {
   Square,
   Trash2,
   TrendingUp,
+  Upload,
   Volume2,
 } from 'lucide-react';
 import type {
@@ -24,6 +25,7 @@ import type {
 } from '../../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
+import { AudioCaptureSession, fileToBase64Audio, mapMicError } from '../../utils/audioRecorder.ts';
 
 interface VoiceCopilotInsightsViewProps {
   mode: 'voice' | 'copilot' | 'insights' | 'health_score' | 'cash_flow' | 'stock_prediction';
@@ -39,6 +41,7 @@ interface VoiceCopilotInsightsViewProps {
 interface ChatTurn {
   role: 'user' | 'assistant';
   text: string;
+  language?: LanguageCode;
 }
 
 export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> = ({
@@ -58,8 +61,9 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const [transcript, setTranscript] = useState('');
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [micPermission, setMicPermission] = useState<'prompt' | 'granted' | 'denied' | 'unsupported'>(() =>
-    typeof navigator !== 'undefined' && (navigator.mediaDevices?.getUserMedia || 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window)
+    typeof navigator !== 'undefined' && (Boolean(navigator.mediaDevices?.getUserMedia) || 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window)
       ? 'prompt'
       : 'unsupported'
   );
@@ -68,17 +72,27 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const [previewCmd, setPreviewCmd] = useState<ParsedVoiceCommand | null>(null);
   const [lastResult, setLastResult] = useState<VoiceActionResult | null>(null);
   const [speakingBusy, setSpeakingBusy] = useState(false);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<BlobPart[]>([]);
+  const [speakingTurnIdx, setSpeakingTurnIdx] = useState<number | null>(null);
+  const captureSessionRef = useRef<AudioCaptureSession | null>(null);
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Co-Pilot Q&A states
   const [copilotQ, setCopilotQ] = useState('');
   const [chatHistory, setChatHistory] = useState<ChatTurn[]>([]);
+  const [copilotLang, setCopilotLang] = useState<LanguageCode>(language);
+  const [isCopilotRecording, setIsCopilotRecording] = useState(false);
+  const [isCopilotTranscribing, setIsCopilotTranscribing] = useState(false);
+  const [copilotAudioLevel, setCopilotAudioLevel] = useState(0);
+  const copilotSessionRef = useRef<AudioCaptureSession | null>(null);
 
   // AI Strategic Insights state
   const [insightsText, setInsightsText] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCopilotLang(language);
+  }, [language]);
 
   const activeLangMeta = SUPPORTED_LANGUAGES.find((l) => l.code === language) || SUPPORTED_LANGUAGES[0];
   const getSpeechRecognitionCtor = () => {
@@ -144,6 +158,8 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
 
   useEffect(() => {
     return () => {
+      captureSessionRef.current?.cancel();
+      copilotSessionRef.current?.cancel();
       audioRef.current?.pause();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
@@ -157,20 +173,66 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
   };
 
+  const transcribeUploadedOrRecordedAudio = async (
+    audioBase64: string,
+    mimeType: string,
+    langCode: LanguageCode
+  ): Promise<string> => {
+    const json = await apiFetchJson<{ transcript?: string }>('/api/voice/transcribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...apiHeaders },
+      body: JSON.stringify({ audioBase64, mimeType, language: langCode }),
+    });
+    const clean = (json.transcript || '').trim();
+    if (!clean) {
+      throw new Error('No clear speech was detected in the recording. Please speak clearly and try again.');
+    }
+    return clean;
+  };
+
   const handleToggleMic = async () => {
     setError(null);
     if (isRecording) {
-      speechRecRef.current?.stop();
-      speechRecRef.current = null;
-      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-        recorderRef.current.stop();
+      if (speechRecRef.current) {
+        speechRecRef.current.stop();
+        speechRecRef.current = null;
+        setIsRecording(false);
+        return;
       }
+      const session = captureSessionRef.current;
+      captureSessionRef.current = null;
       setIsRecording(false);
+      setAudioLevel(0);
+      if (!session) return;
+
+      setIsTranscribing(true);
+      try {
+        const result = await session.stop();
+        if (result.isSilent) {
+          setError(
+            'No audible voice detected in your microphone clip. Check your microphone input level, speak closer to the mic, or upload an audio clip.'
+          );
+          return;
+        }
+        const cleanTranscript = await transcribeUploadedOrRecordedAudio(
+          result.audioBase64,
+          result.mimeType,
+          language
+        );
+        setTranscript(cleanTranscript);
+        setPreviewCmd(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to transcribe audio.');
+      } finally {
+        setIsTranscribing(false);
+      }
       return;
     }
 
     const SpeechCtor = getSpeechRecognitionCtor();
-    const useBrowserEngine = (voiceEngine === 'browser' && Boolean(SpeechCtor)) || (!navigator.mediaDevices?.getUserMedia && Boolean(SpeechCtor));
+    const useBrowserEngine =
+      (voiceEngine === 'browser' && Boolean(SpeechCtor)) ||
+      (!navigator.mediaDevices?.getUserMedia && Boolean(SpeechCtor));
 
     if (useBrowserEngine && SpeechCtor) {
       try {
@@ -190,9 +252,10 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
         };
         recognition.onerror = (ev) => {
           if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-            setError('Microphone permission was denied. Allow mic access in browser settings or type your command below.');
+            setMicPermission('denied');
+            setError('Microphone permission was denied. Allow mic access in browser settings or upload an audio file.');
           } else if (ev.error && ev.error !== 'aborted') {
-            setError(`Browser speech recognition error (${ev.error}). Try Gemini Audio or type your command.`);
+            setError(`Browser speech recognition error (${ev.error}). Try Gemini Audio or upload an audio clip.`);
           }
           setIsRecording(false);
         };
@@ -211,60 +274,41 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     }
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      setError('Microphone capture is not supported in this browser. Type your command below instead.');
+      setError('Microphone capture is not supported in this browser. Upload an audio clip or type your command.');
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const session = new AudioCaptureSession();
+      captureSessionRef.current = session;
+      await session.start((rms) => {
+        setAudioLevel(Math.min(100, Math.round(rms * 420)));
+      });
       setMicPermission('granted');
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
-      const recorder = new MediaRecorder(stream, { mimeType });
-      chunksRef.current = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunksRef.current.push(ev.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((tr) => tr.stop());
-        const blob = new Blob(chunksRef.current, { type: mimeType });
-        if (blob.size < 100) return;
-        setIsTranscribing(true);
-        try {
-          const reader = new FileReader();
-          const b64 = await new Promise<string>((resolve, reject) => {
-            reader.onloadend = () => {
-              const res = String(reader.result || '');
-              resolve(res.split(',')[1] || '');
-            };
-            reader.onerror = () => reject(new Error('Failed to encode audio recording.'));
-            reader.readAsDataURL(blob);
-          });
-          const json = await apiFetchJson<{ transcript?: string }>('/api/voice/transcribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...apiHeaders },
-            body: JSON.stringify({ audioBase64: b64, mimeType, language }),
-          });
-          if (!json.transcript) throw new Error('Transcription failed.');
-          setTranscript(json.transcript);
-          setPreviewCmd(null);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : 'Unable to transcribe audio.');
-        } finally {
-          setIsTranscribing(false);
-        }
-      };
-      recorderRef.current = recorder;
-      recorder.start();
       setIsRecording(true);
     } catch (err) {
-      if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
-        setMicPermission('denied');
-      }
-      setError(
-        err instanceof Error
-          ? `Microphone permission denied or unavailable: ${err.message}`
-          : 'Could not access microphone.'
-      );
+      captureSessionRef.current = null;
+      const mapped = mapMicError(err);
+      if (mapped.permissionDenied) setMicPermission('denied');
+      setError(mapped.message);
+    }
+  };
+
+  const handleAudioFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setIsTranscribing(true);
+    try {
+      const { audioBase64, mimeType } = await fileToBase64Audio(file);
+      const cleanTranscript = await transcribeUploadedOrRecordedAudio(audioBase64, mimeType, language);
+      setTranscript(cleanTranscript);
+      setPreviewCmd(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to transcribe uploaded audio file.');
+    } finally {
+      setIsTranscribing(false);
     }
   };
 
@@ -349,20 +393,29 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       window.speechSynthesis.cancel();
     }
     setSpeakingBusy(false);
+    setSpeakingTurnIdx(null);
   };
 
-  const handleSpeakReply = async (textToSpeak: string) => {
-    if (speakingBusy) {
+  const handleSpeakReply = async (
+    textToSpeak: string,
+    targetLanguage: LanguageCode = language,
+    turnIndex: number | null = null
+  ) => {
+    if (speakingBusy && speakingTurnIdx === turnIndex) {
       handleStopSpeaking();
       return;
     }
+    handleStopSpeaking();
     setSpeakingBusy(true);
+    setSpeakingTurnIdx(turnIndex);
     setError(null);
+    const langMeta = SUPPORTED_LANGUAGES.find((l) => l.code === targetLanguage) || activeLangMeta;
+
     try {
       const json = await apiFetchJson<{ audioBase64?: string; mimeType?: string }>('/api/voice/speak', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({ text: textToSpeak }),
+        body: JSON.stringify({ text: textToSpeak, language: targetLanguage }),
       });
       if (!json.audioBase64) throw new Error('Speech playback failed.');
       const audio = new Audio(`data:${json.mimeType || 'audio/wav'};base64,${json.audioBase64}`);
@@ -370,10 +423,12 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       audio.onended = () => {
         audioRef.current = null;
         setSpeakingBusy(false);
+        setSpeakingTurnIdx(null);
       };
       audio.onerror = () => {
         audioRef.current = null;
         setSpeakingBusy(false);
+        setSpeakingTurnIdx(null);
       };
       await audio.play();
     } catch (err) {
@@ -381,9 +436,16 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
         try {
           window.speechSynthesis.cancel();
           const utter = new SpeechSynthesisUtterance(textToSpeak);
-          utter.lang = activeLangMeta.bcp47;
-          utter.onend = () => setSpeakingBusy(false);
-          utter.onerror = () => setSpeakingBusy(false);
+          utter.lang = langMeta.bcp47;
+          utter.onend = () => {
+            setSpeakingBusy(false);
+            setSpeakingTurnIdx(null);
+          };
+          utter.onerror = () => {
+            setSpeakingBusy(false);
+            setSpeakingTurnIdx(null);
+            setError(err instanceof Error ? err.message : 'Speech playback failed on this browser.');
+          };
           window.speechSynthesis.speak(utter);
           return;
         } catch {
@@ -391,7 +453,49 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
         }
       }
       setSpeakingBusy(false);
+      setSpeakingTurnIdx(null);
       setError(err instanceof Error ? err.message : 'Audio playback failed.');
+    }
+  };
+
+  const handleToggleCopilotMic = async () => {
+    setError(null);
+    if (isCopilotRecording) {
+      const session = copilotSessionRef.current;
+      copilotSessionRef.current = null;
+      setIsCopilotRecording(false);
+      setCopilotAudioLevel(0);
+      if (!session) return;
+      setIsCopilotTranscribing(true);
+      try {
+        const res = await session.stop();
+        if (res.isSilent) {
+          setError('No audible speech detected for Co-Pilot. Speak closer to the mic or type your question.');
+          return;
+        }
+        const text = await transcribeUploadedOrRecordedAudio(res.audioBase64, res.mimeType, copilotLang);
+        setCopilotQ((prev) => (prev ? `${prev} ${text}` : text));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to transcribe Co-Pilot question.');
+      } finally {
+        setIsCopilotTranscribing(false);
+      }
+      return;
+    }
+
+    try {
+      const session = new AudioCaptureSession();
+      copilotSessionRef.current = session;
+      await session.start((rms) => {
+        setCopilotAudioLevel(Math.min(100, Math.round(rms * 420)));
+      });
+      setMicPermission('granted');
+      setIsCopilotRecording(true);
+    } catch (err) {
+      copilotSessionRef.current = null;
+      const mapped = mapMicError(err);
+      if (mapped.permissionDenied) setMicPermission('denied');
+      setError(mapped.message);
     }
   };
 
@@ -399,17 +503,20 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     const q = questionText.trim();
     if (!q) return;
     setError(null);
-    setChatHistory((prev) => [...prev, { role: 'user', text: q }]);
+    const prevHistory = chatHistory.slice(-8).map((h) => ({ role: h.role, text: h.text }));
+    setChatHistory((prev) => [...prev, { role: 'user', text: q, language: copilotLang }]);
     setCopilotQ('');
     setBusy(true);
     try {
-      const json = await apiFetchJson<{ answer?: string }>('/api/copilot', {
+      const json = await apiFetchJson<{ answer?: string; detectedLanguage?: LanguageCode }>('/api/copilot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({ question: q, language }),
+        body: JSON.stringify({ question: q, language: copilotLang, history: prevHistory }),
       });
       if (!json.answer) throw new Error('AI Co-Pilot request failed.');
-      setChatHistory((prev) => [...prev, { role: 'assistant', text: json.answer! }]);
+      const replyLang = json.detectedLanguage || copilotLang;
+      setCopilotLang(replyLang);
+      setChatHistory((prev) => [...prev, { role: 'assistant', text: json.answer!, language: replyLang }]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'AI Co-Pilot error.');
     } finally {
@@ -451,32 +558,65 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
               <h2 className="text-2xl font-bold mt-1 text-[#291D14]">{t.voice.title}</h2>
               <p className="text-xs text-[#5C4328] mt-1">{t.voice.subtitle}</p>
             </div>
-            <button
-              type="button"
-              onClick={handleToggleMic}
-              disabled={isTranscribing}
-              className={`inline-flex items-center gap-2 px-5 py-3 rounded-2xl text-xs font-bold transition-all shrink-0 ${
-                isRecording ? 'bg-red-600 text-white animate-pulse' : 'vv-amber-glow text-white hover:brightness-105'
-              }`}
-            >
-              {isTranscribing ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>{t.voice.transcribing}</span>
-                </>
-              ) : isRecording ? (
-                <>
-                  <MicOff className="w-4 h-4" />
-                  <span>{t.voice.stopMic} ({formatDuration(recordingSeconds)})</span>
-                </>
-              ) : (
-                <>
-                  <Mic className="w-4 h-4" />
-                  <span>{t.voice.startMic}</span>
-                </>
-              )}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleToggleMic}
+                disabled={isTranscribing}
+                className={`inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[44px] rounded-2xl text-xs font-bold transition-all shrink-0 ${
+                  isRecording ? 'bg-red-600 text-white animate-pulse' : 'vv-amber-glow text-white hover:brightness-105'
+                }`}
+              >
+                {isTranscribing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>{t.voice.transcribing}</span>
+                  </>
+                ) : isRecording ? (
+                  <>
+                    <MicOff className="w-4 h-4" />
+                    <span>{t.voice.stopMic} ({formatDuration(recordingSeconds)})</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-4 h-4" />
+                    <span>{t.voice.startMic}</span>
+                  </>
+                )}
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="audio/*"
+                onChange={handleAudioFileUpload}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={isTranscribing || isRecording}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-3 min-h-[44px] rounded-2xl text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#3B2313] hover:bg-amber-100/70 disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5 text-orange-600" />
+                <span>Upload Audio</span>
+              </button>
+            </div>
           </div>
+
+          {isRecording && (
+            <div className="bg-[#FFFDF5]/90 border border-amber-300/80 rounded-xl px-3.5 py-2 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-[#7C2D12]">
+                <span>Listening on microphone... Speak naturally in {activeLangMeta.nativeName}</span>
+                <span>{audioLevel > 5 ? 'Voice detected' : 'Waiting for voice...'}</span>
+              </div>
+              <div className="w-full h-2 bg-amber-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full vv-amber-glow transition-all duration-100"
+                  style={{ width: `${Math.max(4, audioLevel)}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5C4328] bg-[#FFFDF5]/85 border border-amber-300/70 rounded-xl px-3.5 py-2">
             <span>
@@ -734,11 +874,15 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => handleSpeakReply(lastResult.replyText)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
+                  onClick={() => handleSpeakReply(lastResult.replyText, lastResult.language || language, -1)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
                 >
-                  {speakingBusy ? <Square className="w-3.5 h-3.5 fill-current" /> : <Volume2 className="w-3.5 h-3.5" />}
-                  <span>{speakingBusy ? 'Stop Speaking' : t.voice.listenReply}</span>
+                  {speakingBusy && speakingTurnIdx === -1 ? (
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                  ) : (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{speakingBusy && speakingTurnIdx === -1 ? 'Stop Speaking' : t.voice.listenReply}</span>
                 </button>
                 {lastResult.undoToken && (
                   <button
@@ -771,14 +915,20 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
         {error && (
           <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
         )}
-        <div className="vv-surface-3d rounded-2xl p-6 space-y-5">
-          <div className="flex items-center gap-2 border-b border-amber-200/60 pb-3">
-            <Bot className="w-5 h-5 text-orange-600" />
-            <div>
-              <h2 className="text-lg font-bold text-stone-900">{t.nav.copilot}</h2>
-              <p className="text-xs text-stone-500">
-                Answers in your selected language grounded strictly in your real database records.
-              </p>
+        <div className="vv-surface-3d rounded-2xl p-4 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-3">
+            <div className="flex items-center gap-2">
+              <Bot className="w-5 h-5 text-orange-600 shrink-0" />
+              <div>
+                <h2 className="text-lg font-bold text-stone-900">{t.nav.copilot}</h2>
+                <p className="text-xs text-stone-500">
+                  Speaks &amp; replies in your language, grounded strictly in your real database records.
+                </p>
+              </div>
+            </div>
+            <div className="text-[11px] font-semibold text-[#9A3412] bg-amber-100/80 border border-amber-300/70 px-2.5 py-1 rounded-lg">
+              Active Language:{' '}
+              {(SUPPORTED_LANGUAGES.find((l) => l.code === copilotLang) || activeLangMeta).nativeName}
             </div>
           </div>
 
@@ -788,55 +938,111 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
                 key={q}
                 type="button"
                 onClick={() => handleAskCopilot(q)}
-                className="px-3 py-1.5 text-xs bg-amber-50 border border-amber-200 rounded-xl hover:bg-amber-100 text-stone-800"
+                className="px-3 py-2 min-h-[38px] text-xs text-left bg-amber-50 border border-amber-200 rounded-xl hover:bg-amber-100 text-stone-800"
               >
                 {q}
               </button>
             ))}
           </div>
 
-          <div className="space-y-3 min-h-[220px] max-h-[420px] overflow-y-auto p-4 vv-surface-butter border border-amber-300/70 rounded-2xl">
+          <div className="space-y-3 min-h-[220px] max-h-[420px] overflow-y-auto p-3 sm:p-4 vv-surface-butter border border-amber-300/70 rounded-2xl">
             {chatHistory.length === 0 ? (
               <p className="text-xs text-[#6E4E37] text-center py-12">
-                Ask any financial, customer credit, or inventory question about your business.
+                Type or use the microphone button below to ask any financial, credit, or inventory question in any of our 7 languages.
               </p>
             ) : (
-              chatHistory.map((turn, idx) => (
-                <div
-                  key={idx}
-                  className={`p-3.5 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap ${
-                    turn.role === 'user'
-                      ? 'bg-[#FDE5B0] border border-amber-400/80 text-[#291D14] ml-8'
-                      : 'bg-[#FFFDF5] border border-amber-300/70 text-[#291D14] mr-8'
-                  }`}
-                >
-                  <div className="font-bold mb-1 text-[11px] text-[#9A3412]">
-                    {turn.role === 'user' ? 'You' : 'VyapaarVoice Co-Pilot'}
+              chatHistory.map((turn, idx) => {
+                const turnLangMeta =
+                  SUPPORTED_LANGUAGES.find((l) => l.code === (turn.language || copilotLang)) || activeLangMeta;
+                const isTurnSpeaking = speakingBusy && speakingTurnIdx === idx;
+                return (
+                  <div
+                    key={idx}
+                    className={`p-3.5 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap ${
+                      turn.role === 'user'
+                        ? 'bg-[#FDE5B0] border border-amber-400/80 text-[#291D14] ml-4 sm:ml-8'
+                        : 'bg-[#FFFDF5] border border-amber-300/70 text-[#291D14] mr-4 sm:mr-8'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                      <span className="font-bold text-[11px] text-[#9A3412]">
+                        {turn.role === 'user' ? 'You' : `VyapaarVoice Co-Pilot (${turnLangMeta.nativeName})`}
+                      </span>
+                      {turn.role === 'assistant' && (
+                        <button
+                          type="button"
+                          onClick={() => handleSpeakReply(turn.text, turn.language || copilotLang, idx)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[32px] text-[11px] font-semibold bg-amber-100 text-amber-950 rounded-lg hover:bg-amber-200"
+                        >
+                          {isTurnSpeaking ? (
+                            <Square className="w-3 h-3 fill-current" />
+                          ) : (
+                            <Volume2 className="w-3 h-3" />
+                          )}
+                          <span>{isTurnSpeaking ? 'Stop Speaking' : 'Listen'}</span>
+                        </button>
+                      )}
+                    </div>
+                    {turn.text}
                   </div>
-                  {turn.text}
-                </div>
-              ))
+                );
+              })
             )}
           </div>
+
+          {isCopilotRecording && (
+            <div className="bg-[#FFFDF5] border border-amber-300/80 rounded-xl px-3.5 py-2 space-y-1">
+              <div className="flex justify-between text-[11px] font-semibold text-[#9A3412]">
+                <span>Recording voice question... Tap Stop when done to review text.</span>
+                <span>{copilotAudioLevel > 5 ? 'Voice detected' : 'Listening...'}</span>
+              </div>
+              <div className="w-full h-1.5 bg-amber-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full vv-amber-glow transition-all duration-100"
+                  style={{ width: `${Math.max(4, copilotAudioLevel)}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           <form
             onSubmit={(e) => {
               e.preventDefault();
               void handleAskCopilot(copilotQ);
             }}
-            className="flex gap-2"
+            className="flex flex-wrap sm:flex-nowrap gap-2"
           >
+            <button
+              type="button"
+              onClick={handleToggleCopilotMic}
+              disabled={isCopilotTranscribing || busy}
+              title={isCopilotRecording ? 'Stop Recording' : 'Speak Question'}
+              className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 min-h-[44px] text-xs font-semibold rounded-xl shrink-0 ${
+                isCopilotRecording
+                  ? 'bg-red-600 text-white animate-pulse'
+                  : 'bg-[#FFFDF5] border border-amber-300/80 text-[#3B2313] hover:bg-amber-100/80'
+              }`}
+            >
+              {isCopilotTranscribing ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : isCopilotRecording ? (
+                <MicOff className="w-4 h-4" />
+              ) : (
+                <Mic className="w-4 h-4 text-orange-600" />
+              )}
+              <span className="sm:hidden">{isCopilotRecording ? 'Stop' : 'Speak'}</span>
+            </button>
             <input
               type="text"
               value={copilotQ}
               onChange={(e) => setCopilotQ(e.target.value)}
-              placeholder="Ask about sales, expenses, profit, credit, or stock..."
-              className="flex-1 px-4 py-2.5 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+              placeholder="Ask or speak in Hindi, Marathi, Gujarati, Kannada, Telugu, Tamil, or English..."
+              className="flex-1 min-w-[180px] px-4 py-2.5 min-h-[44px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
             />
             <button
               type="submit"
               disabled={busy || !copilotQ.trim()}
-              className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
             >
               {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
               <span>Ask</span>

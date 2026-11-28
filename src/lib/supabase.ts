@@ -1,18 +1,39 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
-const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
+let runtimeSupabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
+let runtimeSupabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
+let configInitPromise: Promise<void> | null = null;
+let cachedClient: SupabaseClient | null = null;
 
 export function isSupabaseClientConfigured(): boolean {
-  return Boolean(supabaseUrl && supabaseAnonKey);
+  return Boolean(runtimeSupabaseUrl && runtimeSupabaseAnonKey);
 }
 
-let cachedClient: SupabaseClient | null = null;
+export async function initSupabaseRuntimeConfig(): Promise<void> {
+  if (isSupabaseClientConfigured()) return;
+  if (configInitPromise) return configInitPromise;
+
+  configInitPromise = (async () => {
+    try {
+      const res = await fetch('/api/public-config', { cache: 'no-store' });
+      if (!res.ok) return;
+      const cfg = (await res.json()) as { supabaseUrl?: string; supabaseAnonKey?: string };
+      if (cfg.supabaseUrl && cfg.supabaseAnonKey) {
+        runtimeSupabaseUrl = cfg.supabaseUrl.trim();
+        runtimeSupabaseAnonKey = cfg.supabaseAnonKey.trim();
+      }
+    } catch {
+      // Non-fatal: app falls back cleanly to Demo Mode or displays setup status
+    }
+  })();
+
+  return configInitPromise;
+}
 
 export function getSupabaseBrowserClient(): SupabaseClient | null {
   if (!isSupabaseClientConfigured()) return null;
   if (!cachedClient) {
-    cachedClient = createClient(supabaseUrl, supabaseAnonKey, {
+    cachedClient = createClient(runtimeSupabaseUrl, runtimeSupabaseAnonKey, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
@@ -23,3 +44,4 @@ export function getSupabaseBrowserClient(): SupabaseClient | null {
   }
   return cachedClient;
 }
+

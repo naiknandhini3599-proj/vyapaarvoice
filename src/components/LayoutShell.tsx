@@ -171,7 +171,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                         onSelectModule(item.id);
                         closeDrawer?.();
                       }}
-                      className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap ${
+                      className={`w-full flex items-center gap-2.5 px-3 py-2.5 min-h-[44px] lg:min-h-0 lg:py-2 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap ${
                         active
                           ? 'vv-amber-glow text-white shadow-sm'
                           : 'text-[#432818] hover:bg-[#FDE9B8] hover:text-[#291D14]'
@@ -191,7 +191,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   );
 
   return (
-    <div className="min-h-screen vv-page-canvas text-[#291D14] flex">
+    <div className="min-h-screen vv-page-canvas text-[#291D14] flex overflow-x-hidden">
       {/* Desktop Sidebar */}
       <aside className="no-print hidden lg:flex lg:w-68 lg:flex-col lg:fixed lg:inset-y-0 vv-warm-sidebar">
         <div className="h-16 px-4 flex items-center gap-2.5 border-b border-amber-300/60 shrink-0">
@@ -281,12 +281,12 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
 
       {/* Main Content */}
       <div className="flex-1 lg:pl-68 flex flex-col min-w-0">
-        <header className="no-print h-16 vv-warm-header px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="no-print h-16 vv-warm-header px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-2 -ml-2 text-[#5C4328] hover:text-[#291D14] rounded-xl"
+              className="lg:hidden min-w-[44px] min-h-[44px] inline-flex items-center justify-center -ml-1 text-[#5C4328] hover:text-[#291D14] rounded-xl"
               aria-label="Open menu"
             >
               <Menu className="w-5 h-5" />
@@ -298,14 +298,14 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#FFFDF4] border border-amber-300/80 rounded-xl shadow-xs">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-2 min-h-[40px] bg-[#FFFDF4] border border-amber-300/80 rounded-xl shadow-xs">
               <Globe className="w-3.5 h-3.5 text-orange-600 shrink-0" />
               <select
                 aria-label="Language Selector"
                 value={language}
                 onChange={(e) => onLanguageChange(e.target.value as LanguageCode)}
-                className="text-xs font-semibold bg-transparent text-[#291D14] focus:outline-none"
+                className="text-xs font-semibold bg-transparent text-[#291D14] focus:outline-none max-w-[115px] sm:max-w-none"
               >
                 {SUPPORTED_LANGUAGES.map((lang) => (
                   <option key={lang.code} value={lang.code}>
@@ -319,7 +319,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
               <button
                 type="button"
                 onClick={() => onSelectModule('voice')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold vv-amber-glow text-white rounded-xl hover:brightness-105 whitespace-nowrap shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold vv-amber-glow text-white rounded-xl hover:brightness-105 whitespace-nowrap shrink-0"
               >
                 <Mic className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">{t.header.voiceEntry}</span>
@@ -328,7 +328,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto space-y-6">
+        <main className="flex-1 p-3.5 sm:p-6 max-w-7xl w-full mx-auto space-y-6 min-w-0">
           {authUser.mode === 'demo' && (
             <div className="no-print vv-surface-butter rounded-2xl px-4 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[#3B2313]">
               <span>{t.header.demoBadge}</span>

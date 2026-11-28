@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   AccountingIssue,
   BusinessCardRecord,
@@ -16,6 +18,7 @@ import type {
   SaleRecord,
   SalesReturnRecord,
   StockMovementRecord,
+  SupportTicketItem,
   AuditLogRecord,
 } from '../shared/types.ts';
 import {
@@ -98,6 +101,9 @@ const demoState: DemoRawState = {
       availableStock: 45,
       minStockLevel: 15,
       isActive: true,
+      description: 'Aged long-grain fragrant basmati rice for daily meals & biryani.',
+      imageUrl: '',
+      showInStorefront: true,
       updatedAt: daysAgoIso(0, 9),
     },
     {
@@ -661,6 +667,57 @@ const demoState: DemoRawState = {
 
 const demoUndoSnapshots = new Map<string, DemoRawState>();
 
+function getPersistenceFilePath(): string | null {
+  if (process.env.LOCAL_PERSISTENCE === 'false') return null;
+  const configuredDir = process.env.DATA_DIR?.trim();
+  const dir = configuredDir || (process.env.NODE_ENV === 'production' ? path.join(process.cwd(), 'data') : '');
+  if (!dir) return null;
+  return path.join(dir, 'vyapaarvoice-local-state.json');
+}
+
+function hydrateDemoStateFromDisk() {
+  const filePath = getPersistenceFilePath();
+  if (!filePath) return;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    if (!fs.existsSync(filePath)) return;
+    const rawText = fs.readFileSync(filePath, 'utf8');
+    if (!rawText.trim()) return;
+    const parsed = JSON.parse(rawText) as Partial<DemoRawState>;
+    if (parsed.business) demoState.business = parsed.business;
+    if (Array.isArray(parsed.customers)) demoState.customers = parsed.customers;
+    if (Array.isArray(parsed.products)) demoState.products = parsed.products;
+    if (Array.isArray(parsed.sales)) demoState.sales = parsed.sales;
+    if (Array.isArray(parsed.expenses)) demoState.expenses = parsed.expenses;
+    if (Array.isArray(parsed.creditTransactions)) demoState.creditTransactions = parsed.creditTransactions;
+    if (Array.isArray(parsed.payments)) demoState.payments = parsed.payments;
+    if (Array.isArray(parsed.salesReturns)) demoState.salesReturns = parsed.salesReturns;
+    if (Array.isArray(parsed.stockMovements)) demoState.stockMovements = parsed.stockMovements;
+    if (Array.isArray(parsed.reminders)) demoState.reminders = parsed.reminders;
+    if (parsed.businessCard) demoState.businessCard = parsed.businessCard;
+    if (Array.isArray(parsed.feedbackRequests)) demoState.feedbackRequests = parsed.feedbackRequests;
+    if (Array.isArray(parsed.issueReports)) demoState.issueReports = parsed.issueReports;
+    if (Array.isArray(parsed.auditLogs)) demoState.auditLogs = parsed.auditLogs;
+  } catch (err) {
+    console.warn('[VyapaarVoice] Failed to load persisted local workspace state:', err);
+  }
+}
+
+export function persistDemoStateToDisk() {
+  const filePath = getPersistenceFilePath();
+  if (!filePath) return;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(demoState, null, 2), 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    console.warn('[VyapaarVoice] Failed to persist local workspace state:', err);
+  }
+}
+
+hydrateDemoStateFromDisk();
+
 export function createDemoUndoSnapshot(): string {
   const token = makeId('undo');
   demoUndoSnapshots.set(token, JSON.parse(JSON.stringify(demoState)) as DemoRawState);
@@ -689,6 +746,7 @@ export function restoreDemoUndoSnapshot(token: string): boolean {
   demoState.issueReports = snap.issueReports;
   demoState.auditLogs = snap.auditLogs;
   demoUndoSnapshots.delete(token);
+  persistDemoStateToDisk();
   return true;
 }
 
@@ -801,21 +859,26 @@ export function getDemoPublicStorefront(slug: string) {
   return {
     business: {
       name: demoState.business.name,
+      ownerName: demoState.business.ownerName,
       businessType: demoState.business.businessType,
       location: demoState.business.location,
       phone: demoState.business.phone,
       address: demoState.business.address,
+      logoUrl: demoState.business.logoUrl || '',
       slug: demoState.business.slug,
     },
     card: demoState.businessCard,
     products: demoState.products
-      .filter((p) => p.isActive)
+      .filter((p) => p.isActive && p.showInStorefront !== false)
       .map((p) => ({
         id: p.id,
         name: p.name,
+        description: p.description || '',
+        imageUrl: p.imageUrl || '',
         category: p.category,
         unit: p.unit,
         sellingPrice: p.sellingPrice,
+        availableStock: p.availableStock,
         inStock: p.availableStock > 0,
       })),
   };
@@ -873,6 +936,7 @@ export function demoUpdateBusiness(patch: Partial<BusinessProfile>) {
   if (typeof patch.gstRegistered === 'boolean') demoState.business.gstRegistered = patch.gstRegistered;
   if (patch.gstin !== undefined) demoState.business.gstin = patch.gstin.trim();
   if (patch.logoUrl !== undefined) demoState.business.logoUrl = patch.logoUrl;
+  persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
 
@@ -1050,6 +1114,7 @@ export function demoCreateSale(input: CreateSaleInput) {
     createdAt: now,
   });
 
+  persistDemoStateToDisk();
   return { sale, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1152,6 +1217,7 @@ export function demoCancelSale(saleId: string) {
     createdAt: now,
   });
 
+  persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
 
@@ -1277,6 +1343,7 @@ export function demoRecordSalesReturn(input: {
     createdAt: now,
   });
 
+  persistDemoStateToDisk();
   return { salesReturn: retRecord, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1313,6 +1380,7 @@ export function demoCreateExpense(input: {
     afterData: expense,
     createdAt: now,
   });
+  persistDemoStateToDisk();
   return { expense, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1329,6 +1397,7 @@ export function demoDeleteExpense(id: string) {
     afterData: { title: exp.title, amount: exp.amount },
     createdAt: new Date().toISOString(),
   });
+  persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
 
@@ -1347,6 +1416,7 @@ export function demoUpsertCustomer(input: {
     if (input.address !== undefined) existing.address = input.address.trim();
     if (input.notes !== undefined) existing.notes = input.notes.trim();
     existing.updatedAt = now;
+    persistDemoStateToDisk();
     return { customer: existing, snapshot: getDemoWorkspaceSnapshot() };
   }
   const customer: CustomerRecord = {
@@ -1364,6 +1434,7 @@ export function demoUpsertCustomer(input: {
     updatedAt: now,
   };
   demoState.customers.unshift(customer);
+  persistDemoStateToDisk();
   return { customer, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1427,6 +1498,7 @@ export function demoRecordCredit(input: {
     createdAt: now,
   });
 
+  persistDemoStateToDisk();
   return { customer: cust, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1486,6 +1558,7 @@ export function demoRecordPayment(input: {
     createdAt: now,
   });
 
+  persistDemoStateToDisk();
   return { payment, customer: cust, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1498,6 +1571,9 @@ export function demoUpsertProduct(input: {
   sellingPrice?: number;
   availableStock: number;
   minStockLevel?: number;
+  description?: string;
+  imageUrl?: string;
+  showInStorefront?: boolean;
   mode?: 'set' | 'add' | 'subtract';
 }) {
   const now = new Date().toISOString();
@@ -1532,6 +1608,9 @@ export function demoUpsertProduct(input: {
     if (input.purchasePrice !== undefined) existing.purchasePrice = roundCurrency(input.purchasePrice);
     if (input.sellingPrice !== undefined) existing.sellingPrice = roundCurrency(input.sellingPrice);
     if (input.minStockLevel !== undefined) existing.minStockLevel = roundQty(input.minStockLevel);
+    if (input.description !== undefined) existing.description = input.description.trim();
+    if (input.imageUrl !== undefined) existing.imageUrl = input.imageUrl.trim();
+    if (typeof input.showInStorefront === 'boolean') existing.showInStorefront = input.showInStorefront;
     existing.updatedAt = now;
 
     const delta = roundQty(nextStock - prevStock);
@@ -1548,6 +1627,7 @@ export function demoUpsertProduct(input: {
         createdAt: now,
       });
     }
+    persistDemoStateToDisk();
     return { product: existing, snapshot: getDemoWorkspaceSnapshot() };
   }
 
@@ -1565,6 +1645,9 @@ export function demoUpsertProduct(input: {
     availableStock: stock,
     minStockLevel: roundQty(input.minStockLevel ?? 5),
     isActive: true,
+    description: input.description?.trim() || '',
+    imageUrl: input.imageUrl?.trim() || '',
+    showInStorefront: input.showInStorefront !== false,
     updatedAt: now,
   };
   demoState.products.unshift(created);
@@ -1579,6 +1662,7 @@ export function demoUpsertProduct(input: {
     note: 'Opening stock',
     createdAt: now,
   });
+  persistDemoStateToDisk();
   return { product: created, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1603,6 +1687,7 @@ export function demoAdjustStock(productId: string, delta: number, note = 'Quick 
     createdAt: now,
   });
 
+  persistDemoStateToDisk();
   return { product: prod, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1610,6 +1695,7 @@ export function demoDeleteProduct(productId: string) {
   const idx = demoState.products.findIndex((p) => p.id === productId);
   if (idx === -1) return null;
   demoState.products.splice(idx, 1);
+  persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
 
@@ -1675,6 +1761,7 @@ export function demoApplyAccountingFix(issueId: string) {
     createdAt: now,
   });
 
+  persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
 
@@ -1699,6 +1786,7 @@ export function demoCreateReminder(input: {
     createdAt: new Date().toISOString(),
   };
   demoState.reminders.unshift(rem);
+  persistDemoStateToDisk();
   return { reminder: rem, snapshot: getDemoWorkspaceSnapshot() };
 }
 
@@ -1706,6 +1794,7 @@ export function demoToggleReminder(id: string) {
   const rem = demoState.reminders.find((r) => r.id === id);
   if (!rem) return null;
   rem.isCompleted = !rem.isCompleted;
+  persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
 
@@ -1713,6 +1802,7 @@ export function demoDeleteReminder(id: string) {
   const idx = demoState.reminders.findIndex((r) => r.id === id);
   if (idx === -1) return null;
   demoState.reminders.splice(idx, 1);
+  persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
 
@@ -1725,22 +1815,36 @@ export function demoUpsertBusinessCard(patch: Partial<BusinessCardRecord>) {
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, '-'),
   };
+  persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
 
-export function demoCreateFeedback(input: { title: string; description: string }) {
+export function demoCreateFeedback(input: {
+  title: string;
+  description: string;
+  category?: string;
+  priority?: 'low' | 'medium' | 'high';
+}) {
+  const ref = `VV-FB-${Date.now().toString(36).toUpperCase().slice(-6)}`;
   const fb: FeedbackRequestRecord = {
     id: makeId('fb'),
     businessId: DEMO_BIZ_ID,
     userId: DEMO_USER_ID,
+    referenceCode: ref,
+    category: input.category?.trim() || 'Feature',
+    priority: input.priority || 'medium',
     title: input.title.trim(),
     description: input.description.trim(),
     status: 'Submitted',
     adminResponse: null,
+    internalNote: null,
+    businessName: demoState.business.name,
+    userEmail: 'demo@vyapaarvoice.local',
     createdAt: new Date().toISOString(),
   };
   demoState.feedbackRequests.unshift(fb);
-  return { feedback: fb, snapshot: getDemoWorkspaceSnapshot() };
+  persistDemoStateToDisk();
+  return { feedback: fb, referenceCode: ref, snapshot: getDemoWorkspaceSnapshot() };
 }
 
 export function demoCreateIssueReport(input: {
@@ -1748,17 +1852,91 @@ export function demoCreateIssueReport(input: {
   severity: 'low' | 'medium' | 'high';
   description: string;
 }) {
+  const ref = `VV-ISS-${Date.now().toString(36).toUpperCase().slice(-6)}`;
   const issue: IssueReportRecord = {
     id: makeId('iss'),
     businessId: DEMO_BIZ_ID,
     userId: DEMO_USER_ID,
+    referenceCode: ref,
     title: input.title.trim(),
     severity: input.severity || 'medium',
     description: input.description.trim(),
     status: 'Submitted',
     adminResponse: null,
+    internalNote: null,
+    businessName: demoState.business.name,
+    userEmail: 'demo@vyapaarvoice.local',
     createdAt: new Date().toISOString(),
   };
   demoState.issueReports.unshift(issue);
-  return { issue, snapshot: getDemoWorkspaceSnapshot() };
+  persistDemoStateToDisk();
+  return { issue, referenceCode: ref, snapshot: getDemoWorkspaceSnapshot() };
+}
+
+export function demoListAllSupportTickets(): SupportTicketItem[] {
+  const fbItems: SupportTicketItem[] = demoState.feedbackRequests.map((f) => ({
+    kind: 'feedback',
+    id: f.id,
+    referenceCode: f.referenceCode || `VV-FB-${f.id.slice(-6).toUpperCase()}`,
+    businessId: f.businessId,
+    businessName: f.businessName || demoState.business.name,
+    userId: f.userId,
+    userEmail: f.userEmail || 'demo@vyapaarvoice.local',
+    category: f.category || 'Feature',
+    priority: f.priority || 'medium',
+    title: f.title,
+    description: f.description,
+    status: f.status,
+    adminResponse: f.adminResponse || null,
+    internalNote: f.internalNote || null,
+    createdAt: f.createdAt,
+  }));
+  const issItems: SupportTicketItem[] = demoState.issueReports.map((i) => ({
+    kind: 'issue',
+    id: i.id,
+    referenceCode: i.referenceCode || `VV-ISS-${i.id.slice(-6).toUpperCase()}`,
+    businessId: i.businessId,
+    businessName: i.businessName || demoState.business.name,
+    userId: i.userId,
+    userEmail: i.userEmail || 'demo@vyapaarvoice.local',
+    category: 'Bug / Support',
+    priority: i.severity,
+    title: i.title,
+    description: i.description,
+    status: i.status,
+    adminResponse: i.adminResponse || null,
+    internalNote: i.internalNote || null,
+    createdAt: i.createdAt,
+  }));
+  return [...fbItems, ...issItems].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export function demoUpdateSupportTicket(
+  kind: 'feedback' | 'issue',
+  id: string,
+  patch: {
+    status?: SupportTicketItem['status'];
+    priority?: 'low' | 'medium' | 'high';
+    adminResponse?: string;
+    internalNote?: string;
+  }
+): SupportTicketItem | null {
+  if (kind === 'feedback') {
+    const fb = demoState.feedbackRequests.find((f) => f.id === id);
+    if (!fb) return null;
+    if (patch.status) fb.status = patch.status;
+    if (patch.priority) fb.priority = patch.priority;
+    if (patch.adminResponse !== undefined) fb.adminResponse = patch.adminResponse;
+    if (patch.internalNote !== undefined) fb.internalNote = patch.internalNote;
+    persistDemoStateToDisk();
+    return demoListAllSupportTickets().find((t) => t.kind === 'feedback' && t.id === id) || null;
+  }
+  const iss = demoState.issueReports.find((i) => i.id === id);
+  if (!iss) return null;
+  if (patch.status) iss.status = patch.status;
+  if (patch.priority) iss.severity = patch.priority;
+  if (patch.adminResponse !== undefined) iss.adminResponse = patch.adminResponse;
+  if (patch.internalNote !== undefined) iss.internalNote = patch.internalNote;
+  persistDemoStateToDisk();
+  return demoListAllSupportTickets().find((t) => t.kind === 'issue' && t.id === id) || null;
 }

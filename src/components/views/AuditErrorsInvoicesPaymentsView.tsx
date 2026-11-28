@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
   Loader2,
   Plus,
   Printer,
@@ -14,6 +15,13 @@ import {
 import type { BusinessWorkspaceSnapshot, PaymentRecord, SaleRecord } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
+import {
+  downloadInvoicePdf,
+  downloadReceiptPdf,
+  getInvoicePaymentStatus,
+  printTargetOnly,
+  type ReceiptBalanceSummary,
+} from '../../utils/pdfPrint.ts';
 
 interface AuditErrorsInvoicesPaymentsViewProps {
   mode: 'error_detector' | 'audit' | 'invoices' | 'payments';
@@ -268,6 +276,7 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
 
     const activeInvoice: SaleRecord | undefined =
       filteredSales.find((s) => s.id === selectedSaleId) || filteredSales[0];
+    const invoicePayStatus = activeInvoice ? getInvoicePaymentStatus(activeInvoice) : null;
 
     return (
       <div className="space-y-6">
@@ -277,32 +286,42 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
             <div>
               <h2 className="text-lg font-bold text-stone-900">{t.nav.invoices}</h2>
               <p className="text-xs text-stone-500">
-                Search invoices by invoice number, customer name, or item name and print clean GST-ready bills.
+                Search invoices by invoice number, customer name, or item name and print or save PDF bills.
               </p>
             </div>
           </div>
           {activeInvoice && (
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span>{t.common.print}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => printTargetOnly('vv-invoice-print')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>{t.common.print}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => downloadInvoicePdf(snapshot.business, activeInvoice)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70"
+              >
+                <Download className="w-3.5 h-3.5 text-orange-600" />
+                <span>Save PDF</span>
+              </button>
+            </div>
           )}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="no-print lg:col-span-5 vv-surface-3d rounded-2xl p-5 space-y-4">
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#8A6743] absolute left-3 top-2.5" />
+              <Search className="w-3.5 h-3.5 text-[#8A6743] absolute left-3 top-3" />
               <input
                 type="text"
                 value={invSearch}
                 onChange={(e) => setInvSearch(e.target.value)}
                 placeholder="Search invoice #, customer, or item..."
-                className="w-full pl-8 pr-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+                className="w-full pl-8 pr-3 py-2 min-h-[40px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
               />
             </div>
 
@@ -339,12 +358,15 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
             )}
           </div>
 
-          <div className="lg:col-span-7 print-only-area vv-surface-3d rounded-2xl p-6 sm:p-8 print:bg-white space-y-5">
-            {!activeInvoice ? (
+          <div
+            id="vv-invoice-print"
+            className="lg:col-span-7 print-only-area vv-print-white vv-surface-3d rounded-2xl p-5 sm:p-8 print:bg-white space-y-5"
+          >
+            {!activeInvoice || !invoicePayStatus ? (
               <div className="py-16 text-center text-sm text-stone-500">{t.empty.noSales}</div>
             ) : (
               <>
-                <div className="flex items-start justify-between border-b border-stone-200 pb-4">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-stone-200 pb-4">
                   <div>
                     <div className="text-lg font-bold text-stone-900">{snapshot.business.name}</div>
                     <div className="text-xs text-stone-600">
@@ -368,43 +390,53 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between text-xs bg-amber-50/70 p-3 rounded-xl">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-amber-50/70 p-3 rounded-xl">
                   <div>
                     <span className="text-stone-500">Billed To: </span>
                     <span className="font-semibold text-stone-900">
                       {activeInvoice.customerName || 'Walk-in Customer'}
                     </span>
                   </div>
-                  <div>
-                    <span className="text-stone-500">Payment Mode: </span>
-                    <span className="font-semibold text-orange-700">{activeInvoice.paymentMode}</span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span>
+                      <span className="text-stone-500">Mode: </span>
+                      <span className="font-semibold text-orange-700">{activeInvoice.paymentMode}</span>
+                    </span>
+                    <span>
+                      <span className="text-stone-500">Status: </span>
+                      <span className="font-bold text-stone-900">{invoicePayStatus.label}</span>
+                    </span>
                   </div>
                 </div>
 
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-stone-200 text-stone-500">
-                      <th className="py-2 font-semibold">Item Description</th>
-                      <th className="py-2 text-right font-semibold">Qty</th>
-                      <th className="py-2 text-right font-semibold">Rate</th>
-                      <th className="py-2 text-right font-semibold">Total</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-stone-100">
-                    {activeInvoice.items.map((it) => (
-                      <tr key={it.id}>
-                        <td className="py-2 font-medium text-stone-900">{it.productName}</td>
-                        <td className="py-2 text-right font-mono tabular-nums">
-                          {it.quantity} {it.unit}
-                        </td>
-                        <td className="py-2 text-right font-mono tabular-nums">₹{it.unitPrice}</td>
-                        <td className="py-2 text-right font-mono font-semibold tabular-nums">
-                          ₹{it.lineTotal.toLocaleString('en-IN')}
-                        </td>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-stone-200 text-stone-500">
+                        <th className="py-2 pr-2 font-semibold">Item Description</th>
+                        <th className="py-2 pr-2 text-right font-semibold">Qty</th>
+                        <th className="py-2 pr-2 text-right font-semibold">Rate</th>
+                        <th className="py-2 text-right font-semibold">Total</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {activeInvoice.items.map((it) => (
+                        <tr key={it.id}>
+                          <td className="py-2 pr-2 font-medium text-stone-900">{it.productName}</td>
+                          <td className="py-2 pr-2 text-right font-mono tabular-nums whitespace-nowrap">
+                            {it.quantity} {it.unit}
+                          </td>
+                          <td className="py-2 pr-2 text-right font-mono tabular-nums whitespace-nowrap">
+                            ₹{it.unitPrice}
+                          </td>
+                          <td className="py-2 text-right font-mono font-semibold tabular-nums whitespace-nowrap">
+                            ₹{it.lineTotal.toLocaleString('en-IN')}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
 
                 <div className="border-t border-stone-200 pt-3 space-y-1 text-xs max-w-xs ml-auto">
                   <div className="flex justify-between">
@@ -414,7 +446,9 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
                   {activeInvoice.discountAmount > 0 && (
                     <div className="flex justify-between">
                       <span className="text-stone-500">Discount</span>
-                      <span className="font-mono tabular-nums">-₹{activeInvoice.discountAmount.toLocaleString('en-IN')}</span>
+                      <span className="font-mono tabular-nums">
+                        -₹{activeInvoice.discountAmount.toLocaleString('en-IN')}
+                      </span>
                     </div>
                   )}
                   {activeInvoice.taxAmount > 0 && (
@@ -426,6 +460,18 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
                   <div className="flex justify-between text-sm font-bold text-stone-900 pt-1.5 border-t border-stone-200">
                     <span>Net Total</span>
                     <span className="font-mono tabular-nums">₹{activeInvoice.netAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div className="flex justify-between text-stone-700 pt-1">
+                    <span>Paid Amount</span>
+                    <span className="font-mono font-semibold tabular-nums">
+                      ₹{invoicePayStatus.paidAmount.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div className="flex justify-between font-semibold text-orange-700">
+                    <span>Outstanding Balance</span>
+                    <span className="font-mono tabular-nums">
+                      ₹{invoicePayStatus.outstandingAmount.toLocaleString('en-IN')}
+                    </span>
                   </div>
                 </div>
               </>
@@ -439,6 +485,61 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
   // PAYMENTS MODE
   const activePayment: PaymentRecord | undefined =
     snapshot.payments.find((p) => p.id === selectedPaymentId) || snapshot.payments[0];
+
+  const computeReceiptSummary = (payment: PaymentRecord): ReceiptBalanceSummary => {
+    const dateDigits = (payment.paymentDate || '').replace(/-/g, '') || new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const idTail = payment.id.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || '0001';
+    const receiptNumber = `RCPT-${dateDigits}-${idTail}`;
+    const relatedInvoiceNumber = payment.saleId
+      ? snapshot.sales.find((s) => s.id === payment.saleId)?.invoiceNumber
+      : undefined;
+
+    const cust = payment.customerId
+      ? snapshot.customers.find((c) => c.id === payment.customerId)
+      : undefined;
+    if (!cust) {
+      return { receiptNumber, relatedInvoiceNumber };
+    }
+
+    // Reconstruct exact remaining balance immediately after this payment by reversing strictly newer customer entries
+    let remainingBalance = Number(cust.outstandingBalance) || 0;
+    for (const cr of snapshot.creditTransactions) {
+      if (cr.customerId !== cust.id) continue;
+      if (cr.createdAt > payment.createdAt) {
+        if (cr.entryType === 'credit_given' || cr.entryType === 'adjustment') {
+          remainingBalance -= Number(cr.amount) || 0;
+        }
+      }
+    }
+    for (const p of snapshot.payments) {
+      if (p.customerId !== cust.id || p.id === payment.id) continue;
+      if (p.createdAt > payment.createdAt) {
+        if (p.paymentDirection === 'incoming') {
+          remainingBalance += Number(p.amount) || 0;
+        } else {
+          remainingBalance -= Number(p.amount) || 0;
+        }
+      }
+    }
+    remainingBalance = Math.max(0, Math.round(remainingBalance * 100) / 100);
+    const previousBalance = Math.max(
+      0,
+      Math.round(
+        (payment.paymentDirection === 'incoming'
+          ? remainingBalance + Number(payment.amount)
+          : remainingBalance - Number(payment.amount)) * 100
+      ) / 100
+    );
+
+    return {
+      receiptNumber,
+      relatedInvoiceNumber,
+      previousBalance,
+      remainingBalance,
+    };
+  };
+
+  const receiptSummary = activePayment ? computeReceiptSummary(activePayment) : null;
 
   return (
     <div className="space-y-6">
@@ -511,7 +612,7 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
           <button
             type="submit"
             disabled={busy}
-            className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+            className="inline-flex items-center gap-1.5 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
           >
             {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
             <span>Save Payment Receipt</span>
@@ -557,48 +658,106 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
           )}
         </div>
 
-        <div className="lg:col-span-5 print-only-area vv-surface-3d rounded-2xl p-6 print:bg-white space-y-4">
-          <div className="flex items-center justify-between border-b border-stone-200 pb-3">
-            <h3 className="text-base font-bold text-stone-900">Payment Receipt</h3>
-            {activePayment && (
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="no-print inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-lg"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Print Receipt</span>
-              </button>
+        <div
+          id="vv-receipt-print"
+          className="lg:col-span-5 print-only-area vv-print-white vv-surface-3d rounded-2xl p-6 print:bg-white space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 pb-3">
+            <div>
+              <h3 className="text-base font-bold text-stone-900">Payment Receipt</h3>
+              {receiptSummary && (
+                <div className="text-[11px] font-mono text-orange-700 font-semibold">
+                  {receiptSummary.receiptNumber}
+                </div>
+              )}
+            </div>
+            {activePayment && receiptSummary && (
+              <div className="no-print flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => printTargetOnly('vv-receipt-print')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-lg"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadReceiptPdf(snapshot.business, activePayment, receiptSummary)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-lg hover:bg-amber-100/70"
+                >
+                  <Download className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Save PDF</span>
+                </button>
+              </div>
             )}
           </div>
-          {!activePayment ? (
+          {!activePayment || !receiptSummary ? (
             <p className="text-xs text-stone-500 py-8 text-center">Select a payment to preview its receipt.</p>
           ) : (
             <div className="space-y-3 text-xs">
-              <div className="font-bold text-base text-stone-900">{snapshot.business.name}</div>
-              <div className="p-3 bg-amber-50 rounded-xl space-y-1.5">
-                <div className="flex justify-between">
-                  <span className="text-stone-500">Date</span>
-                  <span className="font-mono font-semibold">{activePayment.paymentDate}</span>
+              <div>
+                <div className="font-bold text-base text-stone-900">{snapshot.business.name}</div>
+                <div className="text-stone-600">
+                  {[snapshot.business.address || snapshot.business.location, snapshot.business.phone]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </div>
-                <div className="flex justify-between">
+              </div>
+              <div className="p-3.5 bg-amber-50 rounded-xl space-y-1.5">
+                <div className="flex justify-between gap-2">
+                  <span className="text-stone-500">Receipt #</span>
+                  <span className="font-mono font-bold text-stone-900">{receiptSummary.receiptNumber}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-stone-500">Date &amp; Time</span>
+                  <span className="font-mono font-semibold text-right">
+                    {activePayment.paymentDate} · {new Date(activePayment.createdAt).toLocaleTimeString('en-IN')}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
                   <span className="text-stone-500">Party</span>
-                  <span className="font-semibold">{activePayment.customerName || 'Walk-in'}</span>
+                  <span className="font-semibold text-right">{activePayment.customerName || 'Walk-in'}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-stone-500">Mode</span>
-                  <span className="font-semibold text-orange-700">{activePayment.paymentMode}</span>
+                <div className="flex justify-between gap-2">
+                  <span className="text-stone-500">Mode &amp; Status</span>
+                  <span className="font-semibold text-orange-700 text-right">
+                    {activePayment.paymentMode} ·{' '}
+                    {activePayment.paymentDirection === 'outgoing_refund' ? 'Refund' : 'Paid / Received'}
+                  </span>
                 </div>
+                {receiptSummary.relatedInvoiceNumber && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-stone-500">Related Invoice #</span>
+                    <span className="font-mono font-semibold">{receiptSummary.relatedInvoiceNumber}</span>
+                  </div>
+                )}
                 {activePayment.referenceNumber && (
-                  <div className="flex justify-between">
-                    <span className="text-stone-500">Ref #</span>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-stone-500">Ref / UTR #</span>
                     <span className="font-mono">{activePayment.referenceNumber}</span>
                   </div>
                 )}
-                <div className="flex justify-between text-sm font-bold pt-2 border-t border-amber-200">
-                  <span>Amount</span>
+                {receiptSummary.previousBalance !== undefined && (
+                  <div className="flex justify-between gap-2 pt-1 border-t border-amber-200/70">
+                    <span className="text-stone-500">Previous Outstanding</span>
+                    <span className="font-mono tabular-nums">
+                      ₹{receiptSummary.previousBalance.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between text-sm font-bold pt-1.5 border-t border-amber-200">
+                  <span>{activePayment.paymentDirection === 'outgoing_refund' ? 'Refund Amount' : 'Amount Received'}</span>
                   <span className="font-mono tabular-nums">₹{activePayment.amount.toLocaleString('en-IN')}</span>
                 </div>
+                {receiptSummary.remainingBalance !== undefined && (
+                  <div className="flex justify-between gap-2 font-semibold text-orange-800">
+                    <span>Remaining Balance</span>
+                    <span className="font-mono tabular-nums">
+                      ₹{receiptSummary.remainingBalance.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                )}
               </div>
               {activePayment.note && <div className="text-stone-600">Note: {activePayment.note}</div>}
             </div>

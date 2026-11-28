@@ -1,0 +1,565 @@
+import type {
+  BusinessCardRecord,
+  BusinessProfile,
+  PaymentRecord,
+  SaleRecord,
+} from '../../shared/types.ts';
+
+/**
+ * Print ONLY the target DOM element by temporarily marking body with `vv-printing-target`
+ * and the container with `vv-print-active`. Restores automatically after print.
+ */
+export function printTargetOnly(elementId: string): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const target = document.getElementById(elementId);
+  if (!target) {
+    window.print();
+    return;
+  }
+
+  document.querySelectorAll('.vv-print-active').forEach((el) => el.classList.remove('vv-print-active'));
+  document.body.classList.add('vv-printing-target');
+  target.classList.add('vv-print-active');
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    document.body.classList.remove('vv-printing-target');
+    target.classList.remove('vv-print-active');
+    window.removeEventListener('afterprint', cleanup);
+  };
+
+  window.addEventListener('afterprint', cleanup);
+  window.setTimeout(cleanup, 4000);
+  window.print();
+}
+
+function formatInr(amount: number): string {
+  return `₹${Number(amount || 0).toLocaleString('en-IN', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function wrapCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = words[0];
+  for (let i = 1; i < words.length; i++) {
+    const candidate = `${current} ${words[i]}`;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = words[i];
+    }
+  }
+  lines.push(current);
+  return lines;
+}
+
+/**
+ * Pure TypeScript PDF-1.4 generator embedding a high-DPI JPEG rendered from HTML5 Canvas.
+ * Preserves Unicode Devanagari/Gujarati/Kannada/Tamil/Telugu & Rupee symbols across all platforms.
+ */
+function canvasToPdfBlob(canvas: HTMLCanvasElement, pageWidthPt = 595, pageHeightPt = 842): Blob {
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+  const base64 = dataUrl.split(',')[1] || '';
+  const binaryStr = atob(base64);
+  const imgBytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i++) {
+    imgBytes[i] = binaryStr.charCodeAt(i);
+  }
+
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const offsets: number[] = [];
+  let byteLength = 0;
+
+  const pushStr = (s: string) => {
+    const b = encoder.encode(s);
+    chunks.push(b);
+    byteLength += b.length;
+  };
+
+  const pushBytes = (b: Uint8Array) => {
+    chunks.push(b);
+    byteLength += b.length;
+  };
+
+  pushStr('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+
+  // Object 1: Catalog
+  offsets.push(byteLength);
+  pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+  // Object 2: Pages
+  offsets.push(byteLength);
+  pushStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+
+  // Object 3: Page
+  offsets.push(byteLength);
+  pushStr(
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidthPt} ${pageHeightPt}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`
+  );
+
+  // Object 4: JPEG XObject
+  offsets.push(byteLength);
+  pushStr(
+    `4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${imgBytes.length} >>\nstream\n`
+  );
+  pushBytes(imgBytes);
+  pushStr('\nendstream\nendobj\n');
+
+  // Object 5: Content stream fitting image cleanly inside page
+  const contentStream = `q\n${pageWidthPt} 0 0 ${pageHeightPt} 0 0 cm\n/Im0 Do\nQ\n`;
+  offsets.push(byteLength);
+  pushStr(`5 0 obj\n<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`);
+
+  const xrefOffset = byteLength;
+  pushStr(`xref\n0 ${offsets.length + 1}\n0000000000 65535 f \n`);
+  for (const off of offsets) {
+    pushStr(`${String(off).padStart(10, '0')} 00000 n \n`);
+  }
+  pushStr(`trailer\n<< /Size ${offsets.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`);
+
+  const combined = new Uint8Array(byteLength);
+  let pos = 0;
+  for (const c of chunks) {
+    combined.set(c, pos);
+    pos += c.length;
+  }
+  return new Blob([combined], { type: 'application/pdf' });
+}
+
+function triggerPdfDownload(blob: Blob, filename: string): void {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = safeName.endsWith('.pdf') ? safeName : `${safeName}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+export function getInvoicePaymentStatus(sale: SaleRecord): {
+  label: 'Paid' | 'Partial' | 'Unpaid (Udhaar)' | 'Cancelled';
+  paidAmount: number;
+  outstandingAmount: number;
+} {
+  if (sale.status === 'cancelled') {
+    return { label: 'Cancelled', paidAmount: 0, outstandingAmount: 0 };
+  }
+  const net = Math.max(0, Number(sale.netAmount) || 0);
+  const paid = Math.min(net, Math.max(0, Number(sale.paidAmount) || 0));
+  const outstanding = Math.max(0, Math.round((net - paid) * 100) / 100);
+  if (outstanding <= 0.01) {
+    return { label: 'Paid', paidAmount: paid, outstandingAmount: 0 };
+  }
+  if (paid > 0.01) {
+    return { label: 'Partial', paidAmount: paid, outstandingAmount: outstanding };
+  }
+  return { label: 'Unpaid (Udhaar)', paidAmount: 0, outstandingAmount: outstanding };
+}
+
+export function downloadInvoicePdf(business: BusinessProfile, sale: SaleRecord): void {
+  const width = 1240;
+  const height = 1754; // A4 @ 150 DPI
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const fontStack = '"DM Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Tamil", sans-serif';
+  const monoFont = '"JetBrains Mono", monospace';
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+
+  // Top accent bar
+  ctx.fillStyle = '#EA580C';
+  ctx.fillRect(0, 0, width, 16);
+
+  let y = 78;
+  const left = 72;
+  const right = width - 72;
+
+  ctx.fillStyle = '#291D14';
+  ctx.font = `700 36px ${fontStack}`;
+  ctx.fillText(business.name, left, y);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#C2410C';
+  ctx.font = `700 20px ${fontStack}`;
+  ctx.fillText('TAX / RETAIL INVOICE', right, y - 6);
+
+  ctx.textAlign = 'left';
+  y += 32;
+  ctx.fillStyle = '#5C4328';
+  ctx.font = `400 20px ${fontStack}`;
+  ctx.fillText(business.address || business.location || '', left, y);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#291D14';
+  ctx.font = `700 26px ${monoFont}`;
+  ctx.fillText(sale.invoiceNumber, right, y);
+
+  ctx.textAlign = 'left';
+  y += 28;
+  ctx.fillStyle = '#5C4328';
+  ctx.font = `400 18px ${fontStack}`;
+  if (business.phone) ctx.fillText(`Phone: ${business.phone}`, left, y);
+
+  ctx.textAlign = 'right';
+  ctx.fillText(`Date: ${sale.saleDate}`, right, y);
+  ctx.textAlign = 'left';
+
+  if (business.gstRegistered && business.gstin) {
+    y += 26;
+    ctx.fillStyle = '#291D14';
+    ctx.font = `600 18px ${monoFont}`;
+    ctx.fillText(`GSTIN: ${business.gstin}`, left, y);
+  }
+
+  y += 26;
+  ctx.strokeStyle = '#E5E7EB';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(left, y);
+  ctx.lineTo(right, y);
+  ctx.stroke();
+
+  y += 34;
+  const payInfo = getInvoicePaymentStatus(sale);
+
+  // Customer + Payment Summary Box
+  ctx.fillStyle = '#FFFBEB';
+  ctx.fillRect(left, y, right - left, 94);
+  ctx.strokeStyle = '#FCD34D';
+  ctx.strokeRect(left, y, right - left, 94);
+
+  ctx.fillStyle = '#6B7280';
+  ctx.font = `500 17px ${fontStack}`;
+  ctx.fillText('Billed To:', left + 20, y + 32);
+  ctx.fillStyle = '#111827';
+  ctx.font = `700 21px ${fontStack}`;
+  ctx.fillText(sale.customerName || 'Walk-in Customer', left + 20, y + 64);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#6B7280';
+  ctx.font = `500 17px ${fontStack}`;
+  ctx.fillText(`Mode: ${sale.paymentMode}  ·  Status: ${payInfo.label}`, right - 20, y + 34);
+  ctx.fillStyle = '#C2410C';
+  ctx.font = `700 20px ${fontStack}`;
+  ctx.fillText(`Paid: ${formatInr(payInfo.paidAmount)}   |   Due: ${formatInr(payInfo.outstandingAmount)}`, right - 20, y + 66);
+  ctx.textAlign = 'left';
+
+  y += 130;
+
+  // Table header
+  ctx.fillStyle = '#F3F4F6';
+  ctx.fillRect(left, y, right - left, 44);
+  ctx.fillStyle = '#374151';
+  ctx.font = `700 18px ${fontStack}`;
+  ctx.fillText('Item Description', left + 14, y + 29);
+  ctx.textAlign = 'right';
+  ctx.fillText('Qty', right - 340, y + 29);
+  ctx.fillText('Rate', right - 180, y + 29);
+  ctx.fillText('Line Total', right - 14, y + 29);
+  ctx.textAlign = 'left';
+
+  y += 58;
+  for (const item of sale.items.slice(0, 22)) {
+    ctx.fillStyle = '#111827';
+    ctx.font = `600 19px ${fontStack}`;
+    ctx.fillText(item.productName.slice(0, 44), left + 14, y);
+    ctx.textAlign = 'right';
+    ctx.font = `400 18px ${monoFont}`;
+    ctx.fillText(`${item.quantity} ${item.unit}`, right - 340, y);
+    ctx.fillText(formatInr(item.unitPrice), right - 180, y);
+    ctx.font = `700 18px ${monoFont}`;
+    ctx.fillText(formatInr(item.lineTotal), right - 14, y);
+    ctx.textAlign = 'left';
+
+    y += 14;
+    ctx.strokeStyle = '#F3F4F6';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(left, y);
+    ctx.lineTo(right, y);
+    ctx.stroke();
+    y += 30;
+  }
+
+  y += 24;
+  const summaryLeft = right - 420;
+  const drawSummaryRow = (label: string, val: string, bold = false, color = '#111827') => {
+    ctx.fillStyle = bold ? color : '#4B5563';
+    ctx.font = `${bold ? '700 22px' : '500 18px'} ${fontStack}`;
+    ctx.textAlign = 'left';
+    ctx.fillText(label, summaryLeft, y);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = color;
+    ctx.font = `${bold ? '700 22px' : '600 18px'} ${monoFont}`;
+    ctx.fillText(val, right - 14, y);
+    ctx.textAlign = 'left';
+    y += 34;
+  };
+
+  drawSummaryRow('Gross Subtotal', formatInr(sale.grossAmount));
+  if (sale.discountAmount > 0) drawSummaryRow('Discount', `-${formatInr(sale.discountAmount)}`);
+  if (sale.taxAmount > 0) drawSummaryRow('Tax / GST', `+${formatInr(sale.taxAmount)}`);
+
+  ctx.strokeStyle = '#D1D5DB';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(summaryLeft, y - 16);
+  ctx.lineTo(right, y - 16);
+  ctx.stroke();
+  y += 10;
+
+  drawSummaryRow('Net Total', formatInr(sale.netAmount), true, '#111827');
+  drawSummaryRow('Paid Amount', formatInr(payInfo.paidAmount), false, '#065F46');
+  drawSummaryRow('Outstanding Balance', formatInr(payInfo.outstandingAmount), true, payInfo.outstandingAmount > 0 ? '#C2410C' : '#065F46');
+
+  if (sale.notes) {
+    y += 24;
+    ctx.fillStyle = '#6B7280';
+    ctx.font = `400 17px ${fontStack}`;
+    for (const line of wrapCanvasText(ctx, `Notes: ${sale.notes}`, right - left).slice(0, 3)) {
+      ctx.fillText(line, left, y);
+      y += 24;
+    }
+  }
+
+  ctx.fillStyle = '#9CA3AF';
+  ctx.font = `400 15px ${fontStack}`;
+  ctx.textAlign = 'center';
+  ctx.fillText(`Generated by VyapaarVoice · ${business.name}`, width / 2, height - 42);
+
+  triggerPdfDownload(canvasToPdfBlob(canvas), `Invoice_${sale.invoiceNumber}.pdf`);
+}
+
+export interface ReceiptBalanceSummary {
+  receiptNumber: string;
+  relatedInvoiceNumber?: string;
+  previousBalance?: number;
+  remainingBalance?: number;
+}
+
+export function downloadReceiptPdf(
+  business: BusinessProfile,
+  payment: PaymentRecord,
+  summary: ReceiptBalanceSummary
+): void {
+  const width = 1240;
+  const height = 1754;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const fontStack = '"DM Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Tamil", sans-serif';
+  const monoFont = '"JetBrains Mono", monospace';
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = '#EA580C';
+  ctx.fillRect(0, 0, width, 16);
+
+  const left = 96;
+  const right = width - 96;
+  let y = 92;
+
+  ctx.fillStyle = '#C2410C';
+  ctx.font = `700 20px ${fontStack}`;
+  ctx.fillText('OFFICIAL PAYMENT RECEIPT', left, y);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#111827';
+  ctx.font = `700 24px ${monoFont}`;
+  ctx.fillText(summary.receiptNumber, right, y);
+  ctx.textAlign = 'left';
+
+  y += 46;
+  ctx.fillStyle = '#291D14';
+  ctx.font = `700 36px ${fontStack}`;
+  ctx.fillText(business.name, left, y);
+
+  y += 32;
+  ctx.fillStyle = '#5C4328';
+  ctx.font = `400 19px ${fontStack}`;
+  ctx.fillText(
+    [business.address || business.location, business.phone ? `Ph: ${business.phone}` : '']
+      .filter(Boolean)
+      .join('  ·  '),
+    left,
+    y
+  );
+
+  y += 40;
+  ctx.fillStyle = '#FFFBEB';
+  ctx.fillRect(left, y, right - left, 540);
+  ctx.strokeStyle = '#F59E0B';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(left, y, right - left, 540);
+
+  let rowY = y + 54;
+  const addRow = (label: string, value: string, bold = false, color = '#111827') => {
+    ctx.fillStyle = '#6B7280';
+    ctx.font = `500 20px ${fontStack}`;
+    ctx.fillText(label, left + 36, rowY);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = color;
+    ctx.font = `${bold ? '700 24px' : '600 20px'} ${fontStack}`;
+    ctx.fillText(value, right - 36, rowY);
+    ctx.textAlign = 'left';
+    rowY += 54;
+  };
+
+  addRow('Date & Time', `${payment.paymentDate} · ${new Date(payment.createdAt).toLocaleTimeString('en-IN')}`);
+  addRow('Customer / Party', payment.customerName || 'Counter Settlement');
+  addRow('Payment Mode', payment.paymentMode, false, '#C2410C');
+  addRow('Transaction Status', payment.paymentDirection === 'outgoing_refund' ? 'Outgoing Refund' : 'Payment Received');
+  if (summary.relatedInvoiceNumber) addRow('Related Invoice #', summary.relatedInvoiceNumber);
+  if (payment.referenceNumber) addRow('Reference / UTR #', payment.referenceNumber);
+  if (summary.previousBalance !== undefined) {
+    addRow('Previous Outstanding Balance', formatInr(summary.previousBalance));
+  }
+  addRow('Amount Received', formatInr(payment.amount), true, '#065F46');
+  if (summary.remainingBalance !== undefined) {
+    addRow(
+      'Remaining Outstanding Balance',
+      formatInr(summary.remainingBalance),
+      true,
+      summary.remainingBalance > 0 ? '#C2410C' : '#065F46'
+    );
+  }
+
+  y += 580;
+  if (payment.note) {
+    ctx.fillStyle = '#4B5563';
+    ctx.font = `500 19px ${fontStack}`;
+    ctx.fillText(`Note: ${payment.note}`, left, y);
+  }
+
+  ctx.fillStyle = '#9CA3AF';
+  ctx.font = `400 15px ${fontStack}`;
+  ctx.textAlign = 'center';
+  ctx.fillText(`Verified Receipt · VyapaarVoice · ${business.name}`, width / 2, height - 48);
+
+  triggerPdfDownload(canvasToPdfBlob(canvas), `Receipt_${summary.receiptNumber}.pdf`);
+}
+
+export async function downloadBusinessCardPdf(
+  business: BusinessProfile,
+  card: BusinessCardRecord,
+  qrDataUrl: string
+): Promise<void> {
+  const width = 1240;
+  const height = 780;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const fontStack = '"DM Sans", "Plus Jakarta Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Tamil", sans-serif';
+
+  const grad = ctx.createLinearGradient(0, 0, width, height);
+  if (card.templateId === 'charcoal-amber') {
+    grad.addColorStop(0, '#9A3412');
+    grad.addColorStop(0.5, '#C2410C');
+    grad.addColorStop(1, '#D97706');
+  } else if (card.templateId === 'saffron-classic') {
+    grad.addColorStop(0, '#F97316');
+    grad.addColorStop(0.5, '#FBBF24');
+    grad.addColorStop(1, '#FDE047');
+  } else {
+    grad.addColorStop(0, '#FDE7B2');
+    grad.addColorStop(0.5, '#FDD399');
+    grad.addColorStop(1, '#FBB876');
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+
+  const isDarkBg = card.templateId === 'charcoal-amber';
+  const textColor = isDarkBg ? '#FFFDF5' : '#291D14';
+  const subColor = isDarkBg ? '#FEF3C7' : '#5C4328';
+
+  const left = 72;
+  let y = 96;
+
+  ctx.fillStyle = subColor;
+  ctx.font = `700 20px ${fontStack}`;
+  ctx.fillText(business.businessType.toUpperCase(), left, y);
+
+  y += 64;
+  ctx.fillStyle = textColor;
+  ctx.font = `700 48px ${fontStack}`;
+  for (const line of wrapCanvasText(ctx, business.name, 700).slice(0, 2)) {
+    ctx.fillText(line, left, y);
+    y += 56;
+  }
+
+  if (card.tagline) {
+    y += 8;
+    ctx.fillStyle = subColor;
+    ctx.font = `600 26px ${fontStack}`;
+    for (const line of wrapCanvasText(ctx, card.tagline, 700).slice(0, 2)) {
+      ctx.fillText(line, left, y);
+      y += 34;
+    }
+  }
+
+  if (card.description) {
+    y += 14;
+    ctx.fillStyle = textColor;
+    ctx.font = `400 20px ${fontStack}`;
+    for (const line of wrapCanvasText(ctx, card.description, 700).slice(0, 3)) {
+      ctx.fillText(line, left, y);
+      y += 28;
+    }
+  }
+
+  y = height - 165;
+  ctx.fillStyle = subColor;
+  ctx.font = `600 20px ${fontStack}`;
+  ctx.fillText(`Hours: ${card.openingHours || '8:00 AM - 9:30 PM'}`, left, y);
+  y += 34;
+  ctx.fillText(`Phone: ${card.contactNumber || business.phone || 'Contact on visit'}`, left, y);
+  y += 34;
+  ctx.fillText(`Address: ${card.address || business.location}`, left, y);
+
+  if (qrDataUrl) {
+    await new Promise<void>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        ctx.fillStyle = '#FFFDF5';
+        ctx.fillRect(width - 340, height - 350, 260, 290);
+        ctx.drawImage(img, width - 320, height - 330, 220, 220);
+        ctx.fillStyle = '#4A321F';
+        ctx.font = `600 16px ${fontStack}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('Scan for Live Storefront', width - 210, height - 80);
+        ctx.textAlign = 'left';
+        resolve();
+      };
+      img.onerror = () => resolve();
+      img.src = qrDataUrl;
+    });
+  }
+
+  const blob = canvasToPdfBlob(canvas, 842, Math.round((842 * height) / width));
+  triggerPdfDownload(blob, `BusinessCard_${business.slug || 'store'}.pdf`);
+}

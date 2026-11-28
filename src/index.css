@@ -7,6 +7,12 @@
 }
 
 @layer base {
+  html,
+  body {
+    overflow-x: hidden;
+    max-width: 100%;
+  }
+
   body {
     font-family: var(--font-sans);
     background-color: #fdf6e7;
@@ -110,7 +116,11 @@
   border-right: 1px solid rgba(217, 119, 6, 0.25);
 }
 
-/* Custom Print Layout for Invoices & Payment Receipts */
+/* Custom Print Layout for Invoices, Receipts & Digital Business Cards */
+@page {
+  margin: 10mm;
+}
+
 @media print {
   body {
     background: #ffffff !important;
@@ -128,5 +138,34 @@
     padding: 0 !important;
     box-shadow: none !important;
     border: none !important;
+  }
+
+  /* Strict target isolation when printing a specific document */
+  body.vv-printing-target * {
+    visibility: hidden !important;
+  }
+  body.vv-printing-target .vv-print-active,
+  body.vv-printing-target .vv-print-active * {
+    visibility: visible !important;
+  }
+  body.vv-printing-target .vv-print-active {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 16px !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+  }
+  body.vv-printing-target .vv-print-active.vv-print-white {
+    background: #ffffff !important;
+    border: none !important;
+    color: #000000 !important;
+  }
+  body.vv-printing-target .vv-print-active .no-print {
+    display: none !important;
+    visibility: hidden !important;
   }
 }

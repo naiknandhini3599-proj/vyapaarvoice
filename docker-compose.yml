@@ -1,0 +1,34 @@
+services:
+  vyapaarvoice:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vyapaarvoice-app
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATA_DIR: /app/data
+      LOCAL_PERSISTENCE: ${LOCAL_PERSISTENCE:-true}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:-}
+      VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:-}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      ADMIN_SUPPORT_PASSCODE: ${ADMIN_SUPPORT_PASSCODE:-}
+    volumes:
+      - vyapaarvoice_data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  vyapaarvoice_data:

@@ -11,6 +11,11 @@ export function getServerSupabaseConfig() {
 
 let cachedAdmin: SupabaseClient | null = null;
 
+export function isSupabaseAdminConfigured(): boolean {
+  const { url, serviceRoleKey } = getServerSupabaseConfig();
+  return Boolean(url && serviceRoleKey);
+}
+
 export function getSupabaseAdminClient(): SupabaseClient | null {
   const { url, serviceRoleKey } = getServerSupabaseConfig();
   if (!url || !serviceRoleKey) return null;
@@ -129,6 +134,12 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
     checkSupabaseAuthStatus(url, anonKey),
   ]);
   const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const adminSupportConfigured = Boolean(
+    process.env.ADMIN_EMAILS?.trim() || process.env.ADMIN_SUPPORT_PASSCODE?.trim()
+  );
+  const localPersistenceEnabled =
+    process.env.LOCAL_PERSISTENCE !== 'false' &&
+    Boolean(process.env.DATA_DIR?.trim() || process.env.NODE_ENV === 'production');
 
   return {
     geminiConfigured: geminiReady,
@@ -138,6 +149,8 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
     supabaseAuthReachable: authStatus.reachable,
     googleAuthEnabled: authStatus.googleEnabled,
     supabaseSchemaReady: schemaStatus.ready,
+    adminSupportConfigured,
+    localPersistenceEnabled,
     missingTables: schemaStatus.missingTables,
     schemaError: schemaStatus.error,
     viteHmrMode: 'http-server-same-origin',

@@ -1,30 +1,47 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bell,
+  BellRing,
   Check,
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   Globe,
   Loader2,
+  Lock,
   MessageSquare,
   Plus,
+  Printer,
   QrCode,
+  RefreshCw,
   Settings,
+  Shield,
   ShoppingBag,
   Sparkles,
   Store,
   Trash2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import type {
   BusinessCardRecord,
   BusinessWorkspaceSnapshot,
   LanguageCode,
+  SupportTicketItem,
   SystemDiagnostics,
 } from '../../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
+import { downloadBusinessCardPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
+import {
+  getBrowserNotificationPermission,
+  isReminderSoundMuted,
+  playReminderChime,
+  requestNotificationPermission,
+  setReminderSoundMuted,
+} from '../../utils/notifications.ts';
 
 interface CardStorefrontOpsViewProps {
   mode: 'business_card' | 'storefront' | 'reminders' | 'feedback' | 'profile' | 'settings';
@@ -73,13 +90,34 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [remDate, setRemDate] = useState(new Date().toISOString().slice(0, 10));
   const [remTime, setRemTime] = useState('10:00');
   const [remFilter, setRemFilter] = useState<'pending' | 'completed'>('pending');
+  const [soundMuted, setSoundMuted] = useState<boolean>(() => isReminderSoundMuted());
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
+    getBrowserNotificationPermission()
+  );
 
   // Feedback & Issue states
   const [fbTitle, setFbTitle] = useState('');
+  const [fbCategory, setFbCategory] = useState('General');
+  const [fbPriority, setFbPriority] = useState<'low' | 'medium' | 'high'>('medium');
   const [fbDesc, setFbDesc] = useState('');
   const [issTitle, setIssTitle] = useState('');
+  const [issCategory, setIssCategory] = useState('Bug / Defect');
   const [issSeverity, setIssSeverity] = useState<'low' | 'medium' | 'high'>('medium');
   const [issDesc, setIssDesc] = useState('');
+
+  // Support Admin Inbox states (token held strictly in React state memory, never localStorage)
+  const [showAdminInbox, setShowAdminInbox] = useState(false);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminPasscode, setAdminPasscode] = useState('');
+  const [adminActor, setAdminActor] = useState<string | null>(null);
+  const [adminTickets, setAdminTickets] = useState<SupportTicketItem[]>([]);
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminStatusFilter, setAdminStatusFilter] = useState('all');
+  const [adminKindFilter, setAdminKindFilter] = useState('all');
+  const [adminSearch, setAdminSearch] = useState('');
+  const [adminEdits, setAdminEdits] = useState<
+    Record<string, { status: string; priority: string; adminResponse: string; internalNote: string }>
+  >({});
 
   // Business Profile states
   const [profName, setProfName] = useState(snapshot.business.name);
@@ -238,16 +276,26 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     setBusy(true);
     setError(null);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>('/api/feedback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({ title: fbTitle.trim(), description: fbDesc.trim() }),
-      });
+      const json = await apiFetchJson<{ referenceCode?: string; snapshot?: BusinessWorkspaceSnapshot }>(
+        '/api/feedback',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...apiHeaders },
+          body: JSON.stringify({
+            title: fbTitle.trim(),
+            description: fbDesc.trim(),
+            category: fbCategory,
+            priority: fbPriority,
+          }),
+        }
+      );
       if (!json.snapshot) throw new Error('Submission failed.');
       onSnapshotUpdate(json.snapshot);
       setFbTitle('');
       setFbDesc('');
-      setStatusMsg('Feature feedback submitted.');
+      setStatusMsg(
+        `Feedback submitted and stored in Support Inbox.${json.referenceCode ? ` Reference: ${json.referenceCode}` : ''}`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to submit feedback.');
     } finally {
@@ -261,20 +309,107 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     setBusy(true);
     setError(null);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>('/api/issues', {
+      const json = await apiFetchJson<{ referenceCode?: string; snapshot?: BusinessWorkspaceSnapshot }>('/api/issues', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({ title: issTitle.trim(), severity: issSeverity, description: issDesc.trim() }),
+        body: JSON.stringify({
+          title: issTitle.trim(),
+          severity: issSeverity,
+          category: issCategory,
+          description: issDesc.trim(),
+        }),
       });
       if (!json.snapshot) throw new Error('Issue submission failed.');
       onSnapshotUpdate(json.snapshot);
       setIssTitle('');
       setIssDesc('');
-      setStatusMsg('Issue report submitted.');
+      setStatusMsg(
+        `Issue report submitted.${json.referenceCode ? ` Ticket Reference: ${json.referenceCode}` : ''}`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to submit issue.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const fetchAdminInbox = async (tokenOverride?: string | null) => {
+    setAdminLoading(true);
+    setError(null);
+    try {
+      const activeTok = tokenOverride !== undefined ? tokenOverride : adminToken;
+      const headers: Record<string, string> = { ...apiHeaders };
+      if (activeTok) headers['X-Admin-Token'] = activeTok;
+
+      const params = new URLSearchParams();
+      if (adminStatusFilter !== 'all') params.set('status', adminStatusFilter);
+      if (adminKindFilter !== 'all') params.set('kind', adminKindFilter);
+      if (adminSearch.trim()) params.set('search', adminSearch.trim());
+
+      const json = await apiFetchJson<{ tickets: SupportTicketItem[]; adminActor: string }>(
+        `/api/admin/support?${params.toString()}`,
+        { headers }
+      );
+      setAdminTickets(json.tickets || []);
+      setAdminActor(json.adminActor || 'Admin');
+      const nextEdits: Record<string, { status: string; priority: string; adminResponse: string; internalNote: string }> = {};
+      for (const tk of json.tickets || []) {
+        nextEdits[`${tk.kind}:${tk.id}`] = {
+          status: tk.status,
+          priority: tk.priority,
+          adminResponse: tk.adminResponse || '',
+          internalNote: tk.internalNote || '',
+        };
+      }
+      setAdminEdits(nextEdits);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load Support Admin Inbox.');
+    } finally {
+      setAdminLoading(false);
+    }
+  };
+
+  const handleAdminUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminPasscode.trim()) return;
+    setAdminLoading(true);
+    setError(null);
+    try {
+      const json = await apiFetchJson<{ adminToken: string }>('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: adminPasscode.trim() }),
+      });
+      setAdminToken(json.adminToken);
+      setAdminPasscode('');
+      await fetchAdminInbox(json.adminToken);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid admin passcode.');
+    } finally {
+      setAdminLoading(false);
+    }
+  };
+
+  const handleAdminSaveTicket = async (tk: SupportTicketItem) => {
+    const key = `${tk.kind}:${tk.id}`;
+    const draft = adminEdits[key];
+    if (!draft) return;
+    setAdminLoading(true);
+    setError(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json', ...apiHeaders };
+      if (adminToken) headers['X-Admin-Token'] = adminToken;
+      await apiFetchJson(`/api/admin/support/${tk.kind}/${tk.id}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(draft),
+      });
+      setStatusMsg(`Updated ticket ${tk.referenceCode}.`);
+      await fetchAdminInbox();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update ticket.');
+    } finally {
+      setAdminLoading(false);
     }
   };
 
@@ -440,7 +575,10 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
           {/* Live 3D Card + Scannable QR Preview */}
           <div className="lg:col-span-5 space-y-4">
-            <div className={`rounded-3xl p-6 border shadow-xl space-y-5 ${cardBg}`}>
+            <div
+              id="vv-card-print"
+              className={`rounded-3xl p-6 border shadow-xl space-y-5 ${cardBg}`}
+            >
               <div className="space-y-1">
                 <div className="text-xs font-semibold uppercase tracking-wider opacity-80">
                   {snapshot.business.businessType}
@@ -464,8 +602,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               </div>
             </div>
 
-            <div className="vv-surface-3d rounded-2xl p-4 space-y-3 text-xs">
-              <div className="font-semibold text-[#291D14]">Shareable Storefront Link</div>
+            <div className="no-print vv-surface-3d rounded-2xl p-4 space-y-3 text-xs">
+              <div className="font-semibold text-[#291D14]">Share, Print &amp; Export Card</div>
               <div className="font-mono text-[11px] vv-surface-butter px-3 py-2 rounded-lg truncate text-[#4A2511]">
                 {publicStoreUrl}
               </div>
@@ -477,15 +615,45 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     setCopiedLink(true);
                     setTimeout(() => setCopiedLink(false), 2000);
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-100 text-amber-950 font-semibold rounded-xl"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-amber-100 text-amber-950 font-semibold rounded-xl"
                 >
                   {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                   <span>{copiedLink ? 'Copied' : 'Copy Link'}</span>
                 </button>
                 <button
                   type="button"
+                  onClick={() => printTargetOnly('vv-card-print')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70"
+                >
+                  <Printer className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Print Card</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadBusinessCardPdf(
+                      snapshot.business,
+                      {
+                        ...snapshot.businessCard,
+                        templateId,
+                        tagline: tagline.trim(),
+                        description: description.trim(),
+                        openingHours: openingHours.trim(),
+                        address: cardAddress.trim(),
+                        contactNumber: cardContact.trim(),
+                      },
+                      qrUrl
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70"
+                >
+                  <Download className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Save PDF</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => onOpenPublicStore(storeSlug)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 vv-amber-glow text-white font-semibold rounded-xl"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] vv-amber-glow text-white font-semibold rounded-xl"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Open Live Storefront</span>
@@ -499,7 +667,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   }
 
   if (mode === 'storefront') {
-    const activeItems = snapshot.products.filter((p) => p.isActive);
+    const activeItems = snapshot.products.filter((p) => p.isActive && p.showInStorefront !== false);
+    const inStockCount = activeItems.filter((p) => p.availableStock > 0).length;
     return (
       <div className="space-y-6">
         <div className="vv-surface-3d rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
@@ -508,7 +677,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
             <div>
               <h2 className="text-lg font-bold text-stone-900">{t.nav.storefront}</h2>
               <p className="text-xs text-stone-500">
-                Status: {snapshot.businessCard.isPublished ? 'Published Publicly' : 'Draft (Hidden)'} · Slug: {storeSlug}
+                Status: {snapshot.businessCard.isPublished ? 'Published Publicly' : 'Draft (Hidden)'} · Slug: {storeSlug} ·{' '}
+                {inStockCount} in stock
               </p>
             </div>
           </div>
@@ -518,7 +688,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 type="button"
                 disabled={busy}
                 onClick={() => handleSaveCard(undefined, true)}
-                className="px-4 py-2 text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl"
+                className="px-4 py-2 min-h-[40px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl"
               >
                 Publish Storefront Now
               </button>
@@ -526,7 +696,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
             <button
               type="button"
               onClick={() => onOpenPublicStore(storeSlug)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
             >
               <ExternalLink className="w-3.5 h-3.5" />
               <span>Preview Customer Storefront</span>
@@ -536,21 +706,24 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
         <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
           <h3 className="text-base font-bold text-stone-900">
-            Catalogue Items Listed on Storefront ({activeItems.length})
+            Catalogue Items Listed for Storefront ({activeItems.length})
           </h3>
           {activeItems.length === 0 ? (
             <p className="text-sm text-stone-500 py-6">{t.empty.noProducts}</p>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {activeItems.map((p) => (
-                <div key={p.id} className="p-4 bg-[#FFFDF5] border border-amber-300/75 rounded-xl flex justify-between items-center">
-                  <div>
-                    <div className="font-semibold text-sm text-[#291D14]">{p.name}</div>
+                <div key={p.id} className="p-4 bg-[#FFFDF5] border border-amber-300/75 rounded-xl flex justify-between items-center gap-3">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-sm text-[#291D14] truncate">{p.name}</div>
                     <div className="text-xs text-[#6E4E37]">
-                      {p.category} · {p.availableStock > 0 ? 'In Stock' : 'Out of Stock'}
+                      {p.category} ·{' '}
+                      {p.availableStock > 0
+                        ? `In Stock (${p.availableStock} ${p.unit})`
+                        : 'Out of Stock (Hidden from customers)'}
                     </div>
                   </div>
-                  <div className="text-right font-mono font-bold text-orange-700 text-sm tabular-nums">
+                  <div className="text-right font-mono font-bold text-orange-700 text-sm tabular-nums shrink-0">
                     ₹{p.sellingPrice}/{p.unit}
                   </div>
                 </div>
@@ -569,6 +742,72 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     return (
       <div className="space-y-6">
         {error && <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>}
+        {statusMsg && (
+          <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+        )}
+
+        {/* Alert Sound & Notification Controls */}
+        <div className="vv-surface-3d rounded-2xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <BellRing className="w-4 h-4 text-orange-600" />
+              <div>
+                <div className="text-sm font-bold text-[#291D14]">Alert Sound &amp; Browser Notifications</div>
+                <div className="text-[11px] text-[#6E4E37]">
+                  Browser permission: <strong className="uppercase">{notifPerm}</strong> · Alerts trigger automatically when due reminders are open.
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const played = await playReminderChime(true);
+                  setStatusMsg(played ? 'Played reminder chime.' : 'Audio playback was blocked by browser autoplay policy.');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                <span>Test Sound</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !soundMuted;
+                  setSoundMuted(next);
+                  setReminderSoundMuted(next);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+              >
+                {soundMuted ? <VolumeX className="w-3.5 h-3.5 text-red-600" /> : <Volume2 className="w-3.5 h-3.5 text-orange-600" />}
+                <span>{soundMuted ? 'Sound Muted' : 'Sound On'}</span>
+              </button>
+              {notifPerm !== 'granted' && notifPerm !== 'unsupported' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const perm = await requestNotificationPermission();
+                    setNotifPerm(perm);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                >
+                  <Bell className="w-3.5 h-3.5" />
+                  <span>Enable Browser Alerts</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {notifPerm === 'denied' && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-[11px] text-red-800">
+              Browser notifications are currently blocked. Tap the lock icon next to the address bar → Site Settings → set Notifications to <strong>Allow</strong>, then refresh.
+            </div>
+          )}
+          <div className="text-[11px] text-[#6E4E37]">
+            Note: In-tab alerts, sound chimes, and Service Worker notifications trigger while VyapaarVoice is open. Closed-browser background Web Push requires a dedicated VAPID push server.
+          </div>
+        </div>
+
         <form onSubmit={handleCreateReminder} className="vv-surface-3d rounded-2xl p-6 space-y-4">
           <div className="flex items-center gap-2 border-b border-amber-200/60 pb-3">
             <Bell className="w-5 h-5 text-orange-600" />
@@ -610,7 +849,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
             <button
               type="submit"
               disabled={busy}
-              className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Add Reminder</span>
@@ -619,7 +858,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
         </form>
 
         <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-base font-bold text-[#291D14]">Your Reminders</h3>
             <div className="inline-flex p-1 bg-amber-100/80 rounded-xl text-xs">
               <button
@@ -649,7 +888,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleToggleReminder(r.id)}
-                      className={`w-5 h-5 rounded-md border flex items-center justify-center ${
+                      className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 ${
                         r.isCompleted ? 'bg-orange-600 border-orange-600 text-white' : 'border-stone-300'
                       }`}
                     >
@@ -667,7 +906,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => handleDeleteReminder(r.id)}
-                    className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg"
+                    className="p-2 text-red-600 hover:bg-red-50 rounded-lg"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -701,6 +940,29 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               placeholder="Feature title"
               className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
             />
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={fbCategory}
+                onChange={(e) => setFbCategory(e.target.value)}
+                className="px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+              >
+                <option value="General">General</option>
+                <option value="Billing & GST">Billing &amp; GST</option>
+                <option value="Voice & AI">Voice &amp; AI</option>
+                <option value="Inventory">Inventory</option>
+                <option value="Udhaar & Payments">Udhaar &amp; Payments</option>
+                <option value="Storefront & QR">Storefront &amp; QR</option>
+              </select>
+              <select
+                value={fbPriority}
+                onChange={(e) => setFbPriority(e.target.value as 'low' | 'medium' | 'high')}
+                className="px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+              >
+                <option value="low">Low Priority</option>
+                <option value="medium">Medium Priority</option>
+                <option value="high">High Priority</option>
+              </select>
+            </div>
             <textarea
               rows={3}
               required
@@ -709,7 +971,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               placeholder="Describe how this would help your business..."
               className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
             />
-            <button type="submit" disabled={busy} className="px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl">
+            <button type="submit" disabled={busy} className="px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl">
               Submit Feedback
             </button>
           </form>
@@ -719,15 +981,26 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <MessageSquare className="w-4 h-4 text-orange-600" />
               <h3 className="text-base font-bold text-[#291D14]">Report Bug / Support Issue</h3>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <input
                 type="text"
                 required
                 value={issTitle}
                 onChange={(e) => setIssTitle(e.target.value)}
                 placeholder="Issue summary"
-                className="flex-1 px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+                className="flex-1 min-w-[160px] px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
               />
+              <select
+                value={issCategory}
+                onChange={(e) => setIssCategory(e.target.value)}
+                className="px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+              >
+                <option value="Bug / Defect">Bug / Defect</option>
+                <option value="Login & OAuth">Login &amp; OAuth</option>
+                <option value="Voice Mic">Voice Mic</option>
+                <option value="Print / PDF">Print / PDF</option>
+                <option value="Billing Support">Billing Support</option>
+              </select>
               <select
                 value={issSeverity}
                 onChange={(e) => setIssSeverity(e.target.value as 'low' | 'medium' | 'high')}
@@ -746,7 +1019,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               placeholder="Steps to reproduce or what went wrong..."
               className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
             />
-            <button type="submit" disabled={busy} className="px-4 py-2 text-xs font-semibold bg-[#7C2D12] hover:bg-[#5E210C] text-[#FFF8EB] rounded-xl">
+            <button type="submit" disabled={busy} className="px-4 py-2 min-h-[40px] text-xs font-semibold bg-[#7C2D12] hover:bg-[#5E210C] text-[#FFF8EB] rounded-xl">
               Report Issue
             </button>
           </form>
@@ -754,32 +1027,270 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
         <div className="vv-surface-3d rounded-2xl p-6 space-y-3">
           <h3 className="text-base font-bold text-[#291D14]">
-            Submitted Feedback &amp; Issues ({snapshot.feedbackRequests.length + snapshot.issueReports.length})
+            Your Support Tickets &amp; Feedback ({snapshot.feedbackRequests.length + snapshot.issueReports.length})
           </h3>
           {snapshot.feedbackRequests.length === 0 && snapshot.issueReports.length === 0 ? (
             <p className="text-xs text-[#6E4E37]">No feedback or support tickets submitted yet.</p>
           ) : (
-            <div className="space-y-2 text-xs">
+            <div className="space-y-2.5 text-xs">
               {snapshot.feedbackRequests.map((f) => (
-                <div key={f.id} className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex justify-between gap-3">
-                  <div>
-                    <div className="font-semibold text-[#291D14]">[Feedback] {f.title}</div>
-                    <div className="text-[#6E4E37] mt-0.5">{f.description}</div>
+                <div key={f.id} className="p-3.5 bg-[#FFFDF5] border border-amber-200/80 rounded-xl space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-[#291D14]">
+                      {f.referenceCode && (
+                        <span className="font-mono text-[11px] bg-amber-100 text-amber-950 px-1.5 py-0.5 rounded mr-2">
+                          {f.referenceCode}
+                        </span>
+                      )}
+                      [Feedback{f.category ? ` · ${f.category}` : ''}] {f.title}
+                    </div>
+                    <span className="font-semibold text-orange-700 uppercase text-[11px]">{f.status}</span>
                   </div>
-                  <span className="font-semibold text-orange-700 shrink-0">{f.status}</span>
+                  <div className="text-[#6E4E37]">{f.description}</div>
+                  {f.adminResponse && (
+                    <div className="mt-1.5 p-2.5 bg-amber-50 border border-amber-300/70 rounded-lg text-[#291D14]">
+                      <span className="font-bold text-[#9A3412]">Support Reply: </span>
+                      {f.adminResponse}
+                    </div>
+                  )}
                 </div>
               ))}
               {snapshot.issueReports.map((i) => (
-                <div key={i.id} className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex justify-between gap-3">
-                  <div>
+                <div key={i.id} className="p-3.5 bg-[#FFFDF5] border border-amber-200/80 rounded-xl space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-semibold text-[#291D14]">
+                      {i.referenceCode && (
+                        <span className="font-mono text-[11px] bg-amber-100 text-amber-950 px-1.5 py-0.5 rounded mr-2">
+                          {i.referenceCode}
+                        </span>
+                      )}
                       [Issue · {i.severity}] {i.title}
                     </div>
-                    <div className="text-[#6E4E37] mt-0.5">{i.description}</div>
+                    <span className="font-semibold text-orange-700 uppercase text-[11px]">{i.status}</span>
                   </div>
-                  <span className="font-semibold text-orange-700 shrink-0">{i.status}</span>
+                  <div className="text-[#6E4E37]">{i.description}</div>
+                  {i.adminResponse && (
+                    <div className="mt-1.5 p-2.5 bg-amber-50 border border-amber-300/70 rounded-lg text-[#291D14]">
+                      <span className="font-bold text-[#9A3412]">Support Reply: </span>
+                      {i.adminResponse}
+                    </div>
+                  )}
                 </div>
               ))}
+            </div>
+          )}
+        </div>
+
+        {/* Authenticated Admin Support Inbox */}
+        <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Shield className="w-4 h-4 text-orange-600" />
+              <div>
+                <h3 className="text-base font-bold text-[#291D14]">Support Admin Inbox (Staff Review)</h3>
+                <p className="text-[11px] text-[#6E4E37]">
+                  Protected by server-side admin verification (<code>ADMIN_EMAILS</code> or <code>ADMIN_SUPPORT_PASSCODE</code>).
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !showAdminInbox;
+                setShowAdminInbox(next);
+                if (next && adminToken) {
+                  void fetchAdminInbox();
+                }
+              }}
+              className="px-3.5 py-2 min-h-[38px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
+            >
+              {showAdminInbox ? 'Hide Admin Inbox' : 'Open Admin Inbox'}
+            </button>
+          </div>
+
+          {showAdminInbox && (
+            <div className="space-y-4 pt-2 border-t border-amber-200/70">
+              {!diagnostics?.adminSupportConfigured ? (
+                <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950">
+                  Admin Support Inbox is locked because neither <code>ADMIN_EMAILS</code> nor{' '}
+                  <code>ADMIN_SUPPORT_PASSCODE</code> is configured in server environment variables.
+                </div>
+              ) : !adminActor ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={adminLoading}
+                      onClick={() => void fetchAdminInbox(null)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+                    >
+                      <Shield className="w-3.5 h-3.5 text-orange-600" />
+                      <span>Verify Signed-In Admin Email</span>
+                    </button>
+                    <span className="text-[11px] text-[#6E4E37]">or enter staff passcode:</span>
+                  </div>
+                  <form onSubmit={handleAdminUnlock} className="flex flex-wrap gap-2 max-w-md">
+                    <input
+                      type="password"
+                      value={adminPasscode}
+                      onChange={(e) => setAdminPasscode(e.target.value)}
+                      placeholder="ADMIN_SUPPORT_PASSCODE"
+                      className="flex-1 min-w-[180px] px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+                    />
+                    <button
+                      type="submit"
+                      disabled={adminLoading || !adminPasscode.trim()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Unlock Inbox</span>
+                    </button>
+                  </form>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-[#9A3412]">Authenticated Admin: {adminActor}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={adminKindFilter}
+                        onChange={(e) => setAdminKindFilter(e.target.value)}
+                        className="px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg text-xs"
+                      >
+                        <option value="all">All Types</option>
+                        <option value="feedback">Feedback</option>
+                        <option value="issue">Issues</option>
+                      </select>
+                      <select
+                        value={adminStatusFilter}
+                        onChange={(e) => setAdminStatusFilter(e.target.value)}
+                        className="px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg text-xs"
+                      >
+                        <option value="all">All Statuses</option>
+                        <option value="submitted">Submitted</option>
+                        <option value="open">Open</option>
+                        <option value="in_progress">In Progress</option>
+                        <option value="resolved">Resolved</option>
+                        <option value="closed">Closed</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={adminSearch}
+                        onChange={(e) => setAdminSearch(e.target.value)}
+                        placeholder="Search ref or business..."
+                        className="px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void fetchAdminInbox()}
+                        disabled={adminLoading}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-100 text-amber-950 font-semibold rounded-lg"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${adminLoading ? 'animate-spin' : ''}`} />
+                        <span>Refresh</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {adminTickets.length === 0 ? (
+                    <p className="text-xs text-[#6E4E37] py-4">No support tickets match your current filter.</p>
+                  ) : (
+                    <div className="space-y-3 text-xs">
+                      {adminTickets.map((tk) => {
+                        const key = `${tk.kind}:${tk.id}`;
+                        const draft = adminEdits[key] || {
+                          status: tk.status,
+                          priority: tk.priority,
+                          adminResponse: tk.adminResponse || '',
+                          internalNote: tk.internalNote || '',
+                        };
+                        return (
+                          <div key={key} className="p-4 bg-[#FFFDF5] border border-amber-300/80 rounded-xl space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="font-bold text-[#291D14]">
+                                <span className="font-mono text-[11px] bg-amber-100 px-1.5 py-0.5 rounded mr-2">
+                                  {tk.referenceCode}
+                                </span>
+                                [{tk.kind.toUpperCase()} · {tk.category}] {tk.title}
+                              </div>
+                              <div className="text-[11px] text-[#6E4E37]">
+                                {tk.businessName || tk.businessId} {tk.userEmail ? `· ${tk.userEmail}` : ''}
+                              </div>
+                            </div>
+                            <p className="text-[#4A321F]">{tk.description}</p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1">
+                              <select
+                                value={draft.status}
+                                onChange={(e) =>
+                                  setAdminEdits((prev) => ({
+                                    ...prev,
+                                    [key]: { ...draft, status: e.target.value },
+                                  }))
+                                }
+                                className="px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg"
+                              >
+                                <option value="submitted">Submitted</option>
+                                <option value="open">Open</option>
+                                <option value="in_progress">In Progress</option>
+                                <option value="resolved">Resolved</option>
+                                <option value="closed">Closed</option>
+                              </select>
+                              <select
+                                value={draft.priority}
+                                onChange={(e) =>
+                                  setAdminEdits((prev) => ({
+                                    ...prev,
+                                    [key]: { ...draft, priority: e.target.value },
+                                  }))
+                                }
+                                className="px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg"
+                              >
+                                <option value="low">Low</option>
+                                <option value="medium">Medium</option>
+                                <option value="high">High</option>
+                              </select>
+                              <input
+                                type="text"
+                                value={draft.adminResponse}
+                                onChange={(e) =>
+                                  setAdminEdits((prev) => ({
+                                    ...prev,
+                                    [key]: { ...draft, adminResponse: e.target.value },
+                                  }))
+                                }
+                                placeholder="Public response to shop owner..."
+                                className="lg:col-span-2 px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="text"
+                                value={draft.internalNote}
+                                onChange={(e) =>
+                                  setAdminEdits((prev) => ({
+                                    ...prev,
+                                    [key]: { ...draft, internalNote: e.target.value },
+                                  }))
+                                }
+                                placeholder="Internal staff note (hidden from shop owner)..."
+                                className="flex-1 min-w-[200px] px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg"
+                              />
+                              <button
+                                type="button"
+                                disabled={adminLoading}
+                                onClick={() => void handleAdminSaveTicket(tk)}
+                                className="px-3.5 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-lg"
+                              >
+                                Save Update
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

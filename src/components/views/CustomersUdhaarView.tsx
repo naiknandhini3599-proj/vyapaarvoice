@@ -449,7 +449,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                 <div className="p-3 bg-amber-50/70 rounded-xl border border-amber-200/60">
                   <div className="text-stone-500">Total Credit Given</div>
                   <div className="text-base font-bold font-mono text-stone-900 mt-0.5 tabular-nums">
