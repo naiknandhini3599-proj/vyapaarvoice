@@ -17,6 +17,7 @@ export function getSupabaseBrowserClient(): SupabaseClient | null {
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
+        flowType: 'pkce',
       },
     });
   }

@@ -1,0 +1,915 @@
+VYAPAARVOICE
+
+MASTER BACKEND REPAIR, VOICE AI INTEGRATION & FUNCTIONALITY COMPLETION PROMPT
+
+PROJECT IDENTITY
+
+Project Name: VyapaarVoice
+Tagline: Your Business. Your Voice. Your Growth.
+
+Project Category: Multilingual, Voice-First AI Business Management Platform for Indian Small Businesses.
+
+The project is already created. The existing frontend, design, layout, branding, landing page, navigation and visual components have been developed.
+
+IMPORTANT: THIS IS NOT A REQUEST TO REDESIGN OR REBUILD THE APPLICATION. THIS IS A REQUEST TO REPAIR AND COMPLETE ITS FUNCTIONAL BACKEND.
+
+---
+
+1. MOST IMPORTANT INSTRUCTION: PRESERVE THE EXISTING FRONTEND
+
+Before making any changes, inspect the entire existing project.
+
+The current frontend and design must remain as they are.
+
+DO NOT:
+
+- Redesign the landing page.
+- Change the existing colour palette.
+- Replace existing components.
+- Remove existing features.
+- Change the sidebar or navigation structure unnecessarily.
+- Replace the current UI with a new dashboard.
+- Remove existing animations, icons, cards, layouts or visual effects.
+- Create a second disconnected application.
+- Replace working frontend components with temporary placeholders.
+- Change the existing branding.
+
+The existing warm orange, golden yellow, cream, peach and light-apricot visual identity must remain unchanged.
+
+Your responsibility is to connect the existing frontend to properly functioning backend services.
+
+You may make minimal frontend changes ONLY when necessary to connect, repair or improve an existing feature's functionality. Preserve its appearance and design.
+
+Before modifying anything:
+
+1. Inspect the complete folder structure.
+2. Inspect the existing frontend components.
+3. Inspect the backend architecture.
+4. Inspect all API endpoints.
+5. Inspect database integration.
+6. Inspect authentication.
+7. Inspect voice-related components.
+8. Inspect AI integrations.
+9. Inspect environment variables.
+10. Identify existing working and non-working functionality.
+
+Create a list of identified issues before fixing them.
+
+Do not blindly overwrite existing code.
+
+---
+
+2. PRIMARY OBJECTIVE: MAKE THE APPLICATION GENUINELY FUNCTIONAL
+
+The current application has several backend and integration problems.
+
+The goal is to make all existing features work with real data and actual backend operations.
+
+Every button, form, action, API call, database operation and AI feature must perform its intended task.
+
+There must be:
+
+- No fake success messages.
+- No dummy API responses presented as real results.
+- No hardcoded business statistics presented as actual records.
+- No non-functional buttons.
+- No simulated database saves.
+- No fake AI responses.
+- No silent transaction failures.
+- No swallowed exceptions.
+- No temporary mock implementation replacing required functionality.
+
+Demo Mode can remain available, but it must be clearly identified as Demo Mode and must not be confused with persistent authenticated business data.
+
+---
+
+3. HIGHEST PRIORITY: COMPLETE VOICE-TO-TEXT FUNCTIONALITY
+
+This is one of the most important features of VyapaarVoice.
+
+VyapaarVoice is intended to be a voice-first business management platform.
+
+The microphone must actually work.
+
+When a user clicks the microphone and speaks, the application must capture the user's real voice and convert it into visible text automatically.
+
+For example:
+
+User speaks:
+
+"Aaj 2500 rupaye ki sales hui."
+
+Expected transcription:
+
+"Aaj 2500 rupaye ki sales hui."
+
+The text should automatically appear in the voice input area.
+
+The user should not have to manually type the sentence after speaking.
+
+3.1 Microphone functionality
+
+Implement and verify:
+
+- Microphone permission request.
+- Microphone permission status.
+- Real microphone audio capture.
+- Start recording.
+- Stop recording.
+- Recording duration.
+- Recording status indicator.
+- Audio processing.
+- Speech-to-text transcription.
+- Transcription preview.
+- Retry recording.
+- Clear transcription.
+- Manual text editing.
+- Error handling.
+- Microphone unavailable handling.
+- Browser compatibility handling.
+
+When the user clicks the microphone:
+
+1. Request microphone permission if necessary.
+2. Start actual audio capture.
+3. Show a recording indicator.
+4. Capture the user's speech.
+5. Send audio to the configured speech recognition service.
+6. Receive the actual transcription.
+7. Display the transcription automatically.
+8. Allow the user to edit the transcription.
+9. Send the reviewed text to the AI transaction parser.
+
+Do not merely activate a visual animation when the microphone is clicked.
+
+The microphone must capture real audio.
+
+3.2 Speech recognition must work in all seven languages
+
+VyapaarVoice must support:
+
+1. Hindi
+2. Marathi
+3. Gujarati
+4. English
+5. Kannada
+6. Telugu
+7. Tamil
+
+Implement language selection and appropriate language detection.
+
+The system must understand business-related speech in these languages.
+
+Examples:
+
+Hindi:
+"Aaj 2000 rupaye ki sales hui."
+
+Marathi:
+"Aaj 2000 rupayanchi vikri zali."
+
+Gujarati:
+"Aaje 2000 rupiyani vechan thayu."
+
+English:
+"Today's sales were 2000 rupees."
+
+Kannada:
+"Indu 2000 rupayi maarata aayitu."
+
+Telugu:
+"Ivala 2000 rupayala ammakalu jarigayi."
+
+Tamil:
+"Inru 2000 roobai virpanai aanathu."
+
+These are sample test inputs. Validate actual language recognition rather than assuming that selecting a language guarantees support.
+
+IMPORTANT:
+Browser SpeechRecognition may not reliably support every language or browser.
+
+If the existing browser-based implementation cannot provide reliable seven-language recognition, integrate a proper speech-to-text API or model.
+
+Evaluate suitable services such as:
+
+- Google Cloud Speech-to-Text.
+- Gemini audio understanding, where supported.
+- OpenAI speech-to-text models.
+- Whisper-compatible speech recognition services.
+- Other technically suitable multilingual speech recognition APIs.
+
+Do not integrate several services unnecessarily.
+
+Select the most suitable reliable architecture and explain why.
+
+If a required service needs an API key, request the exact provider, model and credentials configuration required from the project owner.
+
+Do not invent API keys.
+
+Do not pretend an integration works when the service is not configured.
+
+3.3 AI audio understanding
+
+After speech-to-text conversion, the application must understand the business meaning.
+
+Example:
+
+Spoken sentence:
+
+"Aaj 2500 ki sale hui aur Ramesh ne 500 rupaye udhaar liye."
+
+Expected extracted information:
+
+{
+"transaction_type": "sale",
+"total_amount": 2500,
+"customer_name": "Ramesh",
+"credit_amount": 500,
+"payment_status": "partially_credit",
+"currency": "INR"
+}
+
+This is an illustrative example. The actual parser must validate the complete transaction and determine whether the amounts are consistent.
+
+It must not assume that every spoken number represents a sale.
+
+It must distinguish:
+
+- Sales.
+- Expenses.
+- Credit given.
+- Customer payments.
+- Payment received.
+- Sales returns.
+- Inventory changes.
+- Reminders.
+- General business questions.
+
+If information is missing or ambiguous, ask a clarification question.
+
+Never invent missing amounts, customer names, product names or payment details.
+
+3.4 Voice transaction confirmation
+
+Implement the following complete workflow:
+
+RECORD VOICE
+↓
+CAPTURE AUDIO
+↓
+SPEECH-TO-TEXT
+↓
+DISPLAY TRANSCRIPTION
+↓
+AI UNDERSTANDING
+↓
+EXTRACT TRANSACTION DETAILS
+↓
+SHOW EDITABLE PREVIEW
+↓
+USER CONFIRMATION
+↓
+BACKEND VALIDATION
+↓
+DATABASE SAVE
+↓
+UPDATE BUSINESS RECORDS
+↓
+SUCCESS CONFIRMATION
+
+The system must never save an ambiguous financial transaction without user confirmation.
+
+After a successful save, show the actual result.
+
+If saving fails, display the real error and preserve the user's draft.
+
+---
+
+4. VOICE RESPONSE AND TEXT-TO-SPEECH
+
+The assistant should be able to respond using voice where supported.
+
+For example:
+
+User:
+"Aaj kitni sales hui?"
+
+Assistant:
+"Aaj aapki total sales 4500 rupaye hui."
+
+Implement:
+
+- Text-to-speech.
+- Correct language selection.
+- Suitable voice output.
+- Playback controls.
+- Stop speaking.
+- Error handling.
+- Browser speech synthesis fallback where appropriate.
+
+Do not claim that all seven languages have working voice output until each one has been tested.
+
+Speech recognition and speech generation are separate capabilities. Verify both independently.
+
+---
+
+5. GEMINI AI INTEGRATION AND AI BUSINESS CO-PILOT
+
+The previous project had the following error:
+
+GEMINI_API_KEY is not configured.
+
+The project must have a proper Gemini integration.
+
+Inspect the existing server/gemini.ts implementation.
+
+Check:
+
+- API key configuration.
+- Model availability.
+- API request format.
+- Supported audio formats.
+- Token limits.
+- Request timeouts.
+- Retry handling.
+- Rate limits.
+- Quota errors.
+- Service availability.
+- Response parsing.
+- Model fallback.
+- Error reporting.
+
+The existing Gemini model configuration must not be assumed correct merely because the code compiles.
+
+Verify actual model availability and compatibility with the configured API.
+
+The AI Business Co-Pilot must use real business data from the authenticated business account.
+
+It should answer questions such as:
+
+- How much did I sell today?
+- What were my expenses this week?
+- Which products are selling the most?
+- Which customers have outstanding credit?
+- What is my estimated profit?
+- Which products need restocking?
+- How is my business performing?
+- What should I pay attention to today?
+
+The AI must retrieve the relevant database information before generating answers.
+
+It must never invent business statistics.
+
+If no records exist, explain that there is not enough business data.
+
+If the Gemini API is unavailable, display a meaningful error and keep manual business operations functional.
+
+---
+
+6. REPAIR THE EXISTING API AND BACKEND ARCHITECTURE
+
+Previously reported error:
+
+"Server returned an HTML page instead of JSON. HTTP 200 from API workspace."
+
+Previous investigation identified a possible Vite SPA fallback issue.
+
+A repair was reportedly implemented using preventApiHtmlFallback(), Express API handlers and /api/health diagnostics.
+
+Do not assume this repair is sufficient.
+
+Re-test the actual application.
+
+Check:
+
+- Express server startup.
+- Vite development server.
+- API route mounting.
+- API request destinations.
+- Proxy configuration.
+- Request methods.
+- Request headers.
+- Authentication middleware.
+- Response content types.
+- JSON parsing.
+- Error handling.
+- Production deployment routing.
+- Development workspace routing.
+
+Every API endpoint must return the correct response format.
+
+An API request must never silently return index.html as a successful JSON response.
+
+Implement consistent JSON error responses.
+
+Test:
+
+- Successful requests.
+- Unauthorized requests.
+- Invalid requests.
+- Missing routes.
+- Invalid JSON.
+- Server errors.
+- Database errors.
+- External API errors.
+
+A successful HTTP status alone does not prove that an operation succeeded.
+
+Validate response bodies and database changes.
+
+---
+
+7. SUPABASE DATABASE INTEGRATION
+
+The previous verification report identified:
+
+supabaseSchemaReady: false
+
+Error:
+
+Could not find the table 'public.profiles' in the schema cache.
+
+The project reported that these variables were configured:
+
+SUPABASE_URL
+SUPABASE_ANON_KEY
+SUPABASE_SERVICE_ROLE_KEY
+VITE_SUPABASE_*
+
+Do not assume that configured credentials mean the database is ready.
+
+Inspect the migration:
+
+supabase/migrations/001_initial_schema.sql
+
+Verify:
+
+- All required tables.
+- Table relationships.
+- Primary keys.
+- Foreign keys.
+- Required indexes.
+- Constraints.
+- RLS policies.
+- User ownership.
+- Business ownership.
+- Database permissions.
+- Migration compatibility.
+
+The previous report mentioned 17 tables. Inspect the actual migration and verify that all required modules are covered.
+
+If the migration has not been executed, explain that the owner must run it in:
+
+Supabase Dashboard → SQL Editor.
+
+Do not falsely report persistent database functionality as complete until the schema exists and actual database CRUD operations succeed.
+
+Do not delete existing database records or reset the database.
+
+Use safe migrations and preserve existing data.
+
+Multi-business security
+
+Implement strict multi-tenant isolation.
+
+A user must only access records belonging to their authorized business.
+
+Verify RLS policies for:
+
+- Profiles.
+- Businesses.
+- Customers.
+- Products.
+- Sales.
+- Expenses.
+- Payments.
+- Credit transactions.
+- Inventory.
+- Reminders.
+- Business cards.
+- Feedback.
+- Reports.
+- Audit records.
+
+Never expose the service-role key in browser code.
+
+---
+
+8. AUTHENTICATION AND GOOGLE LOGIN
+
+Verify the existing authentication system.
+
+Implement and test:
+
+- Email registration.
+- Email login.
+- Logout.
+- Password recovery.
+- Session persistence.
+- Protected routes.
+- User profile creation.
+- Business profile association.
+- Google OAuth login.
+
+Google login must use genuine OAuth integration, not a decorative button.
+
+Check Supabase redirect URLs and provider configuration.
+
+If Google OAuth credentials or Supabase provider settings are missing, request the exact required configuration.
+
+Do not ask the user to share passwords or private secret keys in chat.
+
+Use secure project settings.
+
+---
+
+9. COMPLETE FUNCTIONAL VERIFICATION OF ALL 25 MODULES
+
+Do not ignore any existing module.
+
+Inspect and test all 25 modules.
+
+1. Authentication and Registration.
+2. Business Profile.
+3. Multilingual Voice Assistant.
+4. Voice-Based Sales.
+5. Udhaar Management.
+6. Expense Management.
+7. Business Ledger and Spreadsheet.
+8. Profit and Loss.
+9. Inventory Management.
+10. Customer Management.
+11. Financial Reports.
+12. AI Business Co-Pilot.
+13. Smart Accounting Error Detector.
+14. Sales Returns and Profit Adjustment.
+15. Financial Audit Assistant.
+16. Smart Invoice Search.
+17. Custom Invoice and Payment Printing.
+18. Customer Feedback and Issue Tracker.
+19. AI Digital Business Card Builder.
+20. Mini Storefront.
+21. AI Daily Business Briefing.
+22. Business Health Score.
+23. Cash Flow Forecast.
+24. Intelligent Stock Demand Prediction.
+25. Voice-Based Reminder Assistant.
+
+For every module, verify:
+
+- Create.
+- Read.
+- Update.
+- Delete, where appropriate.
+- Search.
+- Filters.
+- Input validation.
+- API connectivity.
+- Database persistence.
+- Error handling.
+- Correct UI updates.
+- User/business isolation.
+
+A module is not complete just because its screen exists.
+
+---
+
+10. FINANCIAL AND ACCOUNTING INTEGRITY
+
+Financial calculations must be accurate.
+
+Use safe decimal arithmetic and appropriate database numeric types.
+
+Verify:
+
+- Sales totals.
+- Discounts.
+- Taxes where configured.
+- Sales returns.
+- Net sales.
+- Cost of goods sold.
+- Gross profit.
+- Operating expenses.
+- Net profit.
+- Customer credit balances.
+- Payments received.
+- Outstanding balances.
+- Inventory quantities.
+- Stock movements.
+- Cash and UPI transactions.
+
+Do not calculate actual profit from sales alone.
+
+If purchase cost is unavailable, clearly label profit as estimated or unavailable.
+
+Verify that:
+
+- Cancelling a sale reverses its financial effects correctly.
+- Returning a product restores appropriate stock.
+- Refunds are recorded correctly.
+- Udhaar transactions update customer balances.
+- Payments reduce outstanding balances.
+- Failed transactions do not partially modify records.
+- Duplicate requests do not create duplicate sales.
+
+Use database transactions where multiple related records must change together.
+
+Preserve an audit trail for important financial changes.
+
+Do not silently modify financial records during automatic error detection.
+
+---
+
+11. AI BUSINESS FEATURES MUST USE REAL DATA
+
+Verify the actual functionality of:
+
+- Generate AI Advice.
+- AI Business Co-Pilot.
+- Daily Business Briefing.
+- Business Health Score.
+- Cash Flow Forecast.
+- Intelligent Stock Demand Prediction.
+- Financial Audit Assistant.
+- Smart Accounting Error Detector.
+- AI Digital Business Card Builder.
+
+Each feature must:
+
+1. Retrieve the appropriate business records.
+2. Validate the input data.
+3. Perform the required calculation or AI analysis.
+4. Return structured results.
+5. Display understandable explanations.
+6. Handle missing data.
+7. Handle API failures.
+
+Forecasts and predictions must be identified as estimates, not guaranteed outcomes.
+
+The Generate AI Advice button must genuinely work.
+
+If an AI key is missing, explain which configuration is required.
+
+Do not display randomly generated advice.
+
+---
+
+12. ERROR HANDLING AND DEBUGGING
+
+Inspect the following previously reported issues:
+
+Gemini configuration error
+
+GEMINI_API_KEY is not configured.
+
+Check the actual environment variable name and backend configuration.
+
+Vite WebSocket error
+
+[vite] failed to connect to websocket
+WebSocket closed without opened.
+
+Inspect:
+
+- Vite host.
+- Port.
+- HMR configuration.
+- WebSocket protocol.
+- Development workspace proxy.
+- HTTPS/WSS configuration.
+- Server startup.
+- Browser console errors.
+
+Fix the actual cause. Do not merely hide the error.
+
+API HTML instead of JSON
+
+Inspect the actual API request and response.
+
+Identify whether the problem originates from:
+
+- Vite fallback.
+- Incorrect endpoint.
+- Missing Express route.
+- Workspace proxy.
+- Authentication redirect.
+- Server configuration.
+
+Do not introduce fake API responses to make the frontend appear functional.
+
+Supabase schema error
+
+Verify the actual database schema and migration status.
+
+Do not mark it complete until actual database operations succeed.
+
+---
+
+13. REQUEST MISSING MODELS, APIs AND CREDENTIALS FROM THE PROJECT OWNER
+
+IMPORTANT: I am willing to provide additional APIs, model names, credentials and service configurations when genuinely required.
+
+Do not silently skip an important feature because a key or model is missing.
+
+First inspect the existing architecture and determine exactly what is required.
+
+If an external service is necessary, provide a clear request containing:
+
+1. Feature requiring integration.
+2. Why the existing implementation is insufficient.
+3. Recommended provider.
+4. Exact model or service name.
+5. Required API or account configuration.
+6. Required environment variable names.
+7. Whether a paid account is necessary.
+8. Whether a free tier is available.
+9. Any browser, deployment or domain requirements.
+10. How the integration will be tested.
+
+Prioritize reliable, affordable and technically appropriate services.
+
+Do not request credentials that are already configured and working.
+
+Do not request unnecessary APIs.
+
+Do not request passwords, private tokens or secret keys in ordinary chat messages.
+
+Use Google AI Studio Secrets, secure environment variables or the appropriate provider dashboard.
+
+Provide an example such as:
+
+FEATURE: Multilingual Speech-to-Text
+
+PROVIDER: [Recommended provider]
+
+MODEL: [Exact model name]
+
+ENVIRONMENT VARIABLE: [Required variable]
+
+PURPOSE: Convert actual microphone audio into accurate text in seven supported languages.
+
+TEST: Speak a sentence in each language and verify the resulting transcription.
+
+If the exact model or API is uncertain, research and verify its current availability and capabilities before requesting it.
+
+If a credential is missing:
+
+- Continue repairing all independent backend functionality.
+- Do not stop the entire development process.
+- Clearly identify the blocked integration.
+- Request only the missing information.
+- Resume integration after configuration becomes available.
+
+---
+
+14. TEST THE ACTUAL MICROPHONE, NOT JUST THE CODE
+
+This requirement is critical.
+
+A successful TypeScript build does not prove that voice recognition works.
+
+A successful API response does not prove that the microphone works.
+Test actual microphone input in a supported browser environment.
+Verify:
+Permission request.
+Permission granted.
+Recording starts.
+Real audio is captured.
+Audio reaches the correct service.
+Speech is transcribed.
+Transcription appears automatically.
+The correct language is recognized.
+The AI parser understands the transaction.
+The user can edit the result.
+Confirmation works.
+The transaction is saved.
+The database contains the correct records.
+The dashboard reflects the saved transaction.
+If physical microphone testing is not possible in the current environment, state that clearly.
+Do not claim hardware testing was completed merely because the relevant code exists.
+15. AUTOMATED TESTING AND REAL END-TO-END TESTING
+Run all relevant tests.
+At minimum:
+TypeScript checks.
+Lint.
+Production build.
+Unit tests.
+API integration tests.
+Authentication tests.
+Database CRUD tests.
+Financial calculation tests.
+Voice parsing tests.
+Voice transaction confirmation tests.
+RLS isolation tests.
+Error handling tests.
+Create realistic test cases for:
+CASE 1: A user records a cash sale.
+CASE 2: A user records a credit sale.
+CASE 3: A user records an expense.
+CASE 4: A user receives payment from an existing credit customer.
+CASE 5: A user records a sales return.
+CASE 6: A user asks the AI assistant about today's sales.
+CASE 7: A user asks for an expense report.
+CASE 8: A user records a reminder through voice.
+CASE 9: Two customers have similar names.
+CASE 10: The speech recognition API is unavailable.
+CASE 11: The Gemini API returns a temporary 503 error.
+CASE 12: The database is unavailable.
+CASE 13: The user denies microphone permission.
+CASE 14: The user speaks in each of the seven supported languages.
+Verify actual database changes, not just successful UI messages.
+16. DEVELOPMENT RULES
+Follow these rules throughout the repair:
+Inspect before editing.
+Preserve existing working code.
+Fix root causes instead of hiding errors.
+Do not replace real functionality with mock data.
+Do not remove existing modules.
+Do not redesign the frontend.
+Do not claim completion without verification.
+Do not expose API secrets.
+Do not make destructive database changes.
+Do not introduce unnecessary dependencies.
+Do not disable important functionality to make errors disappear.
+Do not create duplicate or disconnected backend implementations.
+Keep existing routes and integrations compatible wherever possible.
+Use proper logging and meaningful error messages.
+Make sure the application can still run when optional AI services are unavailable.
+If a feature depends on an external API, provide a graceful unavailable state while preserving other functionality.
+17. REQUIRED FINAL DELIVERY REPORT
+When the repair work is complete, provide a detailed report.
+Use this format:
+A. Frontend Preservation
+Confirm whether the existing frontend was preserved.
+List any unavoidable UI changes and explain why.
+B. Backend Repairs
+List each identified root cause.
+Explain the actual repair.
+Identify modified files.
+C. Voice AI
+Microphone capture status.
+Speech-to-text status.
+Seven-language recognition status.
+AI transaction understanding status.
+Voice response status.
+Actual hardware testing status.
+D. AI Integration
+Configured provider.
+Exact model names.
+Successful tests.
+Missing credentials, if any.
+E. Database
+Supabase connection.
+Migration status.
+Schema status.
+RLS status.
+Actual persistent CRUD test results.
+F. API
+Endpoint status.
+JSON response validation.
+Error handling.
+Authentication tests.
+G. All 25 Modules
+Provide a table containing:
+Module name.
+Backend status.
+Database status.
+Functional test result.
+Remaining issues.
+Use only these statuses:
+PASS
+PARTIALLY WORKING
+BLOCKED
+NOT TESTED
+H. Remaining Requirements
+List exactly what is needed from the project owner.
+I. Final Run Instructions
+Explain how to start the backend, frontend and database-connected application.
+18. EXECUTION ORDER
+Follow this order:
+PHASE 1 — Inspect the existing project and identify root causes.
+PHASE 2 — Preserve the frontend and repair backend architecture.
+PHASE 3 — Repair API routing and WebSocket configuration.
+PHASE 4 — Verify Supabase configuration and database schema.
+PHASE 5 — Repair authentication and user/business isolation.
+PHASE 6 — Implement genuine microphone capture and speech-to-text.
+PHASE 7 — Integrate and test multilingual speech recognition.
+PHASE 8 — Repair Gemini and AI Business Co-Pilot.
+PHASE 9 — Repair all business modules and database operations.
+PHASE 10 — Verify accounting integrity.
+PHASE 11 — Run automated and end-to-end tests.
+PHASE 12 — Request any genuinely missing credentials or model configurations.
+PHASE 13 — Complete blocked integrations after the required configuration is supplied.
+PHASE 14 — Deliver the final verification report.
+Do not stop after producing a plan or modifying a few files.
+Actually perform the available repairs.
+If an external credential or permission is required, clearly identify that specific dependency and continue with all other independent work.
+FINAL INSTRUCTION
+I do not need a frontend redesign.
+I do not need another attractive but non-functional dashboard.
+I need the EXISTING VyapaarVoice application to work properly.
+The microphone must capture real speech. Speech must become text automatically. AI must understand business transactions. Backend APIs must process requests correctly. Supabase must persist real records. Financial calculations must remain accurate. Reports and AI advice must use actual business data.
+Every existing module must be tested.
+If a model, API, service, credential or configuration is genuinely required, ask me for its exact details instead of pretending that the feature works.
+Do not mark any feature as complete until it has been implemented and properly verified.
+Start by inspecting the existing project and diagnosing the actual backend and voice functionality problems. Preserve the existing frontend and proceed with the repairs.

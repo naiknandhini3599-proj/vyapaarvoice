@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bot,
@@ -9,6 +9,8 @@ import {
   RotateCcw,
   Send,
   Sparkles,
+  Square,
+  Trash2,
   TrendingUp,
   Volume2,
 } from 'lucide-react';
@@ -55,6 +57,12 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   // Voice assistant states
   const [transcript, setTranscript] = useState('');
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [micPermission, setMicPermission] = useState<'prompt' | 'granted' | 'denied' | 'unsupported'>(() =>
+    typeof navigator !== 'undefined' && (navigator.mediaDevices?.getUserMedia || 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window)
+      ? 'prompt'
+      : 'unsupported'
+  );
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [voiceEngine, setVoiceEngine] = useState<'gemini' | 'browser'>('gemini');
   const [previewCmd, setPreviewCmd] = useState<ParsedVoiceCommand | null>(null);
@@ -63,6 +71,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   // Co-Pilot Q&A states
   const [copilotQ, setCopilotQ] = useState('');
@@ -99,6 +108,54 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     return win.SpeechRecognition || win.webkitSpeechRecognition || null;
   };
   const browserSpeechSupported = Boolean(getSpeechRecognitionCtor());
+
+  useEffect(() => {
+    if (!isRecording) {
+      setRecordingSeconds(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setRecordingSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRecording]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) return;
+    let mounted = true;
+    navigator.permissions
+      .query({ name: 'microphone' as PermissionName })
+      .then((status) => {
+        if (!mounted) return;
+        const mapState = (s: PermissionState) =>
+          s === 'granted' ? 'granted' : s === 'denied' ? 'denied' : 'prompt';
+        setMicPermission(mapState(status.state));
+        status.onchange = () => {
+          if (mounted) setMicPermission(mapState(status.state));
+        };
+      })
+      .catch(() => {
+        // Permissions API for microphone is optional across browsers
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      audioRef.current?.pause();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  const formatDuration = (secs: number) => {
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  };
 
   const handleToggleMic = async () => {
     setError(null);
@@ -160,6 +217,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      setMicPermission('granted');
       const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
       const recorder = new MediaRecorder(stream, { mimeType });
       chunksRef.current = [];
@@ -199,11 +257,27 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       recorder.start();
       setIsRecording(true);
     } catch (err) {
+      if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+        setMicPermission('denied');
+      }
       setError(
         err instanceof Error
           ? `Microphone permission denied or unavailable: ${err.message}`
           : 'Could not access microphone.'
       );
+    }
+  };
+
+  const handleClearVoiceDraft = () => {
+    setTranscript('');
+    setPreviewCmd(null);
+    setError(null);
+  };
+
+  const handleRetryRecording = async () => {
+    handleClearVoiceDraft();
+    if (!isRecording) {
+      await handleToggleMic();
     }
   };
 
@@ -265,7 +339,23 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     }
   };
 
+  const handleStopSpeaking = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      audioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingBusy(false);
+  };
+
   const handleSpeakReply = async (textToSpeak: string) => {
+    if (speakingBusy) {
+      handleStopSpeaking();
+      return;
+    }
     setSpeakingBusy(true);
     setError(null);
     try {
@@ -276,6 +366,15 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       });
       if (!json.audioBase64) throw new Error('Speech playback failed.');
       const audio = new Audio(`data:${json.mimeType || 'audio/wav'};base64,${json.audioBase64}`);
+      audioRef.current = audio;
+      audio.onended = () => {
+        audioRef.current = null;
+        setSpeakingBusy(false);
+      };
+      audio.onerror = () => {
+        audioRef.current = null;
+        setSpeakingBusy(false);
+      };
       await audio.play();
     } catch (err) {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -283,16 +382,16 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
           window.speechSynthesis.cancel();
           const utter = new SpeechSynthesisUtterance(textToSpeak);
           utter.lang = activeLangMeta.bcp47;
+          utter.onend = () => setSpeakingBusy(false);
+          utter.onerror = () => setSpeakingBusy(false);
           window.speechSynthesis.speak(utter);
-          setSpeakingBusy(false);
           return;
         } catch {
           // Fall through to error message
         }
       }
-      setError(err instanceof Error ? err.message : 'Audio playback failed.');
-    } finally {
       setSpeakingBusy(false);
+      setError(err instanceof Error ? err.message : 'Audio playback failed.');
     }
   };
 
@@ -368,7 +467,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
               ) : isRecording ? (
                 <>
                   <MicOff className="w-4 h-4" />
-                  <span>{t.voice.stopMic}</span>
+                  <span>{t.voice.stopMic} ({formatDuration(recordingSeconds)})</span>
                 </>
               ) : (
                 <>
@@ -384,7 +483,15 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
               Speech Engine:{' '}
               {voiceEngine === 'browser' && browserSpeechSupported
                 ? `Browser Live Speech (${activeLangMeta.bcp47})`
-                : `Gemini Server Audio (${diagnostics?.geminiConfigured ? 'Ready' : 'Check Key'})`}
+                : `Gemini Server Audio (${diagnostics?.geminiConfigured ? 'Ready' : 'Check Key'})`}{' '}
+              · Mic:{' '}
+              {micPermission === 'granted'
+                ? 'Permission Granted'
+                : micPermission === 'denied'
+                  ? 'Permission Denied'
+                  : micPermission === 'unsupported'
+                    ? 'Unsupported'
+                    : 'Ready'}
             </span>
             {browserSpeechSupported && (
               <div className="inline-flex p-0.5 bg-amber-100/80 rounded-lg">
@@ -421,15 +528,38 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
             />
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="text-[11px] text-[#6E4E37]">{t.voice.editTranscriptHint}</span>
-              <button
-                type="button"
-                disabled={busy || !transcript.trim()}
-                onClick={() => handleAnalyzeCommand(true)}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold vv-amber-glow text-white rounded-xl disabled:opacity-50"
-              >
-                {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{t.voice.execute}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {transcript.trim() && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isTranscribing}
+                      onClick={() => void handleRetryRecording()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#5C4328] rounded-xl hover:bg-amber-100/70"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Retry</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearVoiceDraft}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#5C4328] rounded-xl hover:bg-amber-100/70"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Clear</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={busy || !transcript.trim()}
+                  onClick={() => handleAnalyzeCommand(true)}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold vv-amber-glow text-white rounded-xl disabled:opacity-50"
+                >
+                  {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{t.voice.execute}</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -604,12 +734,11 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={speakingBusy}
                   onClick={() => handleSpeakReply(lastResult.replyText)}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
                 >
-                  {speakingBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Volume2 className="w-3.5 h-3.5" />}
-                  <span>{t.voice.listenReply}</span>
+                  {speakingBusy ? <Square className="w-3.5 h-3.5 fill-current" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  <span>{speakingBusy ? 'Stop Speaking' : t.voice.listenReply}</span>
                 </button>
                 {lastResult.undoToken && (
                   <button

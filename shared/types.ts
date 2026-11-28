@@ -302,9 +302,17 @@ export interface ProfitLossSummary {
   missingCostItemCount: number;
 }
 
+export interface AuthorizedBusinessSummary {
+  id: string;
+  name: string;
+  businessType: string;
+  role: string;
+}
+
 export interface BusinessWorkspaceSnapshot {
   mode: 'supabase' | 'demo';
   business: BusinessProfile;
+  authorizedBusinesses?: AuthorizedBusinessSummary[];
   customers: CustomerRecord[];
   products: ProductRecord[];
   sales: SaleRecord[];
@@ -405,9 +413,12 @@ export interface PublicStorefrontPayload {
 
 export interface SystemDiagnostics {
   geminiConfigured: boolean;
+  speechConfigured?: boolean;
   supabaseConfigured: boolean;
   supabaseAdminConfigured: boolean;
+  supabaseAuthReachable?: boolean;
   supabaseSchemaReady: boolean;
+  missingTables?: string[];
   schemaError?: string;
   viteHmrMode: string;
   supportedLanguages: LanguageCode[];

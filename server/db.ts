@@ -1,6 +1,7 @@
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import type {
   AuditLogRecord,
+  AuthorizedBusinessSummary,
   BusinessCardRecord,
   BusinessProfile,
   BusinessReminderRecord,
@@ -49,16 +50,44 @@ function num(v: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-export async function ensureUserBusiness(user: User): Promise<BusinessProfile> {
+export class ForbiddenBusinessError extends Error {
+  statusCode = 403;
+  code = 'FORBIDDEN_BUSINESS_ACCESS';
+  constructor(message = 'You do not have permission to access this business account.') {
+    super(message);
+    this.name = 'ForbiddenBusinessError';
+  }
+}
+
+export class BusinessOnboardingRequiredError extends Error {
+  code = 'BUSINESS_SETUP_REQUIRED';
+  suggestedProfile: {
+    ownerName: string;
+    mobileNumber: string;
+    preferredLanguage: LanguageCode;
+    email: string;
+  };
+  constructor(suggestedProfile: {
+    ownerName: string;
+    mobileNumber: string;
+    preferredLanguage: LanguageCode;
+    email: string;
+  }) {
+    super('Complete your business profile to activate your workspace.');
+    this.name = 'BusinessOnboardingRequiredError';
+    this.suggestedProfile = suggestedProfile;
+  }
+}
+
+async function ensureProfileRow(user: User) {
   const admin = requireAdmin();
   const meta = (user.user_metadata || {}) as Record<string, unknown>;
-  const fullName = String(meta.full_name || meta.name || 'Shop Owner').trim();
+  const fullName = String(meta.full_name || meta.name || user.email?.split('@')[0] || 'Shop Owner').trim();
   const mobile = String(meta.mobile_number || '').trim();
   const prefLang = (['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'].includes(String(meta.preferred_language))
     ? String(meta.preferred_language)
     : 'en') as LanguageCode;
 
-  // Ensure profile row exists
   const { error: profErr } = await admin.from('profiles').upsert(
     {
       id: user.id,
@@ -72,117 +101,243 @@ export async function ensureUserBusiness(user: User): Promise<BusinessProfile> {
   if (profErr) {
     throw new Error(`Database error checking profile: ${profErr.message}`);
   }
+  return { fullName, mobile, prefLang, meta };
+}
 
-  // Check business_members first
-  const { data: membership, error: memErr } = await admin
+async function createBusinessForUser(
+  user: User,
+  params: {
+    ownerName: string;
+    mobileNumber: string;
+    businessName: string;
+    businessType: string;
+    businessLocation: string;
+    preferredLanguage: LanguageCode;
+  }
+): Promise<string> {
+  const admin = requireAdmin();
+  const slug = makeSlug(params.businessName, user.id);
+
+  const { data: createdBiz, error: createErr } = await admin
+    .from('businesses')
+    .insert({
+      owner_id: user.id,
+      name: params.businessName.trim(),
+      owner_name: params.ownerName.trim(),
+      business_type: params.businessType.trim() || 'Kirana & General Store',
+      location: params.businessLocation.trim(),
+      address: '',
+      phone: params.mobileNumber.trim(),
+      logo_url: '',
+      currency: 'INR',
+      preferred_language: params.preferredLanguage,
+      slug,
+    })
+    .select('id')
+    .single();
+
+  if (createErr || !createdBiz) {
+    throw new Error(`Unable to initialize business profile: ${createErr?.message || 'Unknown error'}`);
+  }
+
+  const businessId = createdBiz.id as string;
+  const { error: memErr } = await admin
+    .from('business_members')
+    .upsert({ business_id: businessId, user_id: user.id, role: 'owner' }, { onConflict: 'business_id,user_id' });
+
+  if (memErr) {
+    await admin.from('businesses').delete().eq('id', businessId);
+    throw new Error(`Unable to link user membership: ${memErr.message}`);
+  }
+
+  await admin.from('business_cards').upsert(
+    {
+      business_id: businessId,
+      template_id: 'golden-3d',
+      primary_color: '#EA580C',
+      accent_color: '#F59E0B',
+      tagline: `Welcome to ${params.businessName.trim()}`,
+      description: '',
+      opening_hours: '9:00 AM - 9:00 PM',
+      address: params.businessLocation.trim(),
+      contact_number: params.mobileNumber.trim(),
+      is_published: false,
+      public_slug: slug,
+    },
+    { onConflict: 'business_id' }
+  );
+
+  return businessId;
+}
+
+export async function dbCompleteBusinessSetup(
+  user: User,
+  input: {
+    ownerName: string;
+    mobileNumber: string;
+    businessName: string;
+    businessType?: string;
+    businessLocation: string;
+    preferredLanguage?: LanguageCode;
+  }
+): Promise<BusinessWorkspaceSnapshot> {
+  const admin = requireAdmin();
+  const { prefLang } = await ensureProfileRow(user);
+  const lang = input.preferredLanguage && ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'].includes(input.preferredLanguage)
+    ? input.preferredLanguage
+    : prefLang;
+
+  await admin
+    .from('profiles')
+    .update({
+      full_name: input.ownerName.trim(),
+      mobile_number: input.mobileNumber.trim(),
+      preferred_language: lang,
+    })
+    .eq('id', user.id);
+
+  const { data: existingMem } = await admin
     .from('business_members')
     .select('business_id')
     .eq('user_id', user.id)
     .limit(1)
     .maybeSingle();
 
-  if (memErr) {
-    throw new Error(`Database error checking business membership: ${memErr.message}`);
-  }
-
-  let businessId = membership?.business_id as string | undefined;
+  let businessId = existingMem?.business_id as string | undefined;
 
   if (!businessId) {
-    // Check if user owns a business directly
     const { data: ownedBiz } = await admin
       .from('businesses')
       .select('id')
       .eq('owner_id', user.id)
       .limit(1)
       .maybeSingle();
-
     if (ownedBiz?.id) {
       businessId = ownedBiz.id as string;
       await admin
         .from('business_members')
         .upsert({ business_id: businessId, user_id: user.id, role: 'owner' }, { onConflict: 'business_id,user_id' });
     } else {
-      const bizName = String(meta.business_name || `${fullName.split(' ')[0]}'s Store`).trim();
-      const bizType = String(meta.business_type || 'Kirana & General Store').trim();
-      const bizLoc = String(meta.business_location || '').trim();
-      const slug = makeSlug(bizName, user.id);
-
-      const { data: createdBiz, error: createErr } = await admin
-        .from('businesses')
-        .insert({
-          owner_id: user.id,
-          name: bizName,
-          owner_name: fullName,
-          business_type: bizType,
-          location: bizLoc,
-          address: '',
-          phone: mobile,
-          logo_url: '',
-          currency: 'INR',
-          preferred_language: prefLang,
-          slug,
-        })
-        .select('*')
-        .single();
-
-      if (createErr || !createdBiz) {
-        throw new Error(`Unable to initialize business profile: ${createErr?.message || 'Unknown error'}`);
-      }
-      businessId = createdBiz.id as string;
-
-      await admin.from('business_members').insert({
-        business_id: businessId,
-        user_id: user.id,
-        role: 'owner',
-      });
-
-      await admin.from('business_cards').insert({
-        business_id: businessId,
-        template_id: 'golden-3d',
-        primary_color: '#EA580C',
-        accent_color: '#F59E0B',
-        tagline: `Welcome to ${bizName}`,
-        description: '',
-        opening_hours: '9:00 AM - 9:00 PM',
-        address: bizLoc,
-        contact_number: mobile,
-        is_published: false,
-        public_slug: slug,
+      businessId = await createBusinessForUser(user, {
+        ownerName: input.ownerName,
+        mobileNumber: input.mobileNumber,
+        businessName: input.businessName,
+        businessType: input.businessType || 'Kirana & General Store',
+        businessLocation: input.businessLocation,
+        preferredLanguage: lang,
       });
     }
   }
 
-  const { data: bizRow, error: bizErr } = await admin
-    .from('businesses')
-    .select('*')
-    .eq('id', businessId)
-    .single();
+  return fetchWorkspaceSnapshot(user, businessId);
+}
 
-  if (bizErr || !bizRow) {
-    throw new Error(`Unable to load business profile: ${bizErr?.message || 'Not found'}`);
+export async function ensureUserBusiness(
+  user: User,
+  requestedBusinessId?: string
+): Promise<{ business: BusinessProfile; authorizedBusinesses: AuthorizedBusinessSummary[] }> {
+  const admin = requireAdmin();
+  const { fullName, mobile, prefLang, meta } = await ensureProfileRow(user);
+
+  const { data: memberships, error: memErr } = await admin
+    .from('business_members')
+    .select('business_id, role')
+    .eq('user_id', user.id);
+
+  if (memErr) {
+    throw new Error(`Database error checking business membership: ${memErr.message}`);
   }
 
+  let memList = memberships || [];
+
+  if (memList.length === 0) {
+    const { data: ownedList } = await admin
+      .from('businesses')
+      .select('id')
+      .eq('owner_id', user.id);
+
+    if (ownedList && ownedList.length > 0) {
+      for (const b of ownedList) {
+        await admin
+          .from('business_members')
+          .upsert({ business_id: b.id, user_id: user.id, role: 'owner' }, { onConflict: 'business_id,user_id' });
+      }
+      memList = ownedList.map((b) => ({ business_id: b.id, role: 'owner' }));
+    } else {
+      const metaBizName = String(meta.business_name || '').trim();
+      if (!metaBizName) {
+        throw new BusinessOnboardingRequiredError({
+          ownerName: fullName,
+          mobileNumber: mobile,
+          preferredLanguage: prefLang,
+          email: user.email || '',
+        });
+      }
+      const createdId = await createBusinessForUser(user, {
+        ownerName: fullName,
+        mobileNumber: mobile,
+        businessName: metaBizName,
+        businessType: String(meta.business_type || 'Kirana & General Store').trim(),
+        businessLocation: String(meta.business_location || '').trim(),
+        preferredLanguage: prefLang,
+      });
+      memList = [{ business_id: createdId, role: 'owner' }];
+    }
+  }
+
+  const authorizedIds = memList.map((m) => m.business_id as string);
+  if (requestedBusinessId && !authorizedIds.includes(requestedBusinessId)) {
+    throw new ForbiddenBusinessError('Access denied: you are not a member of the requested business.');
+  }
+
+  const targetBusinessId = requestedBusinessId || authorizedIds[0];
+
+  const { data: allBizRows, error: allBizErr } = await admin
+    .from('businesses')
+    .select('*')
+    .in('id', authorizedIds);
+
+  if (allBizErr || !allBizRows || allBizRows.length === 0) {
+    throw new Error(`Unable to load business profile: ${allBizErr?.message || 'Not found'}`);
+  }
+
+  const roleMap = new Map(memList.map((m) => [m.business_id as string, String(m.role || 'owner')]));
+  const authorizedBusinesses: AuthorizedBusinessSummary[] = allBizRows.map((b) => ({
+    id: b.id,
+    name: b.name,
+    businessType: b.business_type || 'Kirana & General Store',
+    role: roleMap.get(b.id) || 'owner',
+  }));
+
+  const bizRow = allBizRows.find((b) => b.id === targetBusinessId) || allBizRows[0];
+
   return {
-    id: bizRow.id,
-    ownerId: bizRow.owner_id,
-    name: bizRow.name,
-    ownerName: bizRow.owner_name || fullName,
-    businessType: bizRow.business_type || 'Kirana & General Store',
-    location: bizRow.location || '',
-    address: bizRow.address || '',
-    phone: bizRow.phone || '',
-    preferredLanguage: (bizRow.preferred_language || prefLang) as LanguageCode,
-    currency: bizRow.currency || 'INR',
-    gstRegistered: Boolean(bizRow.gst_registered),
-    gstin: bizRow.gstin || '',
-    logoUrl: bizRow.logo_url || '',
-    slug: bizRow.slug || makeSlug(bizRow.name, bizRow.id),
+    business: {
+      id: bizRow.id,
+      ownerId: bizRow.owner_id,
+      name: bizRow.name,
+      ownerName: bizRow.owner_name || fullName,
+      businessType: bizRow.business_type || 'Kirana & General Store',
+      location: bizRow.location || '',
+      address: bizRow.address || '',
+      phone: bizRow.phone || '',
+      preferredLanguage: (bizRow.preferred_language || prefLang) as LanguageCode,
+      currency: bizRow.currency || 'INR',
+      gstRegistered: Boolean(bizRow.gst_registered),
+      gstin: bizRow.gstin || '',
+      logoUrl: bizRow.logo_url || '',
+      slug: bizRow.slug || makeSlug(bizRow.name, bizRow.id),
+    },
+    authorizedBusinesses,
   };
 }
 
-export async function fetchWorkspaceSnapshot(user: User): Promise<BusinessWorkspaceSnapshot> {
+export async function fetchWorkspaceSnapshot(
+  user: User,
+  requestedBusinessId?: string
+): Promise<BusinessWorkspaceSnapshot> {
   const admin = requireAdmin();
-  const business = await ensureUserBusiness(user);
+  const { business, authorizedBusinesses } = await ensureUserBusiness(user, requestedBusinessId);
   const bizId = business.id;
 
   const [
@@ -473,7 +628,7 @@ export async function fetchWorkspaceSnapshot(user: User): Promise<BusinessWorksp
     createdAt: a.created_at,
   }));
 
-  return buildSnapshotFromRaw('supabase', {
+  const snap = buildSnapshotFromRaw('supabase', {
     business,
     customers,
     products,
@@ -489,6 +644,10 @@ export async function fetchWorkspaceSnapshot(user: User): Promise<BusinessWorksp
     issueReports,
     auditLogs,
   });
+  return {
+    ...snap,
+    authorizedBusinesses,
+  };
 }
 
 async function logAudit(
@@ -512,9 +671,13 @@ async function logAudit(
   });
 }
 
-export async function dbUpdateBusiness(user: User, patch: Partial<BusinessProfile>) {
+export async function dbUpdateBusiness(
+  user: User,
+  patch: Partial<BusinessProfile>,
+  requestedBusinessId?: string
+) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const updates: Record<string, unknown> = {};
   if (patch.name?.trim()) updates.name = patch.name.trim();
   if (patch.ownerName !== undefined) updates.owner_name = patch.ownerName.trim();
@@ -538,7 +701,7 @@ export async function dbUpdateBusiness(user: User, patch: Partial<BusinessProfil
     await admin.from('profiles').update(profUpdates).eq('id', user.id);
   }
 
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 async function dbFindOrCreateCustomer(bizId: string, name: string, phone = ''): Promise<string> {
@@ -565,9 +728,9 @@ async function dbFindOrCreateCustomer(bizId: string, name: string, phone = ''): 
   return created.id;
 }
 
-export async function dbCreateSale(user: User, input: CreateSaleInput) {
+export async function dbCreateSale(user: User, input: CreateSaleInput, requestedBusinessId?: string) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const saleDate = input.saleDate || new Date().toISOString().slice(0, 10);
 
   let customerId: string | null = input.customerId || null;
@@ -654,7 +817,7 @@ export async function dbCreateSale(user: User, input: CreateSaleInput) {
 
   if (saleErr || !saleRow) throw new Error(saleErr?.message || 'Failed to save sale.');
 
-  // Insert sale_items and update stock
+  // Insert sale_items and roll back sale header if item insertion fails
   const itemRows = preparedItems.map((it) => ({
     business_id: biz.id,
     sale_id: saleRow.id,
@@ -669,7 +832,10 @@ export async function dbCreateSale(user: User, input: CreateSaleInput) {
     line_total: it.lineTotal,
   }));
   const { error: itemsErr } = await admin.from('sale_items').insert(itemRows);
-  if (itemsErr) throw new Error(itemsErr.message);
+  if (itemsErr) {
+    await admin.from('sales').delete().eq('id', saleRow.id);
+    throw new Error(itemsErr.message);
+  }
 
   for (const it of preparedItems) {
     if (it.matched) {
@@ -739,12 +905,12 @@ export async function dbCreateSale(user: User, input: CreateSaleInput) {
     paymentMode: input.paymentMode,
   });
 
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbCancelSale(user: User, saleId: string) {
+export async function dbCancelSale(user: User, saleId: string, requestedBusinessId?: string) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { data: sale } = await admin
     .from('sales')
     .select('*')
@@ -847,7 +1013,7 @@ export async function dbCancelSale(user: User, saleId: string) {
     { status: sale.status },
     { status: 'cancelled', creditReversed: creditToReverse, paymentReversed: paidToReverse }
   );
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 export async function dbRecordSalesReturn(
@@ -858,10 +1024,11 @@ export async function dbRecordSalesReturn(
     returnedQuantity: number;
     refundMode: 'Cash' | 'UPI' | 'CreditAdjustment';
     reason: string;
-  }
+  },
+  requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { data: sale } = await admin
     .from('sales')
     .select('*')
@@ -974,7 +1141,7 @@ export async function dbRecordSalesReturn(
   }
 
   await logAudit(biz.id, user.id, 'sales_return', retRow?.id || null, 'sales_return.recorded', null, retRow);
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 export async function dbCreateExpense(
@@ -987,10 +1154,11 @@ export async function dbCreateExpense(
     expenseDate?: string;
     notes?: string;
     source?: 'voice' | 'manual';
-  }
+  },
+  requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { data: exp, error } = await admin
     .from('expenses')
     .insert({
@@ -1009,12 +1177,12 @@ export async function dbCreateExpense(
     .single();
   if (error) throw new Error(error.message);
   await logAudit(biz.id, user.id, 'expense', exp.id, 'expense.created', null, exp);
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbDeleteExpense(user: User, id: string) {
+export async function dbDeleteExpense(user: User, id: string, requestedBusinessId?: string) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { data: existing } = await admin
     .from('expenses')
     .select('*')
@@ -1022,17 +1190,18 @@ export async function dbDeleteExpense(user: User, id: string) {
     .eq('business_id', biz.id)
     .maybeSingle();
   if (!existing) return null;
-  await admin.from('expenses').update({ status: 'cancelled' }).eq('id', id);
+  await admin.from('expenses').update({ status: 'cancelled' }).eq('id', id).eq('business_id', biz.id);
   await logAudit(biz.id, user.id, 'expense', id, 'expense.cancelled', existing, { status: 'cancelled' });
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 export async function dbUpsertCustomer(
   user: User,
-  input: { id?: string; name: string; phone?: string; address?: string; notes?: string }
+  input: { id?: string; name: string; phone?: string; address?: string; notes?: string },
+  requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   if (input.id) {
     const { error } = await admin
       .from('customers')
@@ -1055,7 +1224,7 @@ export async function dbUpsertCustomer(
     });
     if (error) throw new Error(error.message);
   }
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 export async function dbRecordCredit(
@@ -1069,23 +1238,28 @@ export async function dbRecordCredit(
     note?: string;
     source?: 'voice' | 'manual';
     createSale?: boolean;
-  }
+  },
+  requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const customerId = input.customerId || (await dbFindOrCreateCustomer(biz.id, input.customerName, input.phone || ''));
   const entryType = input.entryType === 'adjustment' ? 'adjustment' : 'credit_given';
   const amount = roundCurrency(Number(input.amount));
 
   if (entryType === 'credit_given' && input.createSale) {
-    return dbCreateSale(user, {
-      customerId,
-      customerName: input.customerName,
-      paymentMode: 'Udhaar',
-      source: input.source || 'manual',
-      notes: input.note || 'Customer Udhaar sale',
-      items: [{ productName: input.note?.trim() || 'Credit Goods', quantity: 1, unit: 'order', unitPrice: amount }],
-    });
+    return dbCreateSale(
+      user,
+      {
+        customerId,
+        customerName: input.customerName,
+        paymentMode: 'Udhaar',
+        source: input.source || 'manual',
+        notes: input.note || 'Customer Udhaar sale',
+        items: [{ productName: input.note?.trim() || 'Credit Goods', quantity: 1, unit: 'order', unitPrice: amount }],
+      },
+      biz.id
+    );
   }
 
   await admin.from('credit_transactions').insert({
@@ -1113,7 +1287,7 @@ export async function dbRecordCredit(
         .eq('id', customerId);
     }
   }
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 export async function dbRecordPayment(
@@ -1128,10 +1302,11 @@ export async function dbRecordPayment(
     referenceNumber?: string;
     note?: string;
     source?: 'voice' | 'manual';
-  }
+  },
+  requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   let customerId = input.customerId || null;
   if (!customerId && input.customerName?.trim()) {
     customerId = await dbFindOrCreateCustomer(biz.id, input.customerName.trim());
@@ -1168,7 +1343,7 @@ export async function dbRecordPayment(
   }
 
   await logAudit(biz.id, user.id, 'payment', payRow?.id || null, 'payment.recorded', null, payRow);
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 export async function dbUpsertProduct(
@@ -1183,10 +1358,11 @@ export async function dbUpsertProduct(
     availableStock: number;
     minStockLevel?: number;
     mode?: 'set' | 'add' | 'subtract';
-  }
+  },
+  requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { data: existingList } = await admin.from('products').select('*').eq('business_id', biz.id);
   const q = input.name.trim().toLowerCase();
   let existing = input.id ? (existingList || []).find((p) => p.id === input.id) : undefined;
@@ -1267,12 +1443,12 @@ export async function dbUpsertProduct(
     });
   }
 
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbAdjustStock(user: User, productId: string, delta: number) {
+export async function dbAdjustStock(user: User, productId: string, delta: number, requestedBusinessId?: string) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { data: prod } = await admin
     .from('products')
     .select('*')
@@ -1285,7 +1461,7 @@ export async function dbAdjustStock(user: User, productId: string, delta: number
   const next = Math.max(0, roundQty(prev + delta));
   const actualDelta = roundQty(next - prev);
 
-  await admin.from('products').update({ available_stock: next }).eq('id', productId);
+  await admin.from('products').update({ available_stock: next }).eq('id', productId).eq('business_id', biz.id);
   await admin.from('stock_movements').insert({
     business_id: biz.id,
     product_id: productId,
@@ -1296,12 +1472,12 @@ export async function dbAdjustStock(user: User, productId: string, delta: number
     created_by: user.id,
   });
 
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbDeleteProduct(user: User, productId: string) {
+export async function dbDeleteProduct(user: User, productId: string, requestedBusinessId?: string) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { data: deleted, error } = await admin
     .from('products')
     .delete()
@@ -1310,12 +1486,12 @@ export async function dbDeleteProduct(user: User, productId: string) {
     .select('id');
   if (error) throw new Error(error.message);
   if (!deleted || deleted.length === 0) return null;
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbApplyAccountingFix(user: User, issueId: string) {
+export async function dbApplyAccountingFix(user: User, issueId: string, requestedBusinessId?: string) {
   const admin = requireAdmin();
-  const snap = await fetchWorkspaceSnapshot(user);
+  const snap = await fetchWorkspaceSnapshot(user, requestedBusinessId);
   const issues = detectAccountingIssues({
     sales: snap.sales,
     expenses: snap.expenses,
@@ -1405,7 +1581,7 @@ export async function dbApplyAccountingFix(user: User, issueId: string) {
     expectedValue: issue.expectedValue,
   });
 
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, snap.business.id);
 }
 
 export async function dbCreateReminder(
@@ -1417,10 +1593,11 @@ export async function dbCreateReminder(
     dueTime?: string;
     customerId?: string;
     source?: 'voice' | 'manual';
-  }
+  },
+  requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { error } = await admin.from('business_reminders').insert({
     business_id: biz.id,
     title: input.title.trim(),
@@ -1431,12 +1608,12 @@ export async function dbCreateReminder(
     source: input.source || 'manual',
   });
   if (error) throw new Error(error.message);
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbToggleReminder(user: User, id: string) {
+export async function dbToggleReminder(user: User, id: string, requestedBusinessId?: string) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { data: rem } = await admin
     .from('business_reminders')
     .select('is_completed')
@@ -1444,20 +1621,24 @@ export async function dbToggleReminder(user: User, id: string) {
     .eq('business_id', biz.id)
     .maybeSingle();
   if (!rem) return null;
-  await admin.from('business_reminders').update({ is_completed: !rem.is_completed }).eq('id', id);
-  return fetchWorkspaceSnapshot(user);
+  await admin.from('business_reminders').update({ is_completed: !rem.is_completed }).eq('id', id).eq('business_id', biz.id);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbDeleteReminder(user: User, id: string) {
+export async function dbDeleteReminder(user: User, id: string, requestedBusinessId?: string) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   await admin.from('business_reminders').delete().eq('id', id).eq('business_id', biz.id);
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbUpsertBusinessCard(user: User, patch: Partial<BusinessCardRecord>) {
+export async function dbUpsertBusinessCard(
+  user: User,
+  patch: Partial<BusinessCardRecord>,
+  requestedBusinessId?: string
+) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const slug = (patch.publicSlug || biz.slug)
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
@@ -1481,12 +1662,16 @@ export async function dbUpsertBusinessCard(user: User, patch: Partial<BusinessCa
 
   const { error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' });
   if (error) throw new Error(error.message);
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbCreateFeedback(user: User, input: { title: string; description: string }) {
+export async function dbCreateFeedback(
+  user: User,
+  input: { title: string; description: string },
+  requestedBusinessId?: string
+) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { error } = await admin.from('feedback_requests').insert({
     business_id: biz.id,
     user_id: user.id,
@@ -1495,15 +1680,16 @@ export async function dbCreateFeedback(user: User, input: { title: string; descr
     status: 'Submitted',
   });
   if (error) throw new Error(error.message);
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 export async function dbCreateIssueReport(
   user: User,
-  input: { title: string; severity: 'low' | 'medium' | 'high'; description: string }
+  input: { title: string; severity: 'low' | 'medium' | 'high'; description: string },
+  requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
-  const biz = await ensureUserBusiness(user);
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
   const { error } = await admin.from('issue_reports').insert({
     business_id: biz.id,
     user_id: user.id,
@@ -1513,7 +1699,7 @@ export async function dbCreateIssueReport(
     status: 'Submitted',
   });
   if (error) throw new Error(error.message);
-  return fetchWorkspaceSnapshot(user);
+  return fetchWorkspaceSnapshot(user, biz.id);
 }
 
 export async function dbFetchPublicStorefront(slug: string) {

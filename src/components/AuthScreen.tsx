@@ -3,7 +3,8 @@ import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
-  ExternalLink,
+  Eye,
+  EyeOff,
   Globe,
   Loader2,
   ShieldCheck,
@@ -17,24 +18,72 @@ interface AuthScreenProps {
   language: LanguageCode;
   onLanguageChange: (lang: LanguageCode) => void;
   diagnostics: SystemDiagnostics | null;
-  initialView?: 'login' | 'register';
+  initialView?: 'login' | 'register' | 'recovery';
+  externalBannerMsg?: string | null;
+  onClearExternalBanner?: () => void;
   onBackToLanding: () => void;
   onAuthenticated: (profile: AuthUserProfile) => void;
+  onRecoveryComplete?: () => void;
 }
 
-type AuthView = 'login' | 'register' | 'forgot';
+type AuthView = 'login' | 'register' | 'forgot' | 'recovery';
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function mapAuthError(err: unknown, context: 'login' | 'register' | 'oauth' | 'forgot' | 'recovery'): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Authentication request failed.');
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('invalid login credentials')) {
+    return 'Incorrect email or password. Please check your credentials and try again.';
+  }
+  if (lower.includes('email not confirmed')) {
+    return 'Please verify your email address using the confirmation link sent to your inbox before signing in.';
+  }
+  if (lower.includes('user already registered') || lower.includes('already been registered')) {
+    return 'An account with this email already exists. Please sign in or use Forgot Password.';
+  }
+  if (lower.includes('password should be at least')) {
+    return 'Password must be at least 6 characters long.';
+  }
+  if (lower.includes('unable to validate email') || lower.includes('invalid email')) {
+    return 'Please enter a valid email address.';
+  }
+  if (lower.includes('provider is not enabled') || lower.includes('unsupported provider')) {
+    return 'Google Sign-In is not enabled in the authentication provider settings yet.';
+  }
+  if (lower.includes('access_denied') || lower.includes('cancelled') || lower.includes('canceled')) {
+    return 'Google Sign-In was cancelled before completion. You can try again anytime.';
+  }
+  if (lower.includes('rate limit') || lower.includes('too many requests')) {
+    return 'Too many attempts. Please wait a minute and try again.';
+  }
+  if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('network')) {
+    return 'Network error while contacting the authentication server. Check your internet connection and try again.';
+  }
+  if (context === 'oauth' && lower.includes('securityerror')) {
+    return 'Google Sign-In must open in a standalone browser window because the embedded preview frame restricts top-level redirects.';
+  }
+  return raw;
+}
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   language,
   onLanguageChange,
   diagnostics,
   initialView = 'login',
+  externalBannerMsg,
+  onClearExternalBanner,
   onBackToLanding,
   onAuthenticated,
+  onRecoveryComplete,
 }) => {
   const [view, setView] = useState<AuthView>(initialView);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   // Business registration fields
   const [ownerName, setOwnerName] = useState('');
@@ -44,90 +93,127 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [businessLocation, setBusinessLocation] = useState('');
 
   const [busy, setBusy] = useState(false);
+  const [resendingVerification, setResendingVerification] = useState(false);
+  const [needsEmailConfirmFor, setNeedsEmailConfirmFor] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const [iframeOAuthUrl, setIframeOAuthUrl] = useState<string | null>(null);
 
   const t = TRANSLATIONS[language];
   const supabaseReady = isSupabaseClientConfigured();
 
-  // Detect real OAuth callback errors from URL hash or query parameters
   useEffect(() => {
-    const searchParams = new URLSearchParams(window.location.search);
-    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    const oauthErr =
-      searchParams.get('error_description') ||
-      hashParams.get('error_description') ||
-      searchParams.get('error') ||
-      hashParams.get('error');
-    if (oauthErr) {
-      setErrorMsg(`Google Sign-In returned an error: ${oauthErr}`);
+    setView(initialView);
+  }, [initialView]);
+
+  useEffect(() => {
+    if (externalBannerMsg) {
+      setErrorMsg(externalBannerMsg);
     }
-  }, []);
+  }, [externalBannerMsg]);
 
-  const isFramed = typeof window !== 'undefined' && window.self !== window.top;
-
-  const handleGoogleSignIn = async () => {
+  const switchView = (next: AuthView) => {
+    setView(next);
     setErrorMsg(null);
     setInfoMsg(null);
-    setIframeOAuthUrl(null);
+    setNeedsEmailConfirmFor(null);
+    onClearExternalBanner?.();
+  };
+
+  const getCallbackUrl = (extraQuery = '') => {
+    if (typeof window === 'undefined') return undefined;
+    return `${window.location.origin}/auth/callback${extraQuery}`;
+  };
+
+  const handleGoogleSignIn = async () => {
+    if (busy) return;
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setNeedsEmailConfirmFor(null);
+    onClearExternalBanner?.();
 
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
-      setErrorMsg(
-        'Google Sign-In requires Supabase Authentication credentials (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY).'
-      );
+      setErrorMsg('Google Sign-In requires Supabase Authentication configuration.');
       return;
     }
+
+    const isFramed = typeof window !== 'undefined' && window.self !== window.top;
+    const redirectTo = getCallbackUrl();
 
     setBusy(true);
     try {
       const { data, error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
-          redirectTo: window.location.origin,
+          redirectTo,
+          queryParams: {
+            prompt: 'select_account',
+          },
           skipBrowserRedirect: isFramed,
         },
       });
       if (error) throw error;
 
-      // Inside an iframe (such as AI Studio Preview), Google blocks iframe framing with X-Frame-Options: DENY (403).
-      // Provide direct top-level / new-tab navigation links using the real Supabase OAuth URL.
-      if (isFramed && data?.url) {
-        setIframeOAuthUrl(data.url);
-        setInfoMsg(
-          'Google blocks sign-in inside embedded preview frames. Use either link below to complete Google Sign-In safely at the top level or in a new tab.'
-        );
-        setBusy(false);
+      if (isFramed) {
+        if (!data?.url) {
+          throw new Error('Authentication redirect URL could not be generated.');
+        }
+        try {
+          if (window.top) {
+            window.top.location.href = data.url;
+            return;
+          }
+        } catch (navErr) {
+          throw new Error(
+            navErr instanceof Error && navErr.message
+              ? navErr.message
+              : 'SecurityError: top-level redirect blocked inside embedded preview frame.'
+          );
+        }
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Google OAuth sign-in failed.');
+      setErrorMsg(mapAuthError(err, 'oauth'));
       setBusy(false);
     }
   };
 
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setErrorMsg(null);
     setInfoMsg(null);
+    setNeedsEmailConfirmFor(null);
+    onClearExternalBanner?.();
+
+    const cleanEmail = email.trim();
+    if (!EMAIL_REGEX.test(cleanEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (!password) {
+      setErrorMsg('Please enter your password.');
+      return;
+    }
+
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
-      setErrorMsg(
-        'Supabase Authentication is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Settings > Secrets, or launch Demo Mode.'
-      );
+      setErrorMsg('Authentication service is not configured. You can explore Demo Mode below.');
       return;
     }
 
     setBusy(true);
     try {
-      const { data, error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
       if (error) throw error;
       if (data.user) {
         const meta = data.user.user_metadata || {};
         onAuthenticated({
           id: data.user.id,
-          email: data.user.email || email.trim(),
-          fullName: String(meta.full_name || 'Shop Owner'),
+          email: data.user.email || cleanEmail,
+          fullName: String(meta.full_name || meta.name || 'Shop Owner'),
           mobileNumber: String(meta.mobile_number || ''),
           preferredLanguage: (meta.preferred_language as LanguageCode) || language,
           businessName: String(meta.business_name || 'My Business'),
@@ -137,16 +223,75 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         });
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Sign in failed.');
+      const friendly = mapAuthError(err, 'login');
+      if (friendly.toLowerCase().includes('verify your email')) {
+        setNeedsEmailConfirmFor(cleanEmail);
+      }
+      setErrorMsg(friendly);
     } finally {
       setBusy(false);
     }
   };
 
+  const handleResendVerification = async () => {
+    if (!needsEmailConfirmFor || resendingVerification) return;
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) return;
+    setResendingVerification(true);
+    setErrorMsg(null);
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: needsEmailConfirmFor,
+        options: {
+          emailRedirectTo: getCallbackUrl(),
+        },
+      });
+      if (error) throw error;
+      setInfoMsg(`Verification email re-sent to ${needsEmailConfirmFor}. Check your inbox and spam folder.`);
+      setNeedsEmailConfirmFor(null);
+    } catch (err) {
+      setErrorMsg(mapAuthError(err, 'register'));
+    } finally {
+      setResendingVerification(false);
+    }
+  };
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setErrorMsg(null);
     setInfoMsg(null);
+    setNeedsEmailConfirmFor(null);
+    onClearExternalBanner?.();
+
+    const cleanEmail = email.trim();
+    const cleanOwner = ownerName.trim();
+    const cleanMobile = mobileNumber.trim();
+    const cleanBiz = businessName.trim();
+    const cleanLocation = businessLocation.trim();
+
+    if (!cleanOwner || !cleanMobile || !cleanBiz || !cleanLocation) {
+      setErrorMsg('Please complete all required business details.');
+      return;
+    }
+    if (cleanMobile.replace(/\D/g, '').length < 10) {
+      setErrorMsg('Please enter a valid 10-digit mobile number.');
+      return;
+    }
+    if (!EMAIL_REGEX.test(cleanEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (password.length < 6) {
+      setErrorMsg('Password must be at least 6 characters long.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMsg('Password and Confirm Password do not match.');
+      return;
+    }
+
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
       setErrorMsg('Registration requires Supabase Authentication configuration.');
@@ -156,39 +301,51 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setBusy(true);
     try {
       const { data, error } = await supabase.auth.signUp({
-        email: email.trim(),
+        email: cleanEmail,
         password,
         options: {
+          emailRedirectTo: getCallbackUrl(),
           data: {
-            full_name: ownerName.trim(),
-            mobile_number: mobileNumber.trim(),
-            business_name: businessName.trim(),
+            full_name: cleanOwner,
+            mobile_number: cleanMobile,
+            business_name: cleanBiz,
             business_type: businessType,
-            business_location: businessLocation.trim(),
+            business_location: cleanLocation,
             preferred_language: language,
           },
         },
       });
       if (error) throw error;
 
+      // Supabase returns an empty identities array when signing up with an already-registered email while confirmation is on
+      if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        setErrorMsg('An account with this email already exists. Please sign in or reset your password.');
+        setView('login');
+        return;
+      }
+
       if (data.user && data.session) {
         onAuthenticated({
           id: data.user.id,
-          email: data.user.email || email.trim(),
-          fullName: ownerName.trim(),
-          mobileNumber: mobileNumber.trim(),
+          email: data.user.email || cleanEmail,
+          fullName: cleanOwner,
+          mobileNumber: cleanMobile,
           preferredLanguage: language,
-          businessName: businessName.trim(),
+          businessName: cleanBiz,
           businessType,
-          businessLocation: businessLocation.trim(),
+          businessLocation: cleanLocation,
           mode: 'supabase',
         });
       } else {
-        setInfoMsg('Account created. Check your email inbox to verify your email address before signing in.');
+        setInfoMsg(
+          `Account created for ${cleanEmail}. Check your inbox and open the verification link before signing in.`
+        );
+        setPassword('');
+        setConfirmPassword('');
         setView('login');
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Account registration failed.');
+      setErrorMsg(mapAuthError(err, 'register'));
     } finally {
       setBusy(false);
     }
@@ -196,22 +353,72 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setErrorMsg(null);
     setInfoMsg(null);
+    onClearExternalBanner?.();
+
+    const cleanEmail = email.trim();
+    if (!EMAIL_REGEX.test(cleanEmail)) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
       setErrorMsg('Password recovery requires Supabase Authentication configuration.');
       return;
     }
+
     setBusy(true);
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-        redirectTo: window.location.origin,
+      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: getCallbackUrl('?type=recovery'),
       });
       if (error) throw error;
-      setInfoMsg('Password reset instructions have been sent to your email address.');
+      setInfoMsg(`Password reset instructions have been sent to ${cleanEmail}. Open the link in your email to set a new password.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to send reset email.');
+      setErrorMsg(mapAuthError(err, 'forgot'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateRecoveredPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setErrorMsg(null);
+    setInfoMsg(null);
+
+    if (password.length < 6) {
+      setErrorMsg('New password must be at least 6 characters long.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMsg('New password and confirmation do not match.');
+      return;
+    }
+
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
+      setErrorMsg('Authentication service is not configured.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const { error } = await supabase.auth.updateUser({ password });
+      if (error) throw error;
+      setPassword('');
+      setConfirmPassword('');
+      setInfoMsg('Your password has been updated successfully.');
+      if (onRecoveryComplete) {
+        onRecoveryComplete();
+      } else {
+        setView('login');
+      }
+    } catch (err) {
+      setErrorMsg(mapAuthError(err, 'recovery'));
     } finally {
       setBusy(false);
     }
@@ -273,7 +480,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       {/* Main Content */}
       <div className="flex-1 flex items-center justify-center p-4 sm:p-8">
         <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-          {/* Left: Product Value & Live Diagnostics */}
+          {/* Left: Product Value & Readiness */}
           <div className="lg:col-span-6 flex flex-col justify-between vv-golden-banner rounded-3xl p-6 sm:p-8 text-[#291D14]">
             <div className="space-y-5">
               <div className="text-xs font-bold tracking-wide text-[#9A3412]">
@@ -283,7 +490,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 {t.auth.tagline}
               </h1>
               <p className="text-sm text-[#4A321F] leading-relaxed">
-                New accounts start with a clean empty business ledger isolated via Supabase Row-Level Security. Explore
+                Every business account starts with a clean, private ledger protected by row-level isolation. Explore
                 sample records separately inside Demo Mode whenever needed.
               </p>
 
@@ -307,38 +514,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
               <div className="space-y-1.5 text-[#432818]">
                 <div className="flex items-center justify-between">
-                  <span>Supabase Auth &amp; Database</span>
+                  <span>Account Authentication</span>
                   <span className={supabaseReady ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'}>
-                    {supabaseReady ? 'Connected' : 'Keys Needed'}
+                    {supabaseReady ? 'Ready' : 'Setup Needed'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>PostgreSQL Schema (17 Tables)</span>
+                  <span>Cloud Business Database</span>
                   <span
                     className={
                       diagnostics?.supabaseSchemaReady ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'
                     }
                   >
-                    {diagnostics?.supabaseSchemaReady ? 'Ready' : 'Migration Pending'}
+                    {diagnostics?.supabaseSchemaReady ? 'Ready' : 'Setup Pending'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>Gemini Voice &amp; AI Co-Pilot</span>
+                  <span>Voice &amp; AI Co-Pilot</span>
                   <span
                     className={
                       diagnostics?.geminiConfigured ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'
                     }
                   >
-                    {diagnostics?.geminiConfigured ? 'Ready' : 'Secret Missing'}
+                    {diagnostics?.geminiConfigured ? 'Ready' : 'Unavailable'}
                   </span>
                 </div>
               </div>
-              {diagnostics && !diagnostics.supabaseSchemaReady && diagnostics.schemaError && (
-                <p className="text-[11px] text-[#6E4E37] pt-1">
-                  Note: Run <code className="text-[#9A3412] font-semibold">supabase/migrations/001_initial_schema.sql</code> in
-                  Supabase SQL Editor to activate cloud table storage.
-                </p>
-              )}
             </div>
           </div>
 
@@ -351,12 +552,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     ? t.auth.signInTitle
                     : view === 'register'
                       ? t.auth.registerTitle
-                      : t.auth.forgotTitle}
+                      : view === 'recovery'
+                        ? 'Set New Password'
+                        : t.auth.forgotTitle}
                 </h2>
               </div>
 
               {/* Official Google OAuth Button */}
-              {view !== 'forgot' && (
+              {(view === 'login' || view === 'register') && (
                 <div className="mb-5">
                   <button
                     type="button"
@@ -364,7 +567,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     disabled={busy}
                     className="w-full flex items-center justify-center gap-3 px-4 py-2.5 bg-[#FFFDF5] border border-amber-300/80 rounded-xl text-sm font-medium text-[#291D14] hover:bg-[#FEF3C7] transition-colors shadow-xs disabled:opacity-60"
                   >
-                    {/* Official Google Multicolour G Symbol */}
                     <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
                       <path
                         fill="#4285F4"
@@ -386,34 +588,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <span>{t.auth.continueWithGoogle}</span>
                   </button>
 
-                  {/* Iframe-Safe Top-Level / New Tab OAuth Continuation */}
-                  {iframeOAuthUrl && (
-                    <div className="mt-3 p-3.5 vv-surface-butter rounded-xl space-y-2.5 text-xs text-[#291D14]">
-                      <div className="font-semibold text-[#9A3412]">
-                        Complete Google Sign-In Outside Embedded Frame:
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <a
-                          href={iframeOAuthUrl}
-                          target="_top"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 vv-amber-glow text-white font-semibold rounded-lg"
-                        >
-                          <span>Continue in Full Window</span>
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                        <a
-                          href={iframeOAuthUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#FFFDF4] border border-amber-300 text-[#291D14] font-semibold rounded-lg hover:bg-[#FEF3C7]"
-                        >
-                          <span>Open in New Tab</span>
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                      </div>
-                    </div>
-                  )}
-
                   <div className="relative my-4">
                     <div className="absolute inset-0 flex items-center">
                       <div className="w-full border-t border-amber-300/60" />
@@ -426,9 +600,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               )}
 
               {errorMsg && (
-                <div className="mb-4 p-3 bg-red-50 border border-red-300 rounded-xl flex items-start gap-2 text-xs text-red-800">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{errorMsg}</span>
+                <div className="mb-4 p-3 bg-red-50 border border-red-300 rounded-xl space-y-2 text-xs text-red-800">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{errorMsg}</span>
+                  </div>
+                  {needsEmailConfirmFor && (
+                    <button
+                      type="button"
+                      onClick={handleResendVerification}
+                      disabled={resendingVerification}
+                      className="ml-6 text-xs font-semibold underline text-red-900 hover:text-red-700 disabled:opacity-60"
+                    >
+                      {resendingVerification ? 'Sending verification email...' : 'Resend verification email'}
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -446,6 +632,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type="email"
                       required
+                      autoComplete="email"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder="owner@shop.in"
@@ -454,26 +641,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-[#4A321F] mb-1">{t.auth.passwordLabel}</label>
-                    <input
-                      type="password"
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="w-full px-3.5 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
-                    />
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="current-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="••••••••"
+                        className="w-full pl-3.5 pr-10 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                      />
+                      <button
+                        type="button"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6E4E37] hover:text-[#291D14] p-1"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                   </div>
                   <div className="flex items-center justify-between text-xs pt-1">
                     <button
                       type="button"
-                      onClick={() => setView('forgot')}
+                      onClick={() => switchView('forgot')}
                       className="text-[#C2410C] hover:text-[#9A3412] font-medium"
                     >
                       Forgot password?
                     </button>
                     <button
                       type="button"
-                      onClick={() => setView('register')}
+                      onClick={() => switchView('register')}
                       className="text-[#B45309] hover:text-[#78350F] font-semibold"
                     >
                       Create business account
@@ -544,54 +742,92 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       </select>
                     </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#4A321F] mb-1">Business Location</label>
-                    <input
-                      type="text"
-                      required
-                      value={businessLocation}
-                      onChange={(e) => setBusinessLocation(e.target.value)}
-                      placeholder="Pune, Maharashtra"
-                      className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
-                    />
-                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-[#4A321F] mb-1">Business Location</label>
+                      <input
+                        type="text"
+                        required
+                        value={businessLocation}
+                        onChange={(e) => setBusinessLocation(e.target.value)}
+                        placeholder="Pune, Maharashtra"
+                        className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                      />
+                    </div>
                     <div>
                       <label className="block text-xs font-medium text-[#4A321F] mb-1">{t.auth.emailLabel}</label>
                       <input
                         type="email"
                         required
+                        autoComplete="email"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
                         placeholder="owner@shop.in"
                         className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
                       />
                     </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-[#4A321F] mb-1">{t.auth.passwordLabel}</label>
-                      <input
-                        type="password"
-                        required
-                        minLength={6}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Min 6 characters"
-                        className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
-                      />
+                      <div className="relative">
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="Min 6 characters"
+                          className="w-full pl-3 pr-9 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                        />
+                        <button
+                          type="button"
+                          aria-label={showPassword ? 'Hide password' : 'Show password'}
+                          onClick={() => setShowPassword((prev) => !prev)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[#6E4E37] hover:text-[#291D14] p-1"
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[#4A321F] mb-1">Confirm Password</label>
+                      <div className="relative">
+                        <input
+                          type={showConfirmPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          value={confirmPassword}
+                          onChange={(e) => setConfirmPassword(e.target.value)}
+                          placeholder="Repeat password"
+                          className="w-full pl-3 pr-9 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                        />
+                        <button
+                          type="button"
+                          aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                          onClick={() => setShowConfirmPassword((prev) => !prev)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[#6E4E37] hover:text-[#291D14] p-1"
+                        >
+                          {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
                   <button
                     type="submit"
                     disabled={busy}
-                    className="w-full py-2.5 text-sm font-semibold vv-amber-glow text-white rounded-xl hover:brightness-105 disabled:opacity-60"
+                    className="w-full py-2.5 text-sm font-semibold vv-amber-glow text-white rounded-xl hover:brightness-105 disabled:opacity-60 inline-flex items-center justify-center gap-2"
                   >
-                    {t.auth.createAccountBtn}
+                    {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{t.auth.createAccountBtn}</span>
                   </button>
                   <div className="text-center text-xs pt-1">
                     <button
                       type="button"
-                      onClick={() => setView('login')}
+                      onClick={() => switchView('login')}
                       className="text-[#5C4328] hover:text-[#291D14] font-medium"
                     >
                       Already have an account? Sign in
@@ -607,6 +843,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <input
                       type="email"
                       required
+                      autoComplete="email"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder="owner@shop.in"
@@ -616,19 +853,82 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <button
                     type="submit"
                     disabled={busy}
-                    className="w-full py-2.5 text-sm font-semibold vv-amber-glow text-white rounded-xl hover:brightness-105 disabled:opacity-60"
+                    className="w-full py-2.5 text-sm font-semibold vv-amber-glow text-white rounded-xl hover:brightness-105 disabled:opacity-60 inline-flex items-center justify-center gap-2"
                   >
-                    {t.auth.resetPasswordBtn}
+                    {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{t.auth.resetPasswordBtn}</span>
                   </button>
                   <div className="text-center text-xs pt-1">
                     <button
                       type="button"
-                      onClick={() => setView('login')}
+                      onClick={() => switchView('login')}
                       className="text-[#5C4328] hover:text-[#291D14] font-medium"
                     >
                       Back to sign in
                     </button>
                   </div>
+                </form>
+              )}
+
+              {view === 'recovery' && (
+                <form onSubmit={handleUpdateRecoveredPassword} className="space-y-3.5">
+                  <p className="text-xs text-[#5C4328]">
+                    Choose a new password for your VyapaarVoice account.
+                  </p>
+                  <div>
+                    <label className="block text-xs font-medium text-[#4A321F] mb-1">New Password</label>
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Min 6 characters"
+                        className="w-full pl-3.5 pr-10 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                      />
+                      <button
+                        type="button"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6E4E37] hover:text-[#291D14] p-1"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#4A321F] mb-1">Confirm New Password</label>
+                    <div className="relative">
+                      <input
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Repeat new password"
+                        className="w-full pl-3.5 pr-10 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                      />
+                      <button
+                        type="button"
+                        aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                        onClick={() => setShowConfirmPassword((prev) => !prev)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6E4E37] hover:text-[#291D14] p-1"
+                      >
+                        {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full py-2.5 text-sm font-semibold vv-amber-glow text-white rounded-xl hover:brightness-105 disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                  >
+                    {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>Update Password</span>
+                  </button>
                 </form>
               )}
             </div>

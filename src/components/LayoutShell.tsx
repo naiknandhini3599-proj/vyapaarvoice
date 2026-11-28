@@ -33,7 +33,12 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import type { AppModuleId, AuthUserProfile, LanguageCode } from '../../shared/types.ts';
+import type {
+  AppModuleId,
+  AuthorizedBusinessSummary,
+  AuthUserProfile,
+  LanguageCode,
+} from '../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../i18n/translations.ts';
 import { VyapaarLogo } from './VyapaarLogo.tsx';
 
@@ -45,6 +50,9 @@ interface LayoutShellProps {
   t: TranslationPack;
   authUser: AuthUserProfile;
   businessName: string;
+  activeBusinessId?: string;
+  authorizedBusinesses?: AuthorizedBusinessSummary[];
+  onSelectBusiness?: (businessId: string) => void;
   onSignOut: () => void;
   children: React.ReactNode;
 }
@@ -121,6 +129,9 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   t,
   authUser,
   businessName,
+  activeBusinessId,
+  authorizedBusinesses,
+  onSelectBusiness,
   onSignOut,
   children,
 }) => {
@@ -191,17 +202,39 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
         {renderNavContent()}
 
         <div className="p-3 border-t border-amber-300/60 space-y-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => onSelectModule('profile')}
-            className="w-full text-left p-2.5 rounded-xl hover:bg-[#FDE9B8] transition-colors"
-          >
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#291D14] truncate">
-              <Store className="w-3.5 h-3.5 text-orange-600 shrink-0" />
-              <span className="truncate">{businessName}</span>
+          {authorizedBusinesses && authorizedBusinesses.length > 1 && onSelectBusiness ? (
+            <div className="p-2 rounded-xl bg-[#FFFDF4] border border-amber-300/80 space-y-1">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#9A3412]">
+                <Store className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                <span>Switch Business</span>
+              </div>
+              <select
+                aria-label="Active Business"
+                value={activeBusinessId || authorizedBusinesses[0]?.id || ''}
+                onChange={(e) => onSelectBusiness(e.target.value)}
+                className="w-full text-xs font-semibold bg-transparent text-[#291D14] focus:outline-none truncate"
+              >
+                {authorizedBusinesses.map((biz) => (
+                  <option key={biz.id} value={biz.id}>
+                    {biz.name}
+                  </option>
+                ))}
+              </select>
+              <div className="text-[11px] text-[#6E4E37] truncate">{authUser.fullName}</div>
             </div>
-            <div className="text-[11px] text-[#6E4E37] mt-0.5 truncate pl-5">{authUser.fullName}</div>
-          </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onSelectModule('profile')}
+              className="w-full text-left p-2.5 rounded-xl hover:bg-[#FDE9B8] transition-colors"
+            >
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#291D14] truncate">
+                <Store className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                <span className="truncate">{businessName}</span>
+              </div>
+              <div className="text-[11px] text-[#6E4E37] mt-0.5 truncate pl-5">{authUser.fullName}</div>
+            </button>
+          )}
           <button
             type="button"
             onClick={onSignOut}

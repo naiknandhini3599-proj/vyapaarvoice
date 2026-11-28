@@ -42,9 +42,12 @@ import {
   type CreateSaleInput,
 } from './server/demoStore.ts';
 import {
+  BusinessOnboardingRequiredError,
+  ForbiddenBusinessError,
   dbAdjustStock,
   dbApplyAccountingFix,
   dbCancelSale,
+  dbCompleteBusinessSetup,
   dbCreateExpense,
   dbCreateFeedback,
   dbCreateIssueReport,
@@ -65,6 +68,7 @@ import {
   fetchWorkspaceSnapshot,
 } from './server/db.ts';
 import {
+  GeminiApiError,
   askBusinessCopilotWithGemini,
   designBusinessCardWithGemini,
   generateBusinessInsightsWithGemini,
@@ -93,33 +97,55 @@ const app = express();
 app.use(express.json({ limit: '15mb' }));
 
 type WorkspaceContext =
-  | { mode: 'demo'; user: null }
-  | { mode: 'supabase'; user: User };
+  | { mode: 'demo'; user: null; businessId?: string }
+  | { mode: 'supabase'; user: User; businessId?: string };
 
 async function resolveContext(req: Request, res: Response): Promise<WorkspaceContext | null> {
   const isDemoHeader = req.headers['x-demo-mode'] === 'true';
   const authHeader = req.headers.authorization || '';
+  const requestedBizHeader = typeof req.headers['x-business-id'] === 'string'
+    ? req.headers['x-business-id'].trim() || undefined
+    : undefined;
 
   if (authHeader.startsWith('Bearer ')) {
     const user = await verifySupabaseUser(req);
     if (!user) {
-      res.status(401).json({ error: 'Invalid or expired authentication session. Please sign in again.' });
+      res.status(401).json({
+        code: 'INVALID_SESSION',
+        error: 'Invalid or expired authentication session. Please sign in again.',
+      });
       return null;
     }
-    return { mode: 'supabase', user };
+    return { mode: 'supabase', user, businessId: requestedBizHeader };
   }
 
   if (isDemoHeader) {
     return { mode: 'demo', user: null };
   }
 
-  res.status(401).json({ error: 'Authentication required. Sign in with your account or switch to Demo Mode.' });
+  res.status(401).json({
+    code: 'AUTH_REQUIRED',
+    error: 'Authentication required. Sign in with your account or switch to Demo Mode.',
+  });
   return null;
+}
+
+function sendRouteError(res: Response, err: unknown, defaultStatus: number, fallbackMessage: string) {
+  if (err instanceof ForbiddenBusinessError) {
+    res.status(403).json({ code: err.code, error: err.message });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : fallbackMessage;
+  const isSchemaMissing = /schema cache|could not find the table|relation .* does not exist/i.test(msg);
+  res.status(isSchemaMissing ? 503 : defaultStatus).json({
+    code: isSchemaMissing ? 'SCHEMA_NOT_READY' : undefined,
+    error: msg,
+  });
 }
 
 async function getSnapshotForContext(ctx: WorkspaceContext): Promise<BusinessWorkspaceSnapshot> {
   if (ctx.mode === 'demo') return getDemoWorkspaceSnapshot();
-  return fetchWorkspaceSnapshot(ctx.user);
+  return fetchWorkspaceSnapshot(ctx.user, ctx.businessId);
 }
 
 // Health & system diagnostics (exposes booleans only, never secrets)
@@ -174,13 +200,49 @@ app.get('/api/workspace', async (req, res) => {
     const snapshot = await getSnapshotForContext(ctx);
     res.json({ snapshot });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Failed to load workspace.';
-    const isSchemaMissing =
-      /schema cache|could not find the table|relation .* does not exist/i.test(msg);
-    res.status(isSchemaMissing ? 503 : 500).json({
-      code: isSchemaMissing ? 'SCHEMA_NOT_READY' : 'WORKSPACE_ERROR',
-      error: msg,
+    if (err instanceof BusinessOnboardingRequiredError) {
+      res.json({
+        needsBusinessSetup: true,
+        suggestedProfile: err.suggestedProfile,
+      });
+      return;
+    }
+    sendRouteError(res, err, 500, 'Failed to load workspace.');
+  }
+});
+
+// Complete Business Setup (First-time Google OAuth onboarding or incomplete-profile recovery)
+app.post('/api/business/setup', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    if (ctx.mode === 'demo') {
+      res.json({ snapshot: getDemoWorkspaceSnapshot() });
+      return;
+    }
+    const { ownerName, mobileNumber, businessName, businessType, businessLocation, preferredLanguage } = req.body as {
+      ownerName?: string;
+      mobileNumber?: string;
+      businessName?: string;
+      businessType?: string;
+      businessLocation?: string;
+      preferredLanguage?: LanguageCode;
+    };
+    if (!ownerName?.trim() || !businessName?.trim() || !businessLocation?.trim()) {
+      res.status(400).json({ error: 'Owner name, business name, and location are required.' });
+      return;
+    }
+    const snapshot = await dbCompleteBusinessSetup(ctx.user, {
+      ownerName: ownerName.trim(),
+      mobileNumber: (mobileNumber || '').trim(),
+      businessName: businessName.trim(),
+      businessType: (businessType || 'Kirana & General Store').trim(),
+      businessLocation: businessLocation.trim(),
+      preferredLanguage,
     });
+    res.status(201).json({ snapshot });
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Failed to complete business setup.');
   }
 });
 
@@ -193,10 +255,10 @@ app.patch('/api/business', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoUpdateBusiness(patch)
-        : await dbUpdateBusiness(ctx.user, patch);
+        : await dbUpdateBusiness(ctx.user, patch, ctx.businessId);
     res.json({ snapshot });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update business profile.' });
+    sendRouteError(res, err, 500, 'Failed to update business profile.');
   }
 });
 
@@ -217,10 +279,10 @@ app.post('/api/sales', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoCreateSale(body).snapshot
-        : await dbCreateSale(ctx.user, body);
+        : await dbCreateSale(ctx.user, body, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record sale.' });
+    sendRouteError(res, err, 400, 'Failed to record sale.');
   }
 });
 
@@ -231,14 +293,14 @@ app.post('/api/sales/:id/cancel', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoCancelSale(req.params.id)
-        : await dbCancelSale(ctx.user, req.params.id);
+        : await dbCancelSale(ctx.user, req.params.id, ctx.businessId);
     if (!snapshot) {
       res.status(404).json({ error: 'Sale invoice not found or already cancelled.' });
       return;
     }
     res.json({ snapshot });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to cancel sale.' });
+    sendRouteError(res, err, 500, 'Failed to cancel sale.');
   }
 });
 
@@ -266,10 +328,10 @@ app.post('/api/sales/:id/return', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoRecordSalesReturn(payload).snapshot
-        : await dbRecordSalesReturn(ctx.user, payload);
+        : await dbRecordSalesReturn(ctx.user, payload, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to process sales return.' });
+    sendRouteError(res, err, 400, 'Failed to process sales return.');
   }
 });
 
@@ -302,10 +364,10 @@ app.post('/api/expenses', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoCreateExpense(payload).snapshot
-        : await dbCreateExpense(ctx.user, payload);
+        : await dbCreateExpense(ctx.user, payload, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record expense.' });
+    sendRouteError(res, err, 400, 'Failed to record expense.');
   }
 });
 
@@ -316,14 +378,14 @@ app.delete('/api/expenses/:id', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoDeleteExpense(req.params.id)
-        : await dbDeleteExpense(ctx.user, req.params.id);
+        : await dbDeleteExpense(ctx.user, req.params.id, ctx.businessId);
     if (!snapshot) {
       res.status(404).json({ error: 'Expense record not found.' });
       return;
     }
     res.json({ snapshot });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to cancel expense.' });
+    sendRouteError(res, err, 500, 'Failed to cancel expense.');
   }
 });
 
@@ -346,10 +408,10 @@ app.post('/api/customers', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoUpsertCustomer({ id, name, phone, address, notes }).snapshot
-        : await dbUpsertCustomer(ctx.user, { id, name, phone, address, notes });
+        : await dbUpsertCustomer(ctx.user, { id, name, phone, address, notes }, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save customer.' });
+    sendRouteError(res, err, 400, 'Failed to save customer.');
   }
 });
 
@@ -383,10 +445,10 @@ app.post('/api/credit', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoRecordCredit(payload).snapshot
-        : await dbRecordCredit(ctx.user, payload);
+        : await dbRecordCredit(ctx.user, payload, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record credit.' });
+    sendRouteError(res, err, 400, 'Failed to record credit.');
   }
 });
 
@@ -422,10 +484,10 @@ app.post('/api/payments', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoRecordPayment(payload).snapshot
-        : await dbRecordPayment(ctx.user, payload);
+        : await dbRecordPayment(ctx.user, payload, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record payment.' });
+    sendRouteError(res, err, 400, 'Failed to record payment.');
   }
 });
 
@@ -463,10 +525,10 @@ app.post('/api/products', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoUpsertProduct(payload).snapshot
-        : await dbUpsertProduct(ctx.user, payload);
+        : await dbUpsertProduct(ctx.user, payload, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save product.' });
+    sendRouteError(res, err, 400, 'Failed to save product.');
   }
 });
 
@@ -478,14 +540,14 @@ app.patch('/api/products/:id/adjust', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoAdjustStock(req.params.id, delta)?.snapshot
-        : await dbAdjustStock(ctx.user, req.params.id, delta);
+        : await dbAdjustStock(ctx.user, req.params.id, delta, ctx.businessId);
     if (!snapshot) {
       res.status(404).json({ error: 'Product not found.' });
       return;
     }
     res.json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to adjust stock.' });
+    sendRouteError(res, err, 400, 'Failed to adjust stock.');
   }
 });
 
@@ -496,14 +558,14 @@ app.delete('/api/products/:id', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoDeleteProduct(req.params.id)
-        : await dbDeleteProduct(ctx.user, req.params.id);
+        : await dbDeleteProduct(ctx.user, req.params.id, ctx.businessId);
     if (!snapshot) {
       res.status(404).json({ error: 'Product not found.' });
       return;
     }
     res.json({ snapshot });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete product.' });
+    sendRouteError(res, err, 500, 'Failed to delete product.');
   }
 });
 
@@ -520,10 +582,10 @@ app.post('/api/audit/fix', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoApplyAccountingFix(issueId)
-        : await dbApplyAccountingFix(ctx.user, issueId);
+        : await dbApplyAccountingFix(ctx.user, issueId, ctx.businessId);
     res.json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to apply accounting fix.' });
+    sendRouteError(res, err, 400, 'Unable to apply accounting fix.');
   }
 });
 
@@ -554,10 +616,10 @@ app.post('/api/reminders', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoCreateReminder(payload).snapshot
-        : await dbCreateReminder(ctx.user, payload);
+        : await dbCreateReminder(ctx.user, payload, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create reminder.' });
+    sendRouteError(res, err, 400, 'Failed to create reminder.');
   }
 });
 
@@ -568,14 +630,14 @@ app.patch('/api/reminders/:id/toggle', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoToggleReminder(req.params.id)
-        : await dbToggleReminder(ctx.user, req.params.id);
+        : await dbToggleReminder(ctx.user, req.params.id, ctx.businessId);
     if (!snapshot) {
       res.status(404).json({ error: 'Reminder not found.' });
       return;
     }
     res.json({ snapshot });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update reminder.' });
+    sendRouteError(res, err, 500, 'Failed to update reminder.');
   }
 });
 
@@ -586,14 +648,14 @@ app.delete('/api/reminders/:id', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoDeleteReminder(req.params.id)
-        : await dbDeleteReminder(ctx.user, req.params.id);
+        : await dbDeleteReminder(ctx.user, req.params.id, ctx.businessId);
     if (!snapshot) {
       res.status(404).json({ error: 'Reminder not found.' });
       return;
     }
     res.json({ snapshot });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete reminder.' });
+    sendRouteError(res, err, 500, 'Failed to delete reminder.');
   }
 });
 
@@ -605,10 +667,10 @@ app.put('/api/business-card', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoUpsertBusinessCard(req.body)
-        : await dbUpsertBusinessCard(ctx.user, req.body);
+        : await dbUpsertBusinessCard(ctx.user, req.body, ctx.businessId);
     res.json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update digital business card.' });
+    sendRouteError(res, err, 400, 'Failed to update digital business card.');
   }
 });
 
@@ -626,7 +688,8 @@ app.post('/api/business-card/ai-draft', async (req, res) => {
     const draft = await designBusinessCardWithGemini(promptText.trim(), snapshot, lang);
     res.json({ draft });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'AI card designer failed.' });
+    const status = err instanceof GeminiApiError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'AI card designer failed.' });
   }
 });
 
@@ -643,10 +706,10 @@ app.post('/api/feedback', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoCreateFeedback({ title, description }).snapshot
-        : await dbCreateFeedback(ctx.user, { title, description });
+        : await dbCreateFeedback(ctx.user, { title, description }, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to submit feedback.' });
+    sendRouteError(res, err, 400, 'Failed to submit feedback.');
   }
 });
 
@@ -667,10 +730,10 @@ app.post('/api/issues', async (req, res) => {
     const snapshot =
       ctx.mode === 'demo'
         ? demoCreateIssueReport(payload).snapshot
-        : await dbCreateIssueReport(ctx.user, payload);
+        : await dbCreateIssueReport(ctx.user, payload, ctx.businessId);
     res.status(201).json({ snapshot });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to submit issue report.' });
+    sendRouteError(res, err, 400, 'Failed to submit issue report.');
   }
 });
 
@@ -692,7 +755,8 @@ app.post('/api/voice/transcribe', async (req, res) => {
     const transcript = await transcribeAudioWithGemini(audioBase64, mimeType || 'audio/webm', lang);
     res.json({ transcript });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to transcribe audio.' });
+    const status = err instanceof GeminiApiError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to transcribe audio.' });
   }
 });
 
@@ -793,7 +857,7 @@ app.post('/api/voice/command', async (req, res) => {
         updatedSnap =
           ctx.mode === 'demo'
             ? demoCreateSale(saleInput).snapshot
-            : await dbCreateSale(ctx.user, saleInput);
+            : await dbCreateSale(ctx.user, saleInput, ctx.businessId);
         actionSummary = `Recorded Sale: ${saleInput.items[0].productName} · ₹${computedAmount.toLocaleString('en-IN')} (${paymentMode})`;
       } else {
         res.status(400).json({ error: 'A positive Rupee amount is needed before saving this sale.' });
@@ -811,7 +875,7 @@ app.post('/api/voice/command', async (req, res) => {
         updatedSnap =
           ctx.mode === 'demo'
             ? demoCreateExpense(expInput).snapshot
-            : await dbCreateExpense(ctx.user, expInput);
+            : await dbCreateExpense(ctx.user, expInput, ctx.businessId);
         actionSummary = `Recorded Expense: ${expInput.title} · ₹${expInput.amount.toLocaleString('en-IN')}`;
       } else {
         actionSummary = 'Amount is needed before saving this expense.';
@@ -829,7 +893,7 @@ app.post('/api/voice/command', async (req, res) => {
         updatedSnap =
           ctx.mode === 'demo'
             ? demoRecordCredit(crInput).snapshot
-            : await dbRecordCredit(ctx.user, crInput);
+            : await dbRecordCredit(ctx.user, crInput, ctx.businessId);
         actionSummary = `Recorded Udhaar: ${parsed.customerName} · +₹${parsed.amount.toLocaleString('en-IN')}`;
       } else {
         actionSummary = 'Customer name and amount are needed for Udhaar.';
@@ -846,7 +910,7 @@ app.post('/api/voice/command', async (req, res) => {
         updatedSnap =
           ctx.mode === 'demo'
             ? demoRecordPayment(payInput).snapshot
-            : await dbRecordPayment(ctx.user, payInput);
+            : await dbRecordPayment(ctx.user, payInput, ctx.businessId);
         actionSummary = `Payment Received: ${parsed.customerName} · ₹${parsed.amount.toLocaleString('en-IN')}`;
       } else {
         actionSummary = 'Customer name and amount are needed for payment.';
@@ -866,7 +930,7 @@ app.post('/api/voice/command', async (req, res) => {
         updatedSnap =
           ctx.mode === 'demo'
             ? demoUpsertProduct(prodInput).snapshot
-            : await dbUpsertProduct(ctx.user, prodInput);
+            : await dbUpsertProduct(ctx.user, prodInput, ctx.businessId);
         actionSummary = `Updated Inventory: ${parsed.itemName} (${op} ${parsed.quantity})`;
       } else {
         actionSummary = 'Product name and quantity are needed to update inventory.';
@@ -882,7 +946,7 @@ app.post('/api/voice/command', async (req, res) => {
       updatedSnap =
         ctx.mode === 'demo'
           ? demoCreateReminder(remInput).snapshot
-          : await dbCreateReminder(ctx.user, remInput);
+          : await dbCreateReminder(ctx.user, remInput, ctx.businessId);
       actionSummary = `Reminder Created: ${remInput.title} (${remInput.dueDate})`;
     } else if (parsed.intent === 'QUERY_REPORT') {
       queryReport = {
@@ -909,7 +973,11 @@ app.post('/api/voice/command', async (req, res) => {
 
     res.json({ result, snapshot: updatedSnap });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to process voice command.' });
+    if (err instanceof GeminiApiError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    sendRouteError(res, err, 500, 'Failed to process voice command.');
   }
 });
 
@@ -938,7 +1006,8 @@ app.post('/api/voice/speak', async (req, res) => {
     const { audioBase64, mimeType } = await synthesizeSpeechWithGemini(text.trim());
     res.json({ audioBase64, mimeType });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to synthesize speech.' });
+    const status = err instanceof GeminiApiError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to synthesize speech.' });
   }
 });
 
@@ -957,7 +1026,8 @@ app.post('/api/copilot', async (req, res) => {
     const answer = await askBusinessCopilotWithGemini(question.trim(), snapshot, lang);
     res.json({ answer });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'AI Co-Pilot error.' });
+    const status = err instanceof GeminiApiError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'AI Co-Pilot error.' });
   }
 });
 
@@ -972,7 +1042,8 @@ app.post('/api/reports/insights', async (req, res) => {
     const insights = await generateBusinessInsightsWithGemini(snapshot, lang);
     res.json({ insights });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate AI advice.' });
+    const status = err instanceof GeminiApiError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to generate AI advice.' });
   }
 });
 
@@ -987,7 +1058,8 @@ app.post('/api/reports/briefing', async (req, res) => {
     const briefing = await generateDailyBriefingWithGemini(snapshot, lang);
     res.json({ briefing });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate daily briefing.' });
+    const status = err instanceof GeminiApiError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to generate daily briefing.' });
   }
 });
 
@@ -1027,22 +1099,28 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   const http = await import('node:http');
   const httpServer = http.createServer(app);
+  let viteServer: { close: () => Promise<void> } | null = null;
+
+  httpServer.on('clientError', (err, socket) => {
+    if (socket.writable && !(err as NodeJS.ErrnoException)?.code?.includes('ECONNRESET')) {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    } else {
+      socket.destroy();
+    }
+  });
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr:
-          process.env.DISABLE_HMR === 'true'
-            ? false
-            : {
-                server: httpServer,
-                clientPort: 443,
-              },
+        hmr: {
+          server: httpServer,
+        },
       },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distDir = path.join(__dirname, 'dist');
@@ -1051,6 +1129,30 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  let isShuttingDown = false;
+  const shutdown = async () => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    try {
+      if (viteServer) {
+        await viteServer.close();
+      }
+      if (typeof httpServer.closeAllConnections === 'function') {
+        httpServer.closeAllConnections();
+      }
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+        setTimeout(resolve, 1500);
+      });
+    } catch {
+      // Ignore shutdown errors
+    }
+    process.exit(0);
+  };
+
+  process.once('SIGTERM', () => void shutdown());
+  process.once('SIGINT', () => void shutdown());
 
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`VyapaarVoice server running on http://0.0.0.0:${port}`);

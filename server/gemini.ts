@@ -18,6 +18,15 @@ const LANGUAGE_LABELS: Record<LanguageCode, string> = {
 const PRIMARY_TEXT_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_TEXT_MODEL = 'gemini-3.1-flash-lite';
 
+export class GeminiApiError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 500) {
+    super(message);
+    this.name = 'GeminiApiError';
+    this.statusCode = statusCode;
+  }
+}
+
 function getAiClient(apiVersion?: 'v1beta'): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
@@ -143,13 +152,13 @@ async function generateTextWithResilience(
       lastError = err;
       const info = formatGeminiError(err);
       if (!info.retryable) {
-        throw new Error(info.message);
+        throw new GeminiApiError(info.message, info.status);
       }
     }
   }
 
   const finalInfo = formatGeminiError(lastError);
-  throw new Error(finalInfo.message);
+  throw new GeminiApiError(finalInfo.message, finalInfo.status);
 }
 
 function summarizeSnapshotForPrompt(snap: BusinessWorkspaceSnapshot): string {
@@ -197,31 +206,71 @@ export async function transcribeAudioWithGemini(
   mimeType: string,
   languageHint: LanguageCode
 ): Promise<string> {
-  const ai = getAiClient();
   const langLabel = LANGUAGE_LABELS[languageHint] || 'Hindi, Marathi, Gujarati, Kannada, Telugu, Tamil, or English';
   const normalizedMime = (mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const promptText = `Transcribe this Indian small-business voice command accurately in its spoken language (${langLabel}). Preserve numbers, Rupee amounts, customer names, and product names faithfully. Return only the clean transcription text without quotes or extra commentary.`;
 
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-transcribe',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: normalizedMime,
-              data: base64Audio,
+  const attempts: Array<{
+    apiVersion?: 'v1beta';
+    model: string;
+    thinking?: ThinkingLevel;
+    delayMs?: number;
+  }> = [
+    { apiVersion: 'v1beta', model: 'gemini-3.5-transcribe', delayMs: 0 },
+    { apiVersion: 'v1beta', model: 'gemini-3.5-transcribe', delayMs: 600 },
+    { model: PRIMARY_TEXT_MODEL, thinking: ThinkingLevel.LOW, delayMs: 300 },
+    { model: FALLBACK_TEXT_MODEL, thinking: ThinkingLevel.MINIMAL, delayMs: 300 },
+  ];
+
+  let lastErr: unknown;
+  let sawEmptySuccess = false;
+  for (const attempt of attempts) {
+    if (attempt.delayMs) {
+      await sleep(attempt.delayMs);
+    }
+    const ai = getAiClient(attempt.apiVersion);
+    try {
+      const response = await ai.models.generateContent({
+        model: attempt.model,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: normalizedMime,
+                data: base64Audio,
+              },
             },
-          },
-          {
-            text: `Transcribe this Indian small-business voice command accurately in its spoken language (${langLabel}). Preserve numbers, Rupee amounts, customer names, and product names faithfully. Return only the clean transcription text without quotes or extra commentary.`,
-          },
-        ],
-      },
-    });
-    return (response.text ?? '').trim();
-  } catch (err) {
-    throw new Error(formatGeminiError(err).message);
+            { text: promptText },
+          ],
+        },
+        ...(attempt.thinking
+          ? {
+              config: {
+                thinkingConfig: { thinkingLevel: attempt.thinking },
+              },
+            }
+          : {}),
+      });
+      const text = (response.text ?? '').trim();
+      if (text) return text;
+      sawEmptySuccess = true;
+    } catch (err) {
+      lastErr = err;
+      const info = formatGeminiError(err);
+      const isModelNotFound =
+        info.status === 404 ||
+        /not found|not supported for generatecontent/i.test(info.message);
+      if (!info.retryable && !isModelNotFound) {
+        throw new GeminiApiError(info.message, info.status);
+      }
+    }
   }
+
+  if (sawEmptySuccess && !lastErr) {
+    return '';
+  }
+  const finalInfo = formatGeminiError(lastErr);
+  throw new GeminiApiError(finalInfo.message, finalInfo.status);
 }
 
 function parseModelJson<T>(rawText: string, contextLabel: string): T {
@@ -435,42 +484,52 @@ export async function synthesizeSpeechWithGemini(
   text: string
 ): Promise<{ audioBase64: string; mimeType: string }> {
   const ai = getAiClient('v1beta');
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash-lite-tts',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text,
-              speechMetadata: {
-                style: 'Warm, clear, helpful Indian business assistant',
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await sleep(500);
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.8-flash-lite-tts',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text,
+                speechMetadata: {
+                  style: 'Warm, clear, helpful Indian business assistant',
+                },
               },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Kore' },
             },
-          ],
-        },
-      ],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: 'Kore' },
           },
         },
-      },
-    });
+      });
 
-    const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-    const base64Audio = inline?.data;
-    if (!base64Audio) {
-      throw new Error('Speech synthesis did not return audio data.');
+      const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      const base64Audio = inline?.data;
+      if (!base64Audio) {
+        throw new Error('Speech synthesis did not return audio data.');
+      }
+      return {
+        audioBase64: base64Audio,
+        mimeType: inline?.mimeType || 'audio/wav',
+      };
+    } catch (err) {
+      lastErr = err;
+      const info = formatGeminiError(err);
+      if (!info.retryable) {
+        throw new GeminiApiError(info.message, info.status);
+      }
     }
-    return {
-      audioBase64: base64Audio,
-      mimeType: inline?.mimeType || 'audio/wav',
-    };
-  } catch (err) {
-    throw new Error(formatGeminiError(err).message);
   }
+  const finalInfo = formatGeminiError(lastErr);
+  throw new GeminiApiError(finalInfo.message, finalInfo.status);
 }

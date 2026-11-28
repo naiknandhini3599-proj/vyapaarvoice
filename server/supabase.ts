@@ -50,36 +50,90 @@ export async function verifySupabaseUser(req: Request): Promise<User | null> {
   return data.user;
 }
 
-export async function checkSupabaseSchemaReady(): Promise<{ ready: boolean; error?: string }> {
+const REQUIRED_TABLES = [
+  'profiles',
+  'businesses',
+  'business_members',
+  'customers',
+  'products',
+  'sales',
+  'sale_items',
+  'expenses',
+  'credit_transactions',
+  'payments',
+  'sales_returns',
+  'stock_movements',
+  'business_reminders',
+  'business_cards',
+  'feedback_requests',
+  'issue_reports',
+  'audit_logs',
+] as const;
+
+export async function checkSupabaseSchemaReady(): Promise<{
+  ready: boolean;
+  missingTables: string[];
+  error?: string;
+}> {
   const admin = getSupabaseAdminClient();
   if (!admin) {
-    return { ready: false, error: 'SUPABASE_SERVICE_ROLE_KEY is not configured.' };
-  }
-  const [profCheck, bizCheck] = await Promise.all([
-    admin.from('profiles').select('id').limit(1),
-    admin.from('businesses').select('id').limit(1),
-  ]);
-  const err = profCheck.error || bizCheck.error;
-  if (err) {
     return {
       ready: false,
-      error: `${err.message} (Run supabase/migrations/001_initial_schema.sql in Supabase SQL Editor)`,
+      missingTables: [...REQUIRED_TABLES],
+      error: 'SUPABASE_SERVICE_ROLE_KEY is not configured.',
     };
   }
-  return { ready: true };
+  const results = await Promise.all(
+    REQUIRED_TABLES.map(async (table) => {
+      const { error } = await admin.from(table).select('id').limit(1);
+      return { table, error };
+    })
+  );
+
+  const missing = results.filter((r) => Boolean(r.error));
+  if (missing.length > 0) {
+    return {
+      ready: false,
+      missingTables: missing.map((m) => m.table),
+      error: `${missing[0].error?.message} (Run supabase/migrations/001_initial_schema.sql in Supabase SQL Editor)`,
+    };
+  }
+  return { ready: true, missingTables: [] };
+}
+
+async function checkSupabaseAuthReachable(url: string, anonKey: string): Promise<boolean> {
+  if (!url || !anonKey) return false;
+  try {
+    const res = await fetch(`${url}/auth/v1/settings`, {
+      headers: { apikey: anonKey },
+      signal: AbortSignal.timeout(4000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
   const { url, anonKey, serviceRoleKey } = getServerSupabaseConfig();
-  const schemaStatus = url && serviceRoleKey ? await checkSupabaseSchemaReady() : { ready: false };
+  const [schemaStatus, authReachable] = await Promise.all([
+    url && serviceRoleKey
+      ? checkSupabaseSchemaReady()
+      : Promise.resolve({ ready: false, missingTables: [...REQUIRED_TABLES], error: undefined }),
+    checkSupabaseAuthReachable(url, anonKey),
+  ]);
+  const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
 
   return {
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    geminiConfigured: geminiReady,
+    speechConfigured: geminiReady,
     supabaseConfigured: Boolean(url && anonKey),
     supabaseAdminConfigured: Boolean(url && serviceRoleKey),
+    supabaseAuthReachable: authReachable,
     supabaseSchemaReady: schemaStatus.ready,
+    missingTables: schemaStatus.missingTables,
     schemaError: schemaStatus.error,
-    viteHmrMode: 'http-server-port-443',
+    viteHmrMode: 'http-server-same-origin',
     supportedLanguages: ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'],
   };
 }
