@@ -25,6 +25,9 @@ export async function apiFetchJson<T = unknown>(
   if (!headers.has('Accept')) {
     headers.set('Accept', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'fetch');
+  }
 
   const response = await fetch(url, {
     ...init,
@@ -40,13 +43,15 @@ export async function apiFetchJson<T = unknown>(
     console.error('[VyapaarVoice API Error] Expected JSON but received non-JSON response', {
       url,
       status: response.status,
+      redirected: response.redirected,
+      responseUrl: response.url,
       contentType: contentType || 'unknown',
       snippet,
     });
     const looksLikeHtml = trimmed.startsWith('<!') || trimmed.startsWith('<html');
     throw new ApiRequestError(
       looksLikeHtml
-        ? `Server returned an HTML page instead of JSON (HTTP ${response.status} from ${url}). Please verify the API route and restart the server.`
+        ? `Server returned an HTML page instead of JSON (HTTP ${response.status} from ${url}${response.redirected ? ` -> ${response.url}` : ''}). Please verify the API route and restart the server.`
         : `Server returned unexpected content (${contentType || 'unknown'}, HTTP ${response.status}) for ${url}.`,
       {
         status: response.status,

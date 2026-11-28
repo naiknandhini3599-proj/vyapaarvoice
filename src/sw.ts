@@ -28,7 +28,7 @@ interface SwGlobalScope {
 declare const self: SwGlobalScope;
 const sw = self;
 
-const SW_CACHE_VERSION = 'v2';
+const SW_CACHE_VERSION = 'v3';
 const PAGES_CACHE = `vv-pages-${SW_CACHE_VERSION}`;
 const FONTS_CACHE = `vv-google-fonts-${SW_CACHE_VERSION}`;
 const IMAGES_CACHE = `vv-images-${SW_CACHE_VERSION}`;
@@ -47,9 +47,13 @@ registerRoute(
     url.pathname.startsWith(`${appBasePath}api/`) ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/auth/') ||
+    url.pathname.startsWith('/__/auth/') ||
     url.pathname.endsWith('/sw.js') ||
     url.pathname.endsWith('/dev-sw.js') ||
     url.hostname.endsWith('.supabase.co') ||
+    url.hostname.endsWith('.firebaseapp.com') ||
+    url.hostname === 'identitytoolkit.googleapis.com' ||
+    url.hostname === 'securetoken.googleapis.com' ||
     url.hostname === 'generativelanguage.googleapis.com',
   new NetworkOnly()
 );
@@ -69,6 +73,7 @@ registerRoute(
       denylist: [
         /\/api(?:\/|$)/,
         /\/auth(?:\/|$)/,
+        /\/__\/auth(?:\/|$)/,
         /\/sw\.js$/,
         /\/dev-sw\.js/,
         /\/manifest\.webmanifest$/,

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
+import type { User as FirebaseUser } from 'firebase/auth';
 import type {
   AppModuleId,
   AuthUserProfile,
@@ -10,7 +11,18 @@ import type {
 } from '../shared/types.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from './i18n/translations.ts';
 import { apiFetchJson, ApiRequestError } from './lib/api.ts';
-import { getAppBasePath, getOAuthCallbackUrl, isEmbeddedFrame, mapAuthError } from './lib/authHelpers.ts';
+import { getAppBasePath, isEmbeddedFrame, mapAuthError } from './lib/authHelpers.ts';
+import {
+  clearPendingFirebaseRedirect,
+  consumeFirebaseRedirectResult,
+  firebaseSignOut,
+  getFirebaseAuthClient,
+  getFreshFirebaseIdToken,
+  initFirebaseRuntimeConfig,
+  isFirebaseClientConfigured,
+  signInWithFirebaseGoogle,
+  subscribeFirebaseIdToken,
+} from './lib/firebaseAuth.ts';
 import { getSupabaseBrowserClient, initSupabaseRuntimeConfig } from './lib/supabase.ts';
 import {
   listOutboxItems,
@@ -152,6 +164,25 @@ function buildAuthUserFromSessionUser(
     businessType: String(meta.business_type || 'Kirana & General Store'),
     businessLocation: String(meta.business_location || ''),
     mode: 'supabase',
+    authProvider: 'supabase',
+  };
+}
+
+function buildAuthUserFromFirebaseUser(
+  fbUser: FirebaseUser,
+  fallbackLang: LanguageCode = 'en'
+): AuthUserProfile {
+  return {
+    id: fbUser.uid,
+    email: fbUser.email || '',
+    fullName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Shop Owner',
+    mobileNumber: fbUser.phoneNumber || '',
+    preferredLanguage: fallbackLang,
+    businessName: 'My Business',
+    businessType: 'Kirana & General Store',
+    businessLocation: '',
+    mode: 'supabase',
+    authProvider: 'firebase',
   };
 }
 
@@ -214,11 +245,13 @@ export function App() {
   const passwordRecoveryModeRef = useRef(false);
   const manualSignOutRef = useRef(false);
   const authModeRef = useRef<'supabase' | 'demo' | null>(null);
+  const authProviderRef = useRef<'firebase' | 'supabase' | 'demo' | null>(null);
   const languageRef = useRef<LanguageCode>(language);
   const loadedWorkspaceKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     authModeRef.current = authUser?.mode || null;
+    authProviderRef.current = authUser?.authProvider || (authUser?.mode === 'demo' ? 'demo' : null);
   }, [authUser]);
 
   useEffect(() => {
@@ -310,7 +343,12 @@ export function App() {
   }, []);
 
   const loadWorkspace = useCallback(
-    async (mode: 'supabase' | 'demo', token: string | null, bizIdOverride?: string | null) => {
+    async (
+      mode: 'supabase' | 'demo',
+      token: string | null,
+      bizIdOverride?: string | null,
+      retriedFreshToken = false
+    ): Promise<void> => {
       setLoadingWorkspace(true);
       setErrorMsg(null);
       setSchemaNotReady(false);
@@ -329,6 +367,7 @@ export function App() {
         }
 
         const json = await apiFetchJson<{
+          success?: boolean;
           snapshot?: BusinessWorkspaceSnapshot;
           needsBusinessSetup?: boolean;
           suggestedProfile?: {
@@ -371,12 +410,28 @@ export function App() {
       } catch (err) {
         if (err instanceof ApiRequestError) {
           if (err.status === 401 && mode === 'supabase') {
+            if (authProviderRef.current === 'firebase' && !retriedFreshToken) {
+              const refreshedToken = await getFreshFirebaseIdToken(true);
+              if (refreshedToken) {
+                setAccessToken(refreshedToken);
+                await loadWorkspace(mode, refreshedToken, bizIdOverride, true);
+                return;
+              }
+            }
             const supabase = getSupabaseBrowserClient();
             manualSignOutRef.current = true;
-            await supabase?.auth.signOut().catch(() => {});
+            try {
+              await Promise.all([
+                firebaseSignOut().catch(() => {}),
+                supabase?.auth.signOut().catch(() => {}) || Promise.resolve(),
+              ]);
+            } finally {
+              manualSignOutRef.current = false;
+            }
             if (typeof window !== 'undefined') {
               window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_KEY);
             }
+            loadedWorkspaceKeyRef.current = null;
             setRequestedBusinessId(null);
             setAuthUser(null);
             setAccessToken(null);
@@ -490,7 +545,7 @@ export function App() {
     void refreshOutboxList();
   }, [refreshOutboxList]);
 
-  // Real Supabase session restoration, OAuth callback & password recovery handler
+  // Unified Firebase Google Auth + Supabase session restoration, redirect handling & password recovery
   useEffect(() => {
     const callbackInfo = readCallbackParams();
     if (callbackInfo.isRecovery) {
@@ -503,7 +558,8 @@ export function App() {
     }
 
     let mounted = true;
-    let unsubscribe: (() => void) | null = null;
+    let unsubscribeSupabase: (() => void) | null = null;
+    let unsubscribeFirebase: (() => void) | null = null;
 
     const cleanCallbackUrl = () => {
       if (!callbackInfo.hasAuthParams || typeof window === 'undefined') return;
@@ -514,22 +570,76 @@ export function App() {
       window.history.replaceState({}, '', nextUrl);
     };
 
+    const applyFirebaseUser = async (fbUser: FirebaseUser): Promise<boolean> => {
+      const idToken = await fbUser.getIdToken().catch(() => null);
+      if (!mounted || !idToken) return false;
+      manualSignOutRef.current = false;
+      const profile = buildAuthUserFromFirebaseUser(fbUser, languageRef.current);
+      setAccessToken(idToken);
+      setAuthUser((prev) => {
+        if (prev?.authProvider === 'firebase' && prev.id === profile.id) {
+          return prev;
+        }
+        return profile;
+      });
+      setAuthBannerMsg(null);
+      setScreenMode('workspace');
+      return true;
+    };
+
     const initAuth = async () => {
-      await initSupabaseRuntimeConfig();
+      await Promise.all([initFirebaseRuntimeConfig(), initSupabaseRuntimeConfig()]);
       if (!mounted) return;
 
-      const supabase = getSupabaseBrowserClient();
-      if (!supabase) {
-        if (callbackInfo.autoGoogleOAuth || callbackInfo.isCallbackRoute) {
-          setAuthBannerMsg('Google Sign-In requires Supabase Authentication configuration.');
-          setAuthInitialView(callbackInfo.requestedAuthView);
-          setScreenMode('auth');
+      const redirectOutcome = await consumeFirebaseRedirectResult();
+      if (!mounted) return;
+
+      const firebaseAuth = getFirebaseAuthClient();
+      if (firebaseAuth) {
+        unsubscribeFirebase = subscribeFirebaseIdToken(async (fbUser) => {
+          if (!mounted) return;
+          if (fbUser) {
+            await applyFirebaseUser(fbUser);
+            cleanCallbackUrl();
+            setAuthChecking(false);
+            return;
+          }
+          if (authProviderRef.current === 'firebase') {
+            loadedWorkspaceKeyRef.current = null;
+            setAccessToken(null);
+            setAuthUser(null);
+            setSnapshot(null);
+            setNeedsBusinessSetup(false);
+            if (!manualSignOutRef.current) {
+              setAuthBannerMsg('Your session has expired. Please sign in again.');
+              setAuthInitialView('login');
+              setScreenMode('auth');
+            }
+            manualSignOutRef.current = false;
+          }
+        });
+      }
+
+      const activeFbUser = redirectOutcome.user || firebaseAuth?.currentUser || null;
+      if (activeFbUser && !callbackInfo.errorText) {
+        const applied = await applyFirebaseUser(activeFbUser);
+        if (applied) {
+          cleanCallbackUrl();
+          setAuthChecking(false);
+          return;
         }
+      }
+
+      if (redirectOutcome.error) {
+        setAuthBannerMsg(mapAuthError(redirectOutcome.error, 'oauth'));
+        setAuthInitialView('login');
+        setScreenMode('auth');
         cleanCallbackUrl();
         setAuthChecking(false);
         return;
       }
 
+      const supabase = getSupabaseBrowserClient();
       const applySession = (session: Session | null, eventName?: string) => {
         if (eventName === 'PASSWORD_RECOVERY' || (passwordRecoveryModeRef.current && session?.user)) {
           passwordRecoveryModeRef.current = true;
@@ -562,6 +672,11 @@ export function App() {
           return;
         }
 
+        // Ignore empty Supabase session notifications when the active session is Firebase or Demo Mode
+        if (authProviderRef.current === 'firebase' || authModeRef.current === 'demo') {
+          return;
+        }
+
         setAccessToken(null);
         if (eventName === 'SIGNED_OUT') {
           const wasSupabase = authModeRef.current === 'supabase';
@@ -584,55 +699,57 @@ export function App() {
       const pkceCode = searchParams?.get('code');
       let pkceResolved = !pkceCode;
 
-      const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (supabase) {
+        const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+          if (!mounted) return;
+          if (event === 'PASSWORD_RECOVERY') {
+            passwordRecoveryModeRef.current = true;
+          }
+          if (callbackInfo.errorText && !session) {
+            return;
+          }
+          applySession(session, event);
+          if (pkceCode && (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session) {
+            pkceResolved = true;
+            cleanCallbackUrl();
+            setAuthChecking(false);
+          }
+        });
+        unsubscribeSupabase = () => sub.subscription.unsubscribe();
+
+        const { data, error } = await supabase.auth.getSession();
         if (!mounted) return;
-        if (event === 'PASSWORD_RECOVERY') {
-          passwordRecoveryModeRef.current = true;
+        if (error && callbackInfo.hasAuthParams) {
+          setAuthBannerMsg(mapAuthError(error, 'oauth'));
+          setAuthInitialView('login');
+          setScreenMode('auth');
         }
-        if (callbackInfo.errorText && !session) {
-          return;
-        }
-        applySession(session, event);
-        if (pkceCode && (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session) {
+        if (!callbackInfo.errorText && data.session) {
+          applySession(data.session);
           pkceResolved = true;
           cleanCallbackUrl();
           setAuthChecking(false);
+          return;
         }
-      });
-      unsubscribe = () => sub.subscription.unsubscribe();
-
-      const { data, error } = await supabase.auth.getSession();
-      if (!mounted) return;
-      if (error && callbackInfo.hasAuthParams) {
-        setAuthBannerMsg(mapAuthError(error, 'oauth'));
-        setAuthInitialView('login');
-        setScreenMode('auth');
-      }
-      if (!callbackInfo.errorText && data.session) {
-        applySession(data.session);
-        pkceResolved = true;
-        cleanCallbackUrl();
-        setAuthChecking(false);
-        return;
       }
 
       // If opened in a standalone browser tab from an embedded preview (?oauth=google),
-      // immediately launch Google OAuth here in the top-level window where PKCE storage & redirects succeed.
+      // launch Firebase Google Sign-In directly in this top-level browser tab.
       if (callbackInfo.autoGoogleOAuth && !isEmbeddedFrame() && !callbackInfo.errorText && !pkceCode) {
         cleanCallbackUrl();
         setAuthInitialView(callbackInfo.requestedAuthView);
         setScreenMode('auth');
+        if (!isFirebaseClientConfigured()) {
+          setAuthBannerMsg('Google Sign-In requires Firebase Authentication configuration.');
+          setAuthChecking(false);
+          return;
+        }
         try {
-          const { data: oauthData, error: oauthErr } = await supabase.auth.signInWithOAuth({
-            provider: 'google',
-            options: {
-              redirectTo: getOAuthCallbackUrl(),
-              queryParams: { prompt: 'select_account' },
-            },
-          });
-          if (oauthErr) throw oauthErr;
-          if (!oauthData?.url) {
-            throw new Error('Google Sign-In redirect URL could not be generated.');
+          const res = await signInWithFirebaseGoogle({ preferRedirect: true });
+          if (res.mode === 'popup' && res.user && mounted) {
+            await applyFirebaseUser(res.user);
+            setAuthChecking(false);
+            return;
           }
           window.setTimeout(() => {
             if (mounted) setAuthChecking(false);
@@ -646,8 +763,7 @@ export function App() {
         }
       }
 
-      if (!pkceResolved && pkceCode) {
-        // Wait for Supabase PKCE exchange to settle, verify once more, and surface a clear error if unverified
+      if (supabase && !pkceResolved && pkceCode) {
         window.setTimeout(async () => {
           if (!mounted || pkceResolved) return;
           const retry = await supabase.auth.getSession().catch(() => ({ data: { session: null }, error: null }));
@@ -657,7 +773,7 @@ export function App() {
             pkceResolved = true;
           } else if (!callbackInfo.errorText) {
             setAuthBannerMsg(
-              mapAuthError(retry.error || 'PKCE verification expired or did not complete.', 'oauth')
+              mapAuthError(retry.error || 'Authentication callback verification expired or did not complete.', 'oauth')
             );
             setAuthInitialView('login');
             setScreenMode('auth');
@@ -668,7 +784,7 @@ export function App() {
         return;
       }
 
-      if (callbackInfo.isCallbackRoute && !callbackInfo.errorText && !data.session) {
+      if (callbackInfo.isCallbackRoute && !callbackInfo.errorText) {
         setAuthBannerMsg('Google Sign-In did not return a verified session. Please try Continue with Google again.');
         setAuthInitialView('login');
         setScreenMode('auth');
@@ -685,7 +801,8 @@ export function App() {
 
     return () => {
       mounted = false;
-      unsubscribe?.();
+      unsubscribeSupabase?.();
+      unsubscribeFirebase?.();
     };
   }, []);
 
@@ -765,7 +882,7 @@ export function App() {
     setLanguage(newLang);
     if (!authUser) return;
     const supabase = getSupabaseBrowserClient();
-    if (supabase && authUser.mode === 'supabase') {
+    if (supabase && authUser.mode === 'supabase' && authUser.authProvider !== 'firebase') {
       await supabase.auth.updateUser({ data: { preferred_language: newLang } }).catch(() => {});
     }
     if (snapshot) {
@@ -797,6 +914,7 @@ export function App() {
       businessType: 'Kirana & General Store',
       businessLocation: 'Pune, Maharashtra',
       mode: 'demo',
+      authProvider: 'demo',
     });
     setAccessToken(null);
     setActiveModule('overview');
@@ -806,10 +924,14 @@ export function App() {
   const handleSignOut = async () => {
     manualSignOutRef.current = true;
     passwordRecoveryModeRef.current = false;
+    clearPendingFirebaseRedirect();
     const supabase = getSupabaseBrowserClient();
     try {
-      if (supabase && authUser?.mode === 'supabase') {
-        await supabase.auth.signOut().catch(() => {});
+      if (authUser?.mode === 'supabase') {
+        await Promise.all([
+          firebaseSignOut().catch(() => {}),
+          supabase ? supabase.auth.signOut().catch(() => {}) : Promise.resolve(),
+        ]);
       }
     } finally {
       manualSignOutRef.current = false;
@@ -817,6 +939,7 @@ export function App() {
     if (typeof window !== 'undefined') {
       window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_KEY);
     }
+    loadedWorkspaceKeyRef.current = null;
     setRequestedBusinessId(null);
     setAuthUser(null);
     setAccessToken(null);
@@ -852,7 +975,7 @@ export function App() {
     setSetupBusy(true);
     try {
       const supabase = getSupabaseBrowserClient();
-      if (supabase) {
+      if (supabase && authUser?.authProvider !== 'firebase') {
         await supabase.auth
           .updateUser({
             data: {
@@ -984,16 +1107,23 @@ export function App() {
             setScreenMode('auth');
           }
         }}
-        onAuthenticated={async (profile) => {
+        onAuthenticated={async (profile, tokenOverride) => {
           if (profile.mode === 'demo') {
             handleEnterDemoMode();
             return;
           }
           passwordRecoveryModeRef.current = false;
           setAuthBannerMsg(null);
-          const supabase = getSupabaseBrowserClient();
-          const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
-          setAccessToken(data.session?.access_token || null);
+          let resolvedToken = tokenOverride || null;
+          if (!resolvedToken && profile.authProvider === 'firebase') {
+            resolvedToken = await getFreshFirebaseIdToken();
+          }
+          if (!resolvedToken) {
+            const supabase = getSupabaseBrowserClient();
+            const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
+            resolvedToken = data.session?.access_token || null;
+          }
+          setAccessToken(resolvedToken);
           setAuthUser(profile);
           setLanguage(profile.preferredLanguage);
           setActiveModule('overview');
@@ -1429,14 +1559,45 @@ export function App() {
           </form>
         </div>
       ) : !snapshot ? (
-        <div className="space-y-4">
-          <div className="h-40 vv-surface-butter rounded-3xl animate-pulse" />
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-            {[1, 2, 3, 4].map((n) => (
-              <div key={n} className="h-28 vv-surface-3d rounded-2xl animate-pulse" />
-            ))}
+        loadingWorkspace || !errorMsg ? (
+          <div className="space-y-4">
+            <div className="vv-surface-butter rounded-3xl p-5 text-sm font-medium text-[#4A321F] flex items-center gap-3">
+              <div className="w-4 h-4 rounded-full border-2 border-orange-600 border-t-transparent animate-spin" />
+              <span>Loading your VyapaarVoice workspace...</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+              {[1, 2, 3, 4].map((n) => (
+                <div key={n} className="h-28 vv-surface-3d rounded-2xl animate-pulse" />
+              ))}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="vv-surface-3d rounded-3xl p-6 sm:p-8 max-w-2xl mx-auto space-y-4 border border-red-200">
+            <div className="space-y-1">
+              <div className="text-xs font-bold uppercase tracking-wide text-red-700">
+                Signed in as {authUser.email || authUser.fullName} — Workspace Load Failed
+              </div>
+              <h2 className="text-lg font-bold text-[#291D14]">Unable to load business workspace</h2>
+              <p className="text-xs text-[#5C4328] leading-relaxed">{errorMsg}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => void loadWorkspace(authUser.mode, accessToken, requestedBusinessId)}
+                className="px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl hover:brightness-105"
+              >
+                Retry Loading Workspace
+              </button>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="px-4 py-2 text-xs font-semibold bg-[#FDECC2] border border-amber-400/70 text-[#3B2313] rounded-xl hover:bg-[#FDE2A4]"
+              >
+                Sign Out
+              </button>
+            </div>
+          </div>
+        )
       ) : (
         <ErrorBoundary resetKey={activeModule}>{renderActiveModule()}</ErrorBoundary>
       )}

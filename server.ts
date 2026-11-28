@@ -14,10 +14,12 @@ import type {
   SupportTicketItem,
   VoiceActionResult,
 } from './shared/types.ts';
+import { getFirebasePublicConfig, isFirebaseAuthConfigured } from './server/firebase.ts';
 import {
   getSystemDiagnostics,
   isSupabaseAdminConfigured,
-  verifySupabaseUser,
+  resolveAuthenticatedUser,
+  WorkspaceServiceError,
 } from './server/supabase.ts';
 import {
   createDemoUndoSnapshot,
@@ -267,9 +269,13 @@ async function verifyAdminAccess(req: Request, res: Response): Promise<{ actor: 
   const adminEmails = getConfiguredAdminEmails();
   const authHeader = req.headers.authorization || '';
   if (authHeader.startsWith('Bearer ') && adminEmails.size > 0) {
-    const user = await verifySupabaseUser(req);
-    if (user?.email && adminEmails.has(user.email.toLowerCase())) {
-      return { actor: user.email };
+    try {
+      const authRes = await resolveAuthenticatedUser(req);
+      if (authRes.user?.email && adminEmails.has(authRes.user.email.toLowerCase())) {
+        return { actor: authRes.user.email };
+      }
+    } catch {
+      // Fall through to admin token / 401 checks
     }
   }
 
@@ -301,15 +307,27 @@ async function resolveContext(req: Request, res: Response): Promise<WorkspaceCon
     : undefined;
 
   if (authHeader.startsWith('Bearer ')) {
-    const user = await verifySupabaseUser(req);
-    if (!user) {
-      res.status(401).json({
-        code: 'INVALID_SESSION',
-        error: 'Invalid or expired authentication session. Please sign in again.',
+    try {
+      const authRes = await resolveAuthenticatedUser(req);
+      if (!authRes.user) {
+        res.status(401).json({
+          code: authRes.errorCode || 'INVALID_SESSION',
+          error: authRes.errorMessage || 'Invalid or expired authentication session. Please sign in again.',
+        });
+        return null;
+      }
+      return { mode: 'supabase', user: authRes.user, businessId: requestedBizHeader };
+    } catch (err) {
+      if (err instanceof WorkspaceServiceError) {
+        res.status(err.statusCode).json({ code: err.code, error: err.message });
+        return null;
+      }
+      res.status(500).json({
+        code: 'AUTH_BRIDGE_ERROR',
+        error: err instanceof Error ? err.message : 'Unable to verify authentication session.',
       });
       return null;
     }
-    return { mode: 'supabase', user, businessId: requestedBizHeader };
   }
 
   if (isDemoHeader) {
@@ -351,15 +369,18 @@ app.get('/api/diagnostics', async (_req, res) => {
   res.json(await getSystemDiagnostics());
 });
 
-// Public runtime configuration for Docker/container builds where VITE_* vars are set at runtime
+// Public runtime configuration for Docker/container builds where client config is loaded at runtime
 app.get('/api/public-config', async (_req, res) => {
   const diagnostics = await getSystemDiagnostics();
   const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
   const supabaseAnonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+  const firebaseConfig = getFirebasePublicConfig();
   res.json({
     supabaseUrl,
     supabaseAnonKey,
     supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
+    firebaseConfig,
+    firebaseConfigured: isFirebaseAuthConfigured(),
     geminiConfigured: diagnostics.geminiConfigured,
     adminSupportConfigured: Boolean(diagnostics.adminSupportConfigured),
     vapidPublicKey: getVapidPublicKey(),
@@ -503,10 +524,11 @@ app.get('/api/workspace', async (req, res) => {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
     const snapshot = await getSnapshotForContext(ctx);
-    res.json({ snapshot });
+    res.json({ success: true, snapshot });
   } catch (err) {
     if (err instanceof BusinessOnboardingRequiredError) {
       res.json({
+        success: true,
         needsBusinessSetup: true,
         suggestedProfile: err.suggestedProfile,
       });
@@ -1984,6 +2006,22 @@ async function startServer() {
     }
   });
 
+  const apiFallbackGuard = (req: Request, res: Response, next: express.NextFunction) => {
+    const reqPath = req.path || '';
+    if (
+      reqPath === '/api' ||
+      reqPath.startsWith('/api/') ||
+      (basePrefix && (reqPath === `${basePrefix}/api` || reqPath.startsWith(`${basePrefix}/api/`)))
+    ) {
+      res.status(404).json({
+        code: 'API_NOT_FOUND',
+        error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+      });
+      return;
+    }
+    next();
+  };
+
   if (!isProd) {
     // Serve valid Web App Manifest in development without triggering dev-sw.js redirects
     app.get([`${basePrefix}/manifest.webmanifest`, '/manifest.webmanifest'], (_req, res) => {
@@ -2025,6 +2063,8 @@ async function startServer() {
       );
     }
 
+    app.use(apiFallbackGuard);
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -2043,6 +2083,8 @@ async function startServer() {
         `Production frontend bundle not found at ${distIndexPath}. Run "npm run build" before starting the production server.`
       );
     }
+
+    app.use(apiFallbackGuard);
 
     // Serve Service Worker directly with exact JS MIME type, no-cache headers, and zero redirects BEFORE static/SPA fallback
     app.get([`${basePrefix}/sw.js`, '/sw.js'], (_req, res) => {
@@ -2106,12 +2148,13 @@ async function startServer() {
       if (
         reqPath.startsWith('/api/') ||
         reqPath === '/api' ||
+        (basePrefix && (reqPath === `${basePrefix}/api` || reqPath.startsWith(`${basePrefix}/api/`))) ||
         reqPath.startsWith(`${basePrefix}/assets/`) ||
         reqPath.startsWith('/assets/') ||
         /\/workbox-[^/]+\.js$/i.test(reqPath) ||
         /\.(?:js|mjs|css|map|png|jpe?g|webp|svg|ico|woff2?|webmanifest|json|txt)$/i.test(reqPath)
       ) {
-        res.status(404).json({ error: `Static asset not found: ${reqPath}` });
+        res.status(404).json({ error: `Resource not found: ${reqPath}` });
         return;
       }
       res.setHeader('Cache-Control', 'no-cache, must-revalidate');

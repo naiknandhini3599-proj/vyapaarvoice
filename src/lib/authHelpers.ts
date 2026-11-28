@@ -35,8 +35,51 @@ export function mapAuthError(
 ): string {
   const raw = err instanceof Error ? err.message : String(err || 'Authentication request failed.');
   const errName = err instanceof Error ? err.name.toLowerCase() : '';
+  const errCode =
+    typeof (err as { code?: unknown })?.code === 'string'
+      ? (err as { code: string }).code.toLowerCase()
+      : '';
   const lower = raw.toLowerCase();
 
+  if (
+    errCode === 'auth/popup-closed-by-user' ||
+    errCode === 'auth/cancelled-popup-request' ||
+    lower.includes('popup-closed-by-user') ||
+    lower.includes('cancelled-popup-request')
+  ) {
+    return 'Google Sign-In was cancelled before completion. Click Continue with Google to try again.';
+  }
+  if (errCode === 'auth/popup-blocked' || lower.includes('popup-blocked')) {
+    return 'Chrome blocked the sign-in popup window. Allow popups for this site or try again to continue via redirect.';
+  }
+  if (errCode === 'auth/unauthorized-domain' || lower.includes('unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `This domain (${host}) is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (
+    errCode === 'auth/operation-not-allowed' ||
+    lower.includes('operation-not-allowed') ||
+    lower.includes('provider is not enabled') ||
+    lower.includes('unsupported provider')
+  ) {
+    return 'Google Sign-In is not enabled in Firebase Authentication → Sign-in method → Google yet.';
+  }
+  if (errCode === 'auth/network-request-failed' || lower.includes('network-request-failed')) {
+    return 'Network error while contacting Google authentication servers. Check your internet connection and try again.';
+  }
+  if (errCode === 'auth/user-disabled' || lower.includes('user-disabled')) {
+    return 'This account has been disabled or is not authorized to sign in.';
+  }
+  if (
+    errCode === 'auth/user-token-expired' ||
+    errCode === 'auth/invalid-user-token' ||
+    lower.includes('refresh_token_not_found') ||
+    lower.includes('session_expired') ||
+    lower.includes('jwt expired') ||
+    lower.includes('id-token-expired')
+  ) {
+    return 'Your authentication session has expired. Please sign in again.';
+  }
   if (lower.includes('invalid login credentials')) {
     return 'Incorrect email or password. Please check your credentials and try again.';
   }
@@ -52,16 +95,13 @@ export function mapAuthError(
   if (lower.includes('unable to validate email') || lower.includes('invalid email')) {
     return 'Please enter a valid email address.';
   }
-  if (lower.includes('provider is not enabled') || lower.includes('unsupported provider')) {
-    return 'Google Sign-In is not enabled in Supabase Authentication → Providers → Google yet.';
-  }
   if (
     lower.includes('redirect_uri') ||
     lower.includes('redirect url') ||
     lower.includes('redirect_to') ||
     lower.includes('not allowed')
   ) {
-    return 'Google OAuth redirect URL is not allowlisted. Verify Supabase Redirect URLs and Google Cloud Authorized Redirect URIs.';
+    return 'Google OAuth redirect URL is not allowlisted. Verify Authorized domains and OAuth Redirect URIs in Firebase Console.';
   }
   if (lower.includes('pkce') || lower.includes('code verifier') || lower.includes('bad_oauth_callback')) {
     return 'Sign-in verification expired before returning to VyapaarVoice. Please try Continue with Google again.';
@@ -74,10 +114,7 @@ export function mapAuthError(
   ) {
     return 'Google Sign-In was cancelled before completion. You can try again anytime.';
   }
-  if (lower.includes('refresh_token_not_found') || lower.includes('session_expired') || lower.includes('jwt expired')) {
-    return 'Your authentication session has expired. Please sign in again.';
-  }
-  if (lower.includes('rate limit') || lower.includes('too many requests')) {
+  if (lower.includes('rate limit') || lower.includes('too many requests') || errCode === 'auth/too-many-requests') {
     return 'Too many authentication attempts. Please wait a minute and try again.';
   }
   if (

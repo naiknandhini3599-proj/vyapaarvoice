@@ -15,6 +15,7 @@ import {
 import type { AuthUserProfile, LanguageCode, SystemDiagnostics } from '../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from '../i18n/translations.ts';
 import { getOAuthCallbackUrl, getStandaloneGoogleLaunchUrl, isEmbeddedFrame, mapAuthError } from '../lib/authHelpers.ts';
+import { isFirebaseClientConfigured, signInWithFirebaseGoogle } from '../lib/firebaseAuth.ts';
 import { getSupabaseBrowserClient, isSupabaseClientConfigured } from '../lib/supabase.ts';
 import { VyapaarLogo } from './VyapaarLogo.tsx';
 
@@ -26,7 +27,7 @@ interface AuthScreenProps {
   externalBannerMsg?: string | null;
   onClearExternalBanner?: () => void;
   onBackToLanding: () => void;
-  onAuthenticated: (profile: AuthUserProfile) => void;
+  onAuthenticated: (profile: AuthUserProfile, tokenOverride?: string) => void;
   onRecoveryComplete?: () => void;
 }
 
@@ -70,6 +71,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const t = TRANSLATIONS[language];
   const supabaseReady = isSupabaseClientConfigured();
+  const firebaseReady = isFirebaseClientConfigured();
 
   useEffect(() => {
     setView(initialView);
@@ -122,21 +124,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setNeedsEmailConfirmFor(null);
     onClearExternalBanner?.();
 
-    const supabase = getSupabaseBrowserClient();
-    if (!supabase) {
-      setErrorMsg('Google Sign-In requires Supabase Authentication configuration.');
-      return;
-    }
-
-    if (diagnostics?.supabaseAuthReachable && diagnostics.googleAuthEnabled === false) {
-      setErrorMsg('Google Sign-In is not enabled in Supabase Authentication → Providers → Google yet.');
-      return;
-    }
-
     const framed = isEmbeddedFrame();
     if (framed) {
-      // Inside an embedded preview iframe, Google blocks OAuth framing and partitioned storage isolates PKCE verifiers.
-      // Open the deployed application URL in a standalone browser tab where Google OAuth starts and completes natively.
+      // Inside an embedded preview iframe, Google blocks OAuth framing and partitioned storage isolates auth state.
+      // Open the deployed application URL in a standalone browser tab where Firebase Google Sign-In runs natively.
       const standaloneUrl = getStandaloneGoogleLaunchUrl(view === 'register' ? 'register' : 'login');
       if (!standaloneUrl) {
         setErrorMsg('Could not resolve standalone application URL.');
@@ -168,22 +159,34 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
-    const redirectTo = getCallbackUrl();
+    if (!isFirebaseClientConfigured()) {
+      setErrorMsg('Google Sign-In requires Firebase Authentication configuration.');
+      return;
+    }
+
     setBusy(true);
     try {
-      const { data, error } = await supabase.auth.signInWithOAuth({
-        provider: 'google',
-        options: {
-          redirectTo,
-          queryParams: {
-            prompt: 'select_account',
+      const result = await signInWithFirebaseGoogle();
+      if (result.mode === 'popup' && result.user) {
+        const idToken = await result.user.getIdToken();
+        onAuthenticated(
+          {
+            id: result.user.uid,
+            email: result.user.email || '',
+            fullName: result.user.displayName || result.user.email?.split('@')[0] || 'Shop Owner',
+            mobileNumber: result.user.phoneNumber || '',
+            preferredLanguage: language,
+            businessName: 'My Business',
+            businessType: 'Kirana & General Store',
+            businessLocation: '',
+            mode: 'supabase',
+            authProvider: 'firebase',
           },
-        },
-      });
-      if (error) throw error;
-      if (!data?.url) {
-        throw new Error('Google Sign-In redirect URL could not be created. Please try again.');
+          idToken
+        );
+        return;
       }
+      // Redirect mode initiated: keep loading spinner visible while browser redirects to Google
     } catch (err) {
       setErrorMsg(mapAuthError(err, 'oauth'));
       setBusy(false);
@@ -233,6 +236,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           businessType: String(meta.business_type || 'Kirana & General Store'),
           businessLocation: String(meta.business_location || ''),
           mode: 'supabase',
+          authProvider: 'supabase',
         });
       }
     } catch (err) {
@@ -348,6 +352,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           businessType,
           businessLocation: cleanLocation,
           mode: 'supabase',
+          authProvider: 'supabase',
         });
       } else {
         setInfoMsg(
@@ -528,8 +533,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               <div className="space-y-1.5 text-[#432818]">
                 <div className="flex items-center justify-between">
                   <span>Account Authentication</span>
-                  <span className={supabaseReady ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'}>
-                    {supabaseReady ? 'Ready' : 'Setup Needed'}
+                  <span className={firebaseReady || supabaseReady ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'}>
+                    {firebaseReady || supabaseReady ? 'Ready' : 'Setup Needed'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">

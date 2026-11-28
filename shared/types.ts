@@ -544,6 +544,7 @@ export interface PublicStorefrontPayload {
 export interface SystemDiagnostics {
   geminiConfigured: boolean;
   speechConfigured?: boolean;
+  firebaseAuthConfigured?: boolean;
   supabaseConfigured: boolean;
   supabaseAdminConfigured: boolean;
   supabaseAuthReachable?: boolean;
@@ -569,6 +570,7 @@ export interface AuthUserProfile {
   businessType: string;
   businessLocation: string;
   mode: 'supabase' | 'demo';
+  authProvider?: 'firebase' | 'supabase' | 'demo';
 }
 
 export type AppModuleId =

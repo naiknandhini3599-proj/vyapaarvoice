@@ -1,6 +1,12 @@
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
 import type { Request } from 'express';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import type { SystemDiagnostics } from '../shared/types.ts';
+import {
+  isFirebaseAuthConfigured,
+  looksLikeFirebaseIdToken,
+  verifyFirebaseIdToken,
+} from './firebase.ts';
 
 export function getServerSupabaseConfig() {
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
@@ -10,6 +16,17 @@ export function getServerSupabaseConfig() {
 }
 
 let cachedAdmin: SupabaseClient | null = null;
+
+export class WorkspaceServiceError extends Error {
+  statusCode: number;
+  code: string;
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = 'WorkspaceServiceError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
 
 export function isSupabaseAdminConfigured(): boolean {
   const { url, serviceRoleKey } = getServerSupabaseConfig();
@@ -53,6 +70,190 @@ export async function verifySupabaseUser(req: Request): Promise<User | null> {
   const { data, error } = await admin.auth.getUser(token);
   if (error || !data.user) return null;
   return data.user;
+}
+
+const firebaseToSupabaseUserCache = new Map<string, { user: User; expiresAt: number }>();
+const FIREBASE_USER_CACHE_TTL_MS = 5 * 60 * 1000;
+
+async function findSupabaseUserForFirebase(
+  admin: SupabaseClient,
+  firebaseUid: string,
+  verifiedEmail: string | null
+): Promise<User | null> {
+  let page = 1;
+  const perPage = 200;
+  let emailMatchedUser: User | null = null;
+
+  while (page <= 25) {
+    const { data, error } = await admin.auth.admin.listUsers({ page, perPage });
+    if (error) {
+      throw new WorkspaceServiceError(
+        503,
+        'SUPABASE_AUTH_LOOKUP_FAILED',
+        `Unable to verify business account mapping in Supabase: ${error.message}`
+      );
+    }
+    const users = data?.users || [];
+    for (const candidate of users) {
+      const appMeta = (candidate.app_metadata || {}) as Record<string, unknown>;
+      const userMeta = (candidate.user_metadata || {}) as Record<string, unknown>;
+      if (appMeta.firebase_uid === firebaseUid || userMeta.firebase_uid === firebaseUid) {
+        return candidate;
+      }
+      if (verifiedEmail && candidate.email?.toLowerCase() === verifiedEmail && !emailMatchedUser) {
+        emailMatchedUser = candidate;
+      }
+    }
+    if (users.length < perPage) break;
+    page += 1;
+  }
+
+  return emailMatchedUser;
+}
+
+async function resolveSupabaseUserForFirebase(decoded: DecodedIdToken): Promise<User> {
+  const cached = firebaseToSupabaseUserCache.get(decoded.uid);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.user;
+  }
+
+  const admin = getSupabaseAdminClient();
+  if (!admin) {
+    throw new WorkspaceServiceError(
+      503,
+      'SUPABASE_ADMIN_NOT_CONFIGURED',
+      'Supabase server service-role access is not configured (SUPABASE_SERVICE_ROLE_KEY missing). Configure it to load your business workspace.'
+    );
+  }
+
+  const verifiedEmail =
+    typeof decoded.email === 'string' && decoded.email.trim() && decoded.email_verified === true
+      ? decoded.email.trim().toLowerCase()
+      : null;
+
+  if (!verifiedEmail) {
+    throw new WorkspaceServiceError(
+      403,
+      'VERIFIED_EMAIL_REQUIRED',
+      'Google Sign-In must provide a verified email address to access your VyapaarVoice ledger.'
+    );
+  }
+
+  const displayName =
+    (typeof decoded.name === 'string' && decoded.name.trim()) ||
+    verifiedEmail.split('@')[0] ||
+    'Shop Owner';
+  const avatarUrl = typeof decoded.picture === 'string' ? decoded.picture : '';
+
+  let matchedUser = await findSupabaseUserForFirebase(admin, decoded.uid, verifiedEmail);
+
+  if (matchedUser) {
+    const appMeta = (matchedUser.app_metadata || {}) as Record<string, unknown>;
+    const userMeta = (matchedUser.user_metadata || {}) as Record<string, unknown>;
+    if (appMeta.firebase_uid !== decoded.uid || (!userMeta.full_name && displayName)) {
+      const { data: updated } = await admin.auth.admin.updateUserById(matchedUser.id, {
+        app_metadata: {
+          ...appMeta,
+          firebase_uid: decoded.uid,
+        },
+        user_metadata: {
+          ...userMeta,
+          firebase_uid: decoded.uid,
+          full_name: userMeta.full_name || displayName,
+          avatar_url: userMeta.avatar_url || avatarUrl,
+        },
+      });
+      if (updated?.user) {
+        matchedUser = updated.user;
+      }
+    }
+    firebaseToSupabaseUserCache.set(decoded.uid, {
+      user: matchedUser,
+      expiresAt: Date.now() + FIREBASE_USER_CACHE_TTL_MS,
+    });
+    return matchedUser;
+  }
+
+  const { data: created, error: createErr } = await admin.auth.admin.createUser({
+    email: verifiedEmail,
+    email_confirm: true,
+    app_metadata: {
+      firebase_uid: decoded.uid,
+      auth_provider: 'firebase_google',
+    },
+    user_metadata: {
+      full_name: displayName,
+      avatar_url: avatarUrl,
+      firebase_uid: decoded.uid,
+      auth_provider: 'firebase_google',
+    },
+  });
+
+  if (createErr || !created?.user) {
+    // Handle concurrent creation race by re-checking existing account
+    const retryExisting = await findSupabaseUserForFirebase(admin, decoded.uid, verifiedEmail);
+    if (retryExisting) {
+      firebaseToSupabaseUserCache.set(decoded.uid, {
+        user: retryExisting,
+        expiresAt: Date.now() + FIREBASE_USER_CACHE_TTL_MS,
+      });
+      return retryExisting;
+    }
+    throw new WorkspaceServiceError(
+      500,
+      'USER_PROVISION_FAILED',
+      `Unable to link your Google account to your business profile: ${createErr?.message || 'Unknown error'}`
+    );
+  }
+
+  firebaseToSupabaseUserCache.set(decoded.uid, {
+    user: created.user,
+    expiresAt: Date.now() + FIREBASE_USER_CACHE_TTL_MS,
+  });
+  return created.user;
+}
+
+export interface ResolvedAuthResult {
+  user: User | null;
+  provider?: 'firebase' | 'supabase';
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export async function resolveAuthenticatedUser(req: Request): Promise<ResolvedAuthResult> {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return { user: null };
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return { user: null, errorCode: 'INVALID_SESSION', errorMessage: 'Authentication token is empty.' };
+  }
+
+  if (looksLikeFirebaseIdToken(token)) {
+    const verification = await verifyFirebaseIdToken(token);
+    if (!verification.decoded) {
+      return {
+        user: null,
+        provider: 'firebase',
+        errorCode: verification.errorCode || 'INVALID_FIREBASE_TOKEN',
+        errorMessage: verification.errorMessage || 'Invalid or expired Firebase authentication token.',
+      };
+    }
+    const mappedUser = await resolveSupabaseUserForFirebase(verification.decoded);
+    return { user: mappedUser, provider: 'firebase' };
+  }
+
+  const supabaseUser = await verifySupabaseUser(req);
+  if (!supabaseUser) {
+    return {
+      user: null,
+      provider: 'supabase',
+      errorCode: 'INVALID_SESSION',
+      errorMessage: 'Invalid or expired authentication session. Please sign in again.',
+    };
+  }
+  return { user: supabaseUser, provider: 'supabase' };
 }
 
 const REQUIRED_TABLES = [
@@ -134,6 +335,7 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
     checkSupabaseAuthStatus(url, anonKey),
   ]);
   const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const firebaseAuthConfigured = isFirebaseAuthConfigured();
   const adminSupportConfigured = Boolean(
     process.env.ADMIN_EMAILS?.trim() || process.env.ADMIN_SUPPORT_PASSCODE?.trim()
   );
@@ -146,10 +348,11 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
   return {
     geminiConfigured: geminiReady,
     speechConfigured: geminiReady,
+    firebaseAuthConfigured,
     supabaseConfigured: Boolean(url && anonKey),
     supabaseAdminConfigured: Boolean(url && serviceRoleKey),
     supabaseAuthReachable: authStatus.reachable,
-    googleAuthEnabled: authStatus.googleEnabled,
+    googleAuthEnabled: firebaseAuthConfigured || authStatus.googleEnabled,
     supabaseSchemaReady: schemaStatus.ready,
     adminSupportConfigured,
     localPersistenceEnabled,

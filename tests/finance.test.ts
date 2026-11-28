@@ -588,4 +588,52 @@ test('authHelpers maps OAuth error scenarios clearly and defaults standalone in 
   const secErr = new Error('Permission denied');
   secErr.name = 'SecurityError';
   assert.doesNotMatch(mapAuthError(secErr, 'oauth'), /embedded preview frames/i);
+
+  // Firebase Authentication error codes
+  assert.match(mapAuthError({ code: 'auth/popup-closed-by-user', message: 'Firebase: Error' }, 'oauth'), /cancelled/i);
+  assert.match(mapAuthError({ code: 'auth/popup-blocked', message: 'Firebase: Error' }, 'oauth'), /popup/i);
+  assert.match(mapAuthError({ code: 'auth/unauthorized-domain', message: 'Firebase: Error' }, 'oauth'), /Authorized domains/i);
+  assert.match(mapAuthError({ code: 'auth/operation-not-allowed', message: 'Firebase: Error' }, 'oauth'), /not enabled/i);
+  assert.match(mapAuthError({ code: 'auth/network-request-failed', message: 'Firebase: Error' }, 'oauth'), /Network error/i);
+  assert.match(mapAuthError({ code: 'auth/user-disabled', message: 'Firebase: Error' }, 'oauth'), /disabled/i);
+  assert.match(mapAuthError({ code: 'auth/user-token-expired', message: 'Firebase: Error' }, 'oauth'), /expired/i);
 });
+
+test('Server Firebase verifier loads project config, detects Firebase JWTs, and rejects forged/invalid tokens', async () => {
+  const { getFirebaseProjectId, looksLikeFirebaseIdToken, verifyFirebaseIdToken } = await import('../server/firebase.ts');
+
+  const projectId = getFirebaseProjectId();
+  assert.ok(projectId && projectId.length > 0);
+
+  const fakeFirebasePayload = Buffer.from(
+    JSON.stringify({
+      iss: `https://securetoken.google.com/${projectId}`,
+      aud: projectId,
+      sub: 'firebase-uid-123',
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    })
+  ).toString('base64url');
+  const fakeHeader = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const forgedFirebaseJwt = `${fakeHeader}.${fakeFirebasePayload}.invalidsignature`;
+
+  const nonFirebasePayload = Buffer.from(
+    JSON.stringify({
+      iss: 'https://example.supabase.co/auth/v1',
+      aud: 'authenticated',
+      sub: 'supabase-uid-123',
+    })
+  ).toString('base64url');
+  const nonFirebaseJwt = `${fakeHeader}.${nonFirebasePayload}.sig`;
+
+  assert.equal(looksLikeFirebaseIdToken(forgedFirebaseJwt), true);
+  assert.equal(looksLikeFirebaseIdToken(nonFirebaseJwt), false);
+
+  const emptyRes = await verifyFirebaseIdToken('');
+  assert.equal(emptyRes.decoded, null);
+  assert.equal(emptyRes.errorCode, 'MISSING_TOKEN');
+
+  const forgedRes = await verifyFirebaseIdToken(forgedFirebaseJwt);
+  assert.equal(forgedRes.decoded, null);
+  assert.ok(forgedRes.errorCode === 'INVALID_FIREBASE_TOKEN' || forgedRes.errorCode === 'FIREBASE_TOKEN_EXPIRED');
+});
+
