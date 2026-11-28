@@ -23,11 +23,15 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   email TEXT,
   mobile_number TEXT,
   preferred_language TEXT NOT NULL DEFAULT 'en'
-    CHECK (preferred_language IN ('en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta')),
+    CHECK (preferred_language IN ('en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish')),
   avatar_url TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS profiles_preferred_language_check;
+ALTER TABLE public.profiles ADD CONSTRAINT profiles_preferred_language_check
+  CHECK (preferred_language IN ('en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'));
 
 -- 2. BUSINESSES
 CREATE TABLE IF NOT EXISTS public.businesses (
@@ -42,7 +46,7 @@ CREATE TABLE IF NOT EXISTS public.businesses (
   logo_url TEXT NOT NULL DEFAULT '',
   currency TEXT NOT NULL DEFAULT 'INR',
   preferred_language TEXT NOT NULL DEFAULT 'en'
-    CHECK (preferred_language IN ('en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta')),
+    CHECK (preferred_language IN ('en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish')),
   gst_registered BOOLEAN NOT NULL DEFAULT FALSE,
   gstin TEXT,
   slug TEXT UNIQUE,
@@ -53,6 +57,9 @@ CREATE TABLE IF NOT EXISTS public.businesses (
 ALTER TABLE public.businesses ADD COLUMN IF NOT EXISTS owner_name TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.businesses ADD COLUMN IF NOT EXISTS address TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.businesses ADD COLUMN IF NOT EXISTS logo_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.businesses DROP CONSTRAINT IF EXISTS businesses_preferred_language_check;
+ALTER TABLE public.businesses ADD CONSTRAINT businesses_preferred_language_check
+  CHECK (preferred_language IN ('en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'));
 
 -- 3. BUSINESS_MEMBERS (Supports multi-member ownership & staff access control)
 CREATE TABLE IF NOT EXISTS public.business_members (
@@ -121,6 +128,9 @@ CREATE TABLE IF NOT EXISTS public.products (
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.products ADD COLUMN IF NOT EXISTS show_in_storefront BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS brand TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS sku TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS barcode TEXT NOT NULL DEFAULT '';
 
 -- 6. SALES
 CREATE TABLE IF NOT EXISTS public.sales (
@@ -269,6 +279,8 @@ CREATE TABLE IF NOT EXISTS public.business_reminders (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.business_reminders ADD COLUMN IF NOT EXISTS last_notified_at TIMESTAMPTZ;
+
 -- 14. BUSINESS_CARDS
 CREATE TABLE IF NOT EXISTS public.business_cards (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -285,9 +297,14 @@ CREATE TABLE IF NOT EXISTS public.business_cards (
   categories TEXT[] NOT NULL DEFAULT '{}',
   is_published BOOLEAN NOT NULL DEFAULT FALSE,
   public_slug TEXT UNIQUE,
+  allow_pickup BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_delivery BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.business_cards ADD COLUMN IF NOT EXISTS allow_pickup BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.business_cards ADD COLUMN IF NOT EXISTS allow_delivery BOOLEAN NOT NULL DEFAULT TRUE;
 
 -- 15. FEEDBACK_REQUESTS
 CREATE TABLE IF NOT EXISTS public.feedback_requests (
@@ -481,6 +498,108 @@ CREATE POLICY "feedback_own" ON public.feedback_requests FOR ALL USING (user_id 
 
 DROP POLICY IF EXISTS "issues_own" ON public.issue_reports;
 CREATE POLICY "issues_own" ON public.issue_reports FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
+
+-- 18. AI_CONVERSATIONS & AI_MESSAGES (Persistent Co-Pilot chat history)
+CREATE TABLE IF NOT EXISTS public.ai_conversations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  business_id UUID NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT 'New Co-Pilot Chat',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.ai_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id UUID NOT NULL REFERENCES public.ai_conversations(id) ON DELETE CASCADE,
+  business_id UUID NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+  content TEXT NOT NULL,
+  detected_language TEXT,
+  language_mode TEXT NOT NULL DEFAULT 'auto',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 19. STOREFRONT_ORDERS & STOREFRONT_ORDER_ITEMS (Public QR Storefront Orders)
+CREATE TABLE IF NOT EXISTS public.storefront_orders (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  business_id UUID NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  order_code TEXT NOT NULL UNIQUE,
+  customer_name TEXT NOT NULL,
+  customer_phone TEXT NOT NULL,
+  customer_address TEXT DEFAULT '',
+  fulfillment_type TEXT NOT NULL CHECK (fulfillment_type IN ('pickup', 'delivery')),
+  payment_method TEXT NOT NULL CHECK (payment_method IN ('cash_on_pickup', 'pay_at_store', 'cash_on_delivery')),
+  notes TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'accepted', 'preparing', 'ready', 'completed', 'rejected', 'cancelled')),
+  total_amount NUMERIC(12,2) NOT NULL CHECK (total_amount >= 0),
+  sale_id UUID REFERENCES public.sales(id) ON DELETE SET NULL,
+  idempotency_key TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (business_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS public.storefront_order_items (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id UUID NOT NULL REFERENCES public.storefront_orders(id) ON DELETE CASCADE,
+  business_id UUID NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  product_id UUID REFERENCES public.products(id) ON DELETE SET NULL,
+  product_name TEXT NOT NULL,
+  quantity NUMERIC(12,3) NOT NULL CHECK (quantity > 0),
+  unit TEXT NOT NULL DEFAULT 'pcs',
+  unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+  line_total NUMERIC(12,2) NOT NULL CHECK (line_total >= 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 20. PUSH_SUBSCRIPTIONS (Browser Web Push notifications)
+CREATE TABLE IF NOT EXISTS public.push_subscriptions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  business_id UUID NOT NULL REFERENCES public.businesses(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  user_agent TEXT DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_products_barcode ON public.products(business_id, barcode) WHERE barcode <> '';
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_biz ON public.ai_conversations(business_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_messages_conv ON public.ai_messages(conversation_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_storefront_orders_biz ON public.storefront_orders(business_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_push_subs_biz ON public.push_subscriptions(business_id);
+
+DROP TRIGGER IF EXISTS trg_ai_conversations_updated ON public.ai_conversations;
+CREATE TRIGGER trg_ai_conversations_updated BEFORE UPDATE ON public.ai_conversations FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_storefront_orders_updated ON public.storefront_orders;
+CREATE TRIGGER trg_storefront_orders_updated BEFORE UPDATE ON public.storefront_orders FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+DROP TRIGGER IF EXISTS trg_push_subs_updated ON public.push_subscriptions;
+CREATE TRIGGER trg_push_subs_updated BEFORE UPDATE ON public.push_subscriptions FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+ALTER TABLE public.ai_conversations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.storefront_orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.storefront_order_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.push_subscriptions ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "ai_conversations_isolation" ON public.ai_conversations;
+CREATE POLICY "ai_conversations_isolation" ON public.ai_conversations FOR ALL USING (public.is_business_member(business_id)) WITH CHECK (public.is_business_member(business_id));
+
+DROP POLICY IF EXISTS "ai_messages_isolation" ON public.ai_messages;
+CREATE POLICY "ai_messages_isolation" ON public.ai_messages FOR ALL USING (public.is_business_member(business_id)) WITH CHECK (public.is_business_member(business_id));
+
+DROP POLICY IF EXISTS "storefront_orders_isolation" ON public.storefront_orders;
+CREATE POLICY "storefront_orders_isolation" ON public.storefront_orders FOR ALL USING (public.is_business_member(business_id)) WITH CHECK (public.is_business_member(business_id));
+
+DROP POLICY IF EXISTS "storefront_order_items_isolation" ON public.storefront_order_items;
+CREATE POLICY "storefront_order_items_isolation" ON public.storefront_order_items FOR ALL USING (public.is_business_member(business_id)) WITH CHECK (public.is_business_member(business_id));
+
+DROP POLICY IF EXISTS "push_subs_isolation" ON public.push_subscriptions;
+CREATE POLICY "push_subs_isolation" ON public.push_subscriptions FOR ALL USING (public.is_business_member(business_id)) WITH CHECK (public.is_business_member(business_id));
 
 -- Ensure roles and PostgREST schema cache are refreshed immediately
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;

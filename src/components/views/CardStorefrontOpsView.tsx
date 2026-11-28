@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
   BellRing,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -11,10 +12,12 @@ import {
   Loader2,
   Lock,
   MessageSquare,
+  Pencil,
   Plus,
   Printer,
   QrCode,
   RefreshCw,
+  Send,
   Settings,
   Shield,
   ShoppingBag,
@@ -23,10 +26,12 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import type {
   BusinessCardRecord,
+  BusinessReminderRecord,
   BusinessWorkspaceSnapshot,
   LanguageCode,
   SupportTicketItem,
@@ -34,13 +39,21 @@ import type {
 } from '../../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
+import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
+import { getSwRegistrationStatus, type SwRegistrationStatus } from '../../lib/swRegistration.ts';
 import { downloadBusinessCardPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
 import {
   getBrowserNotificationPermission,
+  getExistingPushSubscription,
+  isPushSupported,
   isReminderSoundMuted,
-  playReminderChime,
+  playReminderChimeDetailed,
   requestNotificationPermission,
+  sendTestPushNotification,
   setReminderSoundMuted,
+  snoozeReminderForMinutes,
+  subscribeBrowserToPush,
+  unsubscribeBrowserPush,
 } from '../../utils/notifications.ts';
 
 interface CardStorefrontOpsViewProps {
@@ -53,6 +66,8 @@ interface CardStorefrontOpsViewProps {
   apiHeaders: Record<string, string>;
   onSnapshotUpdate: (snap: BusinessWorkspaceSnapshot) => void;
   onOpenPublicStore: (slug: string) => void;
+  highlightReminderId?: string | null;
+  onClearHighlightReminder?: () => void;
 }
 
 export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
@@ -65,10 +80,22 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   apiHeaders,
   onSnapshotUpdate,
   onOpenPublicStore,
+  highlightReminderId,
+  onClearHighlightReminder,
 }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [swStatus, setSwStatus] = useState<SwRegistrationStatus>(() => getSwRegistrationStatus());
+
+  useEffect(() => {
+    const onSwStatus = (evt: Event) => {
+      const detail = (evt as CustomEvent<SwRegistrationStatus>).detail;
+      if (detail) setSwStatus(detail);
+    };
+    window.addEventListener('vv-sw-status', onSwStatus);
+    return () => window.removeEventListener('vv-sw-status', onSwStatus);
+  }, []);
 
   // Digital Business Card states
   const [templateId, setTemplateId] = useState<BusinessCardRecord['templateId']>(
@@ -80,6 +107,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [cardAddress, setCardAddress] = useState(snapshot.businessCard.address || snapshot.business.location || '');
   const [cardContact, setCardContact] = useState(snapshot.businessCard.contactNumber || snapshot.business.phone || '');
   const [isPublished, setIsPublished] = useState(Boolean(snapshot.businessCard.isPublished));
+  const [allowPickup, setAllowPickup] = useState(snapshot.businessCard.allowPickup !== false);
+  const [allowDelivery, setAllowDelivery] = useState(snapshot.businessCard.allowDelivery !== false);
   const [aiPrompt, setAiPrompt] = useState('');
   const [qrUrl, setQrUrl] = useState('');
   const [copiedLink, setCopiedLink] = useState(false);
@@ -90,10 +119,19 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [remDate, setRemDate] = useState(new Date().toISOString().slice(0, 10));
   const [remTime, setRemTime] = useState('10:00');
   const [remFilter, setRemFilter] = useState<'pending' | 'completed'>('pending');
+  const [editingRemId, setEditingRemId] = useState<string | null>(null);
+  const [editRemTitle, setEditRemTitle] = useState('');
+  const [editRemCat, setEditRemCat] = useState<'Payment' | 'Supplier' | 'Stock' | 'General'>('Payment');
+  const [editRemDate, setEditRemDate] = useState('');
+  const [editRemTime, setEditRemTime] = useState('10:00');
   const [soundMuted, setSoundMuted] = useState<boolean>(() => isReminderSoundMuted());
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
     getBrowserNotificationPermission()
   );
+  const [pushSupported] = useState<boolean>(() => isPushSupported());
+  const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const reminderRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Feedback & Issue states
   const [fbTitle, setFbTitle] = useState('');
@@ -131,7 +169,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
   const storeSlug = snapshot.businessCard.publicSlug || snapshot.business.slug;
   const publicStoreUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/?store=${encodeURIComponent(storeSlug)}` : '';
+    typeof window !== 'undefined' ? `${window.location.origin}/store/${encodeURIComponent(storeSlug)}` : '';
 
   useEffect(() => {
     setTemplateId(snapshot.businessCard.templateId || 'golden-3d');
@@ -141,7 +179,31 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     setCardAddress(snapshot.businessCard.address || snapshot.business.location || '');
     setCardContact(snapshot.businessCard.contactNumber || snapshot.business.phone || '');
     setIsPublished(Boolean(snapshot.businessCard.isPublished));
+    setAllowPickup(snapshot.businessCard.allowPickup !== false);
+    setAllowDelivery(snapshot.businessCard.allowDelivery !== false);
   }, [snapshot.businessCard, snapshot.business.location, snapshot.business.phone]);
+
+  useEffect(() => {
+    if (mode !== 'reminders' || !pushSupported) return;
+    void getExistingPushSubscription().then((sub) => {
+      setPushSubscribed(Boolean(sub));
+    });
+  }, [mode, pushSupported]);
+
+  useEffect(() => {
+    if (mode !== 'reminders' || !highlightReminderId) return;
+    const match = snapshot.reminders.find((r) => r.id === highlightReminderId);
+    if (match?.isCompleted) {
+      setRemFilter('completed');
+    } else if (match) {
+      setRemFilter('pending');
+    }
+    const timer = window.setTimeout(() => {
+      const el = reminderRefs.current[highlightReminderId];
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [mode, highlightReminderId, snapshot.reminders]);
 
   useEffect(() => {
     setProfName(snapshot.business.name);
@@ -204,6 +266,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
           contactNumber: cardContact.trim(),
           isPublished: nextPublish,
           publicSlug: storeSlug,
+          allowPickup,
+          allowDelivery,
         }),
       });
       if (!json.snapshot) throw new Error('Failed to save business card.');
@@ -222,14 +286,26 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     if (!remTitle.trim()) return;
     setBusy(true);
     setError(null);
+    setStatusMsg(null);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>('/api/reminders', {
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({ title: remTitle.trim(), category: remCat, dueDate: remDate, dueTime: remTime }),
+        url: '/api/reminders',
+        body: { title: remTitle.trim(), category: remCat, dueDate: remDate, dueTime: remTime },
+        label: `Create reminder: ${remTitle.trim()}`,
+        apiHeaders,
+        onSnapshotUpdate,
       });
-      if (!json.snapshot) throw new Error('Failed to create reminder.');
-      onSnapshotUpdate(json.snapshot);
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to create reminder.');
+      }
+      if (queuedOffline) {
+        setStatusMsg('Reminder saved offline — it will sync when back online.');
+      }
       setRemTitle('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create reminder.');
@@ -242,13 +318,106 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     setBusy(true);
     setError(null);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>(`/api/reminders/${id}/toggle`, {
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
         method: 'PATCH',
-        headers: { ...apiHeaders },
+        url: `/api/reminders/${id}/toggle`,
+        label: 'Toggle reminder completion',
+        apiHeaders,
+        onSnapshotUpdate,
       });
-      if (json.snapshot) onSnapshotUpdate(json.snapshot);
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to update reminder.');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update reminder.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartEditReminder = (r: BusinessReminderRecord) => {
+    setEditingRemId(r.id);
+    setEditRemTitle(r.title);
+    setEditRemCat(r.category);
+    setEditRemDate(r.dueDate);
+    setEditRemTime(r.dueTime || '10:00');
+    setError(null);
+  };
+
+  const handleSaveEditReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRemId || !editRemTitle.trim()) return;
+    setBusy(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
+        method: 'PATCH',
+        url: `/api/reminders/${editingRemId}`,
+        body: {
+          title: editRemTitle.trim(),
+          category: editRemCat,
+          dueDate: editRemDate,
+          dueTime: editRemTime,
+        },
+        label: `Edit reminder: ${editRemTitle.trim()}`,
+        apiHeaders,
+        onSnapshotUpdate,
+      });
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to update reminder.');
+      }
+      setEditingRemId(null);
+      setStatusMsg(queuedOffline ? 'Reminder update queued offline.' : 'Reminder updated.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update reminder.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSnoozeReminder = async (r: BusinessReminderRecord, minutes: number) => {
+    setBusy(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const base = new Date();
+      base.setMinutes(base.getMinutes() + minutes);
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const nextDate = `${base.getFullYear()}-${pad(base.getMonth() + 1)}-${pad(base.getDate())}`;
+      const nextTime = `${pad(base.getHours())}:${pad(base.getMinutes())}`;
+
+      snoozeReminderForMinutes(r.id, minutes);
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
+        method: 'PATCH',
+        url: `/api/reminders/${r.id}`,
+        body: {
+          dueDate: nextDate,
+          dueTime: nextTime,
+        },
+        label: `Snooze reminder "${r.title}"`,
+        apiHeaders,
+        onSnapshotUpdate,
+      });
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to snooze reminder.');
+      }
+      const friendly = minutes >= 1440 ? '1 day' : minutes >= 60 ? `${Math.round(minutes / 60)}h` : `${minutes}m`;
+      setStatusMsg(`Snoozed "${r.title}" by ${friendly} (${nextDate} at ${nextTime}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to snooze reminder.');
     } finally {
       setBusy(false);
     }
@@ -559,6 +728,24 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                   className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
                 />
               </div>
+              <div className="sm:col-span-2 flex flex-wrap items-center gap-5 pt-1">
+                <label className="inline-flex items-center gap-2 font-semibold text-stone-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowPickup}
+                    onChange={(e) => setAllowPickup(e.target.checked)}
+                  />
+                  <span>Allow Store Pickup on Storefront</span>
+                </label>
+                <label className="inline-flex items-center gap-2 font-semibold text-stone-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowDelivery}
+                    onChange={(e) => setAllowDelivery(e.target.checked)}
+                  />
+                  <span>Allow Home Delivery Orders</span>
+                </label>
+              </div>
             </div>
 
             <div className="flex justify-end">
@@ -747,14 +934,14 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
         )}
 
         {/* Alert Sound & Notification Controls */}
-        <div className="vv-surface-3d rounded-2xl p-5 space-y-3">
+        <div className="vv-surface-3d rounded-2xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <BellRing className="w-4 h-4 text-orange-600" />
               <div>
                 <div className="text-sm font-bold text-[#291D14]">Alert Sound &amp; Browser Notifications</div>
                 <div className="text-[11px] text-[#6E4E37]">
-                  Browser permission: <strong className="uppercase">{notifPerm}</strong> · Alerts trigger automatically when due reminders are open.
+                  Browser permission: <strong className="uppercase">{notifPerm}</strong> · Alerts chime and pop up automatically when due reminders fire.
                 </div>
               </div>
             </div>
@@ -762,8 +949,12 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  const played = await playReminderChime(true);
-                  setStatusMsg(played ? 'Played reminder chime.' : 'Audio playback was blocked by browser autoplay policy.');
+                  const res = await playReminderChimeDetailed(true);
+                  setStatusMsg(
+                    res.played
+                      ? 'Played reminder chime.'
+                      : res.reason || 'Audio playback was blocked by browser autoplay policy.'
+                  );
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
               >
@@ -788,23 +979,111 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                   onClick={async () => {
                     const perm = await requestNotificationPermission();
                     setNotifPerm(perm);
+                    if (perm === 'granted') {
+                      setStatusMsg('Browser notification permission granted.');
+                    }
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
                 >
                   <Bell className="w-3.5 h-3.5" />
-                  <span>Enable Browser Alerts</span>
+                  <span>{notifPerm === 'denied' ? 'Retry Permission' : 'Enable Browser Alerts'}</span>
                 </button>
               )}
             </div>
           </div>
 
           {notifPerm === 'denied' && (
-            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-[11px] text-red-800">
-              Browser notifications are currently blocked. Tap the lock icon next to the address bar → Site Settings → set Notifications to <strong>Allow</strong>, then refresh.
+            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-[11px] text-red-800 space-y-1">
+              <div className="font-semibold">Browser notifications are currently blocked for this site.</div>
+              <div>
+                Click the Lock / Site Info icon in your browser address bar → <strong>Site Settings</strong> → set{' '}
+                <strong>Notifications</strong> to <strong>Allow</strong>, then tap <strong>Retry Permission</strong> above.
+              </div>
             </div>
           )}
-          <div className="text-[11px] text-[#6E4E37]">
-            Note: In-tab alerts, sound chimes, and Service Worker notifications trigger while VyapaarVoice is open. Closed-browser background Web Push requires a dedicated VAPID push server.
+
+          {/* Background Web Push (VAPID) Controls */}
+          <div className="pt-3 border-t border-amber-200/70 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-[#291D14]">
+                Background Web Push Alerts (Closed-Browser / PWA)
+              </div>
+              <div className="text-[11px] text-[#6E4E37]">
+                {!pushSupported
+                  ? 'Web Push is unavailable in this browser/session (requires HTTPS/localhost with Push API).'
+                  : pushSubscribed
+                    ? 'Active: This device receives background push notifications even when VyapaarVoice tab is closed.'
+                    : 'Not subscribed on this device yet. Enable to receive due-reminder pushes in background.'}
+              </div>
+            </div>
+            {pushSupported && (
+              <div className="flex flex-wrap items-center gap-2">
+                {!pushSubscribed ? (
+                  <button
+                    type="button"
+                    disabled={pushBusy}
+                    onClick={async () => {
+                      setPushBusy(true);
+                      setError(null);
+                      const res = await subscribeBrowserToPush(apiHeaders);
+                      setNotifPerm(res.permission);
+                      setPushSubscribed(res.subscribed);
+                      setPushBusy(false);
+                      if (res.subscribed) {
+                        setStatusMsg('Background Web Push enabled on this browser.');
+                      } else if (res.error) {
+                        setError(res.error);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-60"
+                  >
+                    {pushBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BellRing className="w-3.5 h-3.5" />}
+                    <span>Enable Background Web Push</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={pushBusy}
+                      onClick={async () => {
+                        setPushBusy(true);
+                        setError(null);
+                        try {
+                          const res = await sendTestPushNotification(apiHeaders);
+                          setStatusMsg(
+                            res.sent > 0
+                              ? `Test push delivered to ${res.sent} subscribed device(s).`
+                              : 'Push triggered, but no active push subscription acknowledged delivery.'
+                          );
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'Test push failed.');
+                        } finally {
+                          setPushBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Send Test Push</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pushBusy}
+                      onClick={async () => {
+                        setPushBusy(true);
+                        await unsubscribeBrowserPush(apiHeaders);
+                        setPushSubscribed(false);
+                        setPushBusy(false);
+                        setStatusMsg('Background Web Push disabled on this device.');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-stone-700 rounded-xl hover:bg-red-50 hover:text-red-700"
+                    >
+                      <span>Disable Push</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -859,7 +1138,19 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
         <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-base font-bold text-[#291D14]">Your Reminders</h3>
+            <div className="flex items-center gap-2">
+              <h3 className="text-base font-bold text-[#291D14]">Your Reminders</h3>
+              {highlightReminderId && (
+                <button
+                  type="button"
+                  onClick={onClearHighlightReminder}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-orange-100 text-orange-800 rounded-md"
+                >
+                  <span>Opened from notification</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
             <div className="inline-flex p-1 bg-amber-100/80 rounded-xl text-xs">
               <button
                 type="button"
@@ -881,37 +1172,147 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
           {shownReminders.length === 0 ? (
             <p className="text-xs text-[#6E4E37] py-6 text-center">No {remFilter} reminders.</p>
           ) : (
-            <div className="space-y-2">
-              {shownReminders.map((r) => (
-                <div key={r.id} className="p-3.5 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => handleToggleReminder(r.id)}
-                      className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 ${
-                        r.isCompleted ? 'bg-orange-600 border-orange-600 text-white' : 'border-stone-300'
-                      }`}
-                    >
-                      {r.isCompleted && <Check className="w-3.5 h-3.5" />}
-                    </button>
-                    <div>
-                      <div className={`text-xs font-semibold ${r.isCompleted ? 'line-through text-stone-400' : 'text-stone-900'}`}>
-                        {r.title}
-                      </div>
-                      <div className="text-[11px] text-stone-500">
-                        {r.category} · Due {r.dueDate} {r.dueTime || ''}
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteReminder(r.id)}
-                    className="p-2 text-red-600 hover:bg-red-50 rounded-lg"
+            <div className="space-y-2.5">
+              {shownReminders.map((r) => {
+                const isHighlighted = highlightReminderId === r.id;
+                const isEditing = editingRemId === r.id;
+                return (
+                  <div
+                    key={r.id}
+                    ref={(el) => {
+                      reminderRefs.current[r.id] = el;
+                    }}
+                    className={`p-3.5 rounded-xl border transition-all ${
+                      isHighlighted
+                        ? 'bg-amber-50 border-orange-500 ring-2 ring-orange-300/70'
+                        : 'bg-[#FFFDF5] border-amber-200/80'
+                    }`}
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                    {isEditing ? (
+                      <form onSubmit={handleSaveEditReminder} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 items-center">
+                        <input
+                          type="text"
+                          required
+                          value={editRemTitle}
+                          onChange={(e) => setEditRemTitle(e.target.value)}
+                          className="lg:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                        />
+                        <select
+                          value={editRemCat}
+                          onChange={(e) => setEditRemCat(e.target.value as 'Payment' | 'Supplier' | 'Stock' | 'General')}
+                          className="px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                        >
+                          <option value="Payment">Payment</option>
+                          <option value="Supplier">Supplier</option>
+                          <option value="Stock">Stock</option>
+                          <option value="General">General</option>
+                        </select>
+                        <input
+                          type="date"
+                          value={editRemDate}
+                          onChange={(e) => setEditRemDate(e.target.value)}
+                          className="px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                        />
+                        <input
+                          type="time"
+                          value={editRemTime}
+                          onChange={(e) => setEditRemTime(e.target.value)}
+                          className="px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                        />
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="submit"
+                            disabled={busy}
+                            className="px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-lg"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingRemId(null)}
+                            className="px-2.5 py-1.5 text-xs font-semibold text-stone-600 bg-stone-100 rounded-lg"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleReminder(r.id)}
+                            className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 ${
+                              r.isCompleted ? 'bg-orange-600 border-orange-600 text-white' : 'border-stone-300'
+                            }`}
+                          >
+                            {r.isCompleted && <Check className="w-3.5 h-3.5" />}
+                          </button>
+                          <div>
+                            <div className={`text-xs font-semibold ${r.isCompleted ? 'line-through text-stone-400' : 'text-stone-900'}`}>
+                              {r.title}
+                            </div>
+                            <div className="text-[11px] text-stone-500">
+                              {r.category} · Due {r.dueDate} {r.dueTime || ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {!r.isCompleted && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSnoozeReminder(r, 10)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg"
+                                title="Snooze 10 minutes"
+                              >
+                                <Clock className="w-3 h-3" />
+                                <span>+10m</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSnoozeReminder(r, 60)}
+                                className="px-2 py-1 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg"
+                                title="Snooze 1 hour"
+                              >
+                                +1h
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSnoozeReminder(r, 1440)}
+                                className="px-2 py-1 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg"
+                                title="Snooze until tomorrow"
+                              >
+                                Tomorrow
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleStartEditReminder(r)}
+                            className="p-2 text-stone-700 hover:bg-amber-100 rounded-lg"
+                            title="Edit Reminder"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteReminder(r.id)}
+                            className="p-2 text-red-600 hover:bg-red-50 rounded-lg"
+                            title="Delete Reminder"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -1439,7 +1840,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
         <div className="pt-4 border-t border-amber-200/60 space-y-2.5 text-xs">
           <div className="font-bold text-[#291D14]">Environment &amp; Database Diagnostics</div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between">
               <span>Supabase Auth</span>
               <span className="font-semibold text-orange-700">
@@ -1447,7 +1848,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               </span>
             </div>
             <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between">
-              <span>17-Table PostgreSQL Schema</span>
+              <span>PostgreSQL Schema</span>
               <span className="font-semibold text-orange-700">
                 {diagnostics?.supabaseSchemaReady ? 'Ready' : 'Migration Needed'}
               </span>
@@ -1458,7 +1859,45 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 {diagnostics?.geminiConfigured ? 'Connected' : 'Missing'}
               </span>
             </div>
+            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between">
+              <span>Background Web Push</span>
+              <span className="font-semibold text-orange-700">
+                {diagnostics?.vapidPublicKeyConfigured ? 'Ready' : 'Not Set'}
+              </span>
+            </div>
+            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between sm:col-span-2 lg:col-span-4">
+              <span>
+                PWA Offline Worker (<code>{swStatus.scriptUrl}</code>)
+              </span>
+              <span
+                className={`font-semibold ${
+                  swStatus.phase === 'error'
+                    ? 'text-red-700'
+                    : swStatus.phase === 'active'
+                      ? 'text-emerald-700'
+                      : 'text-orange-700'
+                }`}
+              >
+                {swStatus.phase === 'active'
+                  ? 'Active & Offline Ready'
+                  : swStatus.phase === 'registered' || swStatus.phase === 'installing'
+                    ? 'Registered'
+                    : swStatus.phase === 'dev-disabled'
+                      ? 'Disabled in Dev Server'
+                      : swStatus.phase === 'error'
+                        ? `Failed: ${swStatus.error || 'Registration error'}`
+                        : swStatus.phase === 'unsupported'
+                          ? 'Unsupported Context'
+                          : 'Initializing...'}
+              </span>
+            </div>
           </div>
+          {swStatus.phase === 'error' && swStatus.error && (
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-red-800">
+              Service Worker registration failed for <code>{swStatus.scriptUrl}</code> (scope{' '}
+              <code>{swStatus.scope}</code>): {swStatus.error}
+            </div>
+          )}
           {diagnostics && !diagnostics.supabaseSchemaReady && (
             <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-amber-950 flex items-start gap-2">
               <CheckCircle2 className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />

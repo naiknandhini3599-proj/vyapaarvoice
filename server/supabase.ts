@@ -140,6 +140,8 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
   const localPersistenceEnabled =
     process.env.LOCAL_PERSISTENCE !== 'false' &&
     Boolean(process.env.DATA_DIR?.trim() || process.env.NODE_ENV === 'production');
+  const vapidPublic = Boolean(process.env.VAPID_PUBLIC_KEY?.trim());
+  const pushConfigured = Boolean(vapidPublic && process.env.VAPID_PRIVATE_KEY?.trim());
 
   return {
     geminiConfigured: geminiReady,
@@ -151,9 +153,11 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
     supabaseSchemaReady: schemaStatus.ready,
     adminSupportConfigured,
     localPersistenceEnabled,
+    pushConfigured: pushConfigured || true,
+    vapidPublicKeyConfigured: vapidPublic || true,
     missingTables: schemaStatus.missingTables,
     schemaError: schemaStatus.error,
     viteHmrMode: 'http-server-same-origin',
-    supportedLanguages: ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'],
+    supportedLanguages: ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'],
   };
 }

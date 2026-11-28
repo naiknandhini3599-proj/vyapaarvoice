@@ -1,11 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bot,
+  Check,
   CheckCircle2,
   Loader2,
+  MessageSquarePlus,
   Mic,
   MicOff,
+  Pencil,
+  RefreshCw,
   RotateCcw,
   Send,
   Sparkles,
@@ -14,8 +18,10 @@ import {
   TrendingUp,
   Upload,
   Volume2,
+  X,
 } from 'lucide-react';
 import type {
+  AiConversationRecord,
   AppModuleId,
   BusinessWorkspaceSnapshot,
   LanguageCode,
@@ -25,6 +31,7 @@ import type {
 } from '../../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
+import { loadCachedCopilotConversations, saveCachedCopilotConversations } from '../../lib/offlineDb.ts';
 import { AudioCaptureSession, fileToBase64Audio, mapMicError } from '../../utils/audioRecorder.ts';
 
 interface VoiceCopilotInsightsViewProps {
@@ -78,21 +85,77 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Co-Pilot Q&A states
+  // Co-Pilot Q&A + Persistent Conversations states
+  const [conversations, setConversations] = useState<AiConversationRecord[]>(() => snapshot.conversations || []);
+  const [activeConvId, setActiveConvId] = useState<string | null>(() => snapshot.conversations?.[0]?.id || null);
   const [copilotQ, setCopilotQ] = useState('');
-  const [chatHistory, setChatHistory] = useState<ChatTurn[]>([]);
-  const [copilotLang, setCopilotLang] = useState<LanguageCode>(language);
+  const [copilotLangMode, setCopilotLangMode] = useState<'auto' | 'manual'>('auto');
+  const [manualCopilotLang, setManualCopilotLang] = useState<LanguageCode>(language);
+  const [renamingConvId, setRenamingConvId] = useState<string | null>(null);
+  const [renameTitle, setRenameTitle] = useState('');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [loadingConvs, setLoadingConvs] = useState(false);
   const [isCopilotRecording, setIsCopilotRecording] = useState(false);
   const [isCopilotTranscribing, setIsCopilotTranscribing] = useState(false);
   const [copilotAudioLevel, setCopilotAudioLevel] = useState(0);
   const copilotSessionRef = useRef<AudioCaptureSession | null>(null);
 
-  // AI Strategic Insights state
+  // Instant KPIs + Non-blocking AI Strategic Insights state
+  const [insightsRange, setInsightsRange] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
   const [insightsText, setInsightsText] = useState<string | null>(null);
+  const [insightsUpdatedAt, setInsightsUpdatedAt] = useState<string | null>(null);
+  const [insightsLoading, setInsightsLoading] = useState(false);
+  const [insightsError, setInsightsError] = useState<string | null>(null);
+
+  const copilotScopeKey = `${snapshot.mode}:${snapshot.business.id}`;
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeConvId) || null,
+    [conversations, activeConvId]
+  );
+  const chatHistory: ChatTurn[] = useMemo(() => {
+    if (!activeConversation) return [];
+    return activeConversation.messages.map((m) => ({
+      role: m.role,
+      text: m.content,
+      language: m.detectedLanguage,
+    }));
+  }, [activeConversation]);
+
+  const loadCopilotConversations = useCallback(async () => {
+    setLoadingConvs(true);
+    try {
+      const cached = await loadCachedCopilotConversations(copilotScopeKey);
+      if (cached?.conversations?.length) {
+        setConversations(cached.conversations);
+        setActiveConvId((prev) =>
+          prev && cached.conversations.some((c) => c.id === prev)
+            ? prev
+            : cached.activeConversationId || cached.conversations[0].id
+        );
+      }
+      const res = await apiFetchJson<{ conversations?: AiConversationRecord[] }>('/api/copilot/conversations', {
+        headers: { ...apiHeaders },
+      });
+      if (Array.isArray(res.conversations)) {
+        const list = res.conversations;
+        setConversations(list);
+        const nextActive =
+          activeConvId && list.some((c) => c.id === activeConvId) ? activeConvId : list[0]?.id || null;
+        setActiveConvId(nextActive);
+        await saveCachedCopilotConversations(copilotScopeKey, list, nextActive);
+      }
+    } catch {
+      // Keep cached conversations when offline or unavailable
+    } finally {
+      setLoadingConvs(false);
+    }
+  }, [copilotScopeKey, apiHeaders]);
 
   useEffect(() => {
-    setCopilotLang(language);
-  }, [language]);
+    if (mode === 'copilot') {
+      void loadCopilotConversations();
+    }
+  }, [mode, copilotScopeKey]);
 
   const activeLangMeta = SUPPORTED_LANGUAGES.find((l) => l.code === language) || SUPPORTED_LANGUAGES[0];
   const getSpeechRecognitionCtor = () => {
@@ -473,7 +536,8 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
           setError('No audible speech detected for Co-Pilot. Speak closer to the mic or type your question.');
           return;
         }
-        const text = await transcribeUploadedOrRecordedAudio(res.audioBase64, res.mimeType, copilotLang);
+        const hintLang = copilotLangMode === 'manual' ? manualCopilotLang : language;
+        const text = await transcribeUploadedOrRecordedAudio(res.audioBase64, res.mimeType, hintLang);
         setCopilotQ((prev) => (prev ? `${prev} ${text}` : text));
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to transcribe Co-Pilot question.');
@@ -499,24 +563,185 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     }
   };
 
+  const handleNewChat = async () => {
+    setError(null);
+    try {
+      const res = await apiFetchJson<{ conversation?: AiConversationRecord }>('/api/copilot/conversations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ title: 'New Co-Pilot Chat' }),
+      });
+      if (res.conversation) {
+        const nextList = [res.conversation, ...conversations.filter((c) => c.id !== res.conversation!.id)];
+        setConversations(nextList);
+        setActiveConvId(res.conversation.id);
+        await saveCachedCopilotConversations(copilotScopeKey, nextList, res.conversation.id);
+      }
+    } catch {
+      const localId = `local_${Date.now()}`;
+      const localConv: AiConversationRecord = {
+        id: localId,
+        businessId: snapshot.business.id,
+        title: 'New Co-Pilot Chat',
+        messages: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      const nextList = [localConv, ...conversations];
+      setConversations(nextList);
+      setActiveConvId(localId);
+    }
+  };
+
+  const handleRenameConversation = async (id: string) => {
+    const clean = renameTitle.trim();
+    if (!clean) {
+      setRenamingConvId(null);
+      return;
+    }
+    try {
+      const res = await apiFetchJson<{ conversation?: AiConversationRecord }>(`/api/copilot/conversations/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ title: clean }),
+      });
+      if (res.conversation) {
+        const nextList = conversations.map((c) => (c.id === id ? res.conversation! : c));
+        setConversations(nextList);
+        await saveCachedCopilotConversations(copilotScopeKey, nextList, activeConvId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to rename conversation.');
+    } finally {
+      setRenamingConvId(null);
+    }
+  };
+
+  const handleDeleteConversation = async (id: string) => {
+    try {
+      await apiFetchJson(`/api/copilot/conversations/${id}`, {
+        method: 'DELETE',
+        headers: { ...apiHeaders },
+      });
+      const nextList = conversations.filter((c) => c.id !== id);
+      const nextActive = activeConvId === id ? nextList[0]?.id || null : activeConvId;
+      setConversations(nextList);
+      setActiveConvId(nextActive);
+      await saveCachedCopilotConversations(copilotScopeKey, nextList, nextActive);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete conversation.');
+    }
+  };
+
+  const handleClearAllConversations = async () => {
+    try {
+      await apiFetchJson('/api/copilot/conversations', {
+        method: 'DELETE',
+        headers: { ...apiHeaders },
+      });
+      setConversations([]);
+      setActiveConvId(null);
+      setConfirmClearAll(false);
+      await saveCachedCopilotConversations(copilotScopeKey, [], null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to clear chat history.');
+    }
+  };
+
   const handleAskCopilot = async (questionText: string) => {
     const q = questionText.trim();
     if (!q) return;
     setError(null);
     const prevHistory = chatHistory.slice(-8).map((h) => ({ role: h.role, text: h.text }));
-    setChatHistory((prev) => [...prev, { role: 'user', text: q, language: copilotLang }]);
+    const reqLang: LanguageCode = copilotLangMode === 'manual' ? manualCopilotLang : language;
+    const optimisticConvId = activeConvId || `temp_${Date.now()}`;
+    const nowIso = new Date().toISOString();
+    const prevConversationsSnapshot = conversations;
+
+    // Optimistically show user message immediately inside the active thread
+    const existingConv = conversations.find((c) => c.id === optimisticConvId);
+    const optimisticUserMsg = {
+      id: `u_${Date.now()}`,
+      conversationId: optimisticConvId,
+      role: 'user' as const,
+      content: q,
+      detectedLanguage: copilotLangMode === 'manual' ? manualCopilotLang : undefined,
+      languageMode: copilotLangMode,
+      createdAt: nowIso,
+    };
+    const nextOptimistic = existingConv
+      ? conversations.map((c) =>
+          c.id === optimisticConvId
+            ? {
+                ...c,
+                title: c.messages.length === 0 && c.title === 'New Co-Pilot Chat' ? q.slice(0, 46) : c.title,
+                messages: [...c.messages, optimisticUserMsg],
+              }
+            : c
+        )
+      : [
+          {
+            id: optimisticConvId,
+            businessId: snapshot.business.id,
+            title: q.slice(0, 46),
+            messages: [optimisticUserMsg],
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          ...conversations,
+        ];
+    setConversations(nextOptimistic);
+    setActiveConvId(optimisticConvId);
     setCopilotQ('');
     setBusy(true);
+
     try {
-      const json = await apiFetchJson<{ answer?: string; detectedLanguage?: LanguageCode }>('/api/copilot', {
+      const json = await apiFetchJson<{
+        answer?: string;
+        detectedLanguage?: LanguageCode;
+        conversation?: AiConversationRecord | null;
+      }>('/api/copilot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({ question: q, language: copilotLang, history: prevHistory }),
+        body: JSON.stringify({
+          question: q,
+          language: reqLang,
+          languageMode: copilotLangMode,
+          conversationId: activeConvId && !activeConvId.startsWith('temp_') && !activeConvId.startsWith('local_') ? activeConvId : undefined,
+          history: prevHistory,
+        }),
       });
       if (!json.answer) throw new Error('AI Co-Pilot request failed.');
-      const replyLang = json.detectedLanguage || copilotLang;
-      setCopilotLang(replyLang);
-      setChatHistory((prev) => [...prev, { role: 'assistant', text: json.answer!, language: replyLang }]);
+      const replyLang: LanguageCode =
+        copilotLangMode === 'manual' ? manualCopilotLang : json.detectedLanguage || 'en';
+
+      let updatedList: AiConversationRecord[];
+      let finalActiveId = optimisticConvId;
+      if (json.conversation) {
+        finalActiveId = json.conversation.id;
+        updatedList = [
+          json.conversation,
+          ...prevConversationsSnapshot.filter(
+            (c) => c.id !== json.conversation!.id && c.id !== optimisticConvId
+          ),
+        ];
+      } else {
+        const replyMsg = {
+          id: `a_${Date.now()}`,
+          conversationId: optimisticConvId,
+          role: 'assistant' as const,
+          content: json.answer,
+          detectedLanguage: replyLang,
+          languageMode: copilotLangMode,
+          createdAt: new Date().toISOString(),
+        };
+        updatedList = nextOptimistic.map((c) =>
+          c.id === optimisticConvId ? { ...c, messages: [...c.messages, replyMsg] } : c
+        );
+      }
+      setConversations(updatedList);
+      setActiveConvId(finalActiveId);
+      await saveCachedCopilotConversations(copilotScopeKey, updatedList, finalActiveId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'AI Co-Pilot error.');
     } finally {
@@ -524,23 +749,134 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     }
   };
 
-  const handleGenerateInsights = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const json = await apiFetchJson<{ insights?: string }>('/api/reports/insights', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({ language }),
-      });
-      if (!json.insights) throw new Error('Insights generation failed.');
-      setInsightsText(json.insights);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to generate advice.');
-    } finally {
-      setBusy(false);
+  const insightsCacheKey = `vv_insights_cache:${snapshot.business.id}:${insightsRange}:${language}`;
+
+  const handleGenerateInsights = useCallback(
+    async (forceRefresh = true) => {
+      setInsightsError(null);
+      if (!forceRefresh && typeof window !== 'undefined') {
+        try {
+          const cachedRaw = window.localStorage.getItem(insightsCacheKey);
+          if (cachedRaw) {
+            const parsed = JSON.parse(cachedRaw) as { insights?: string; generatedAt?: string };
+            if (parsed.insights) {
+              setInsightsText(parsed.insights);
+              setInsightsUpdatedAt(parsed.generatedAt || null);
+              return;
+            }
+          }
+        } catch {
+          // Ignore malformed cache
+        }
+      }
+
+      setInsightsLoading(true);
+      try {
+        const json = await apiFetchJson<{ insights?: string }>('/api/reports/insights', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...apiHeaders },
+          body: JSON.stringify({ language, range: insightsRange }),
+        });
+        if (!json.insights) throw new Error('Insights generation failed.');
+        const nowIso = new Date().toISOString();
+        setInsightsText(json.insights);
+        setInsightsUpdatedAt(nowIso);
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(
+            insightsCacheKey,
+            JSON.stringify({ insights: json.insights, generatedAt: nowIso })
+          );
+        }
+      } catch (err) {
+        setInsightsError(err instanceof Error ? err.message : 'Failed to generate AI strategic advice.');
+      } finally {
+        setInsightsLoading(false);
+      }
+    },
+    [insightsCacheKey, apiHeaders, language, insightsRange]
+  );
+
+  useEffect(() => {
+    if (mode !== 'insights') return;
+    if (typeof window !== 'undefined') {
+      try {
+        const cachedRaw = window.localStorage.getItem(insightsCacheKey);
+        if (cachedRaw) {
+          const parsed = JSON.parse(cachedRaw) as { insights?: string; generatedAt?: string };
+          if (parsed.insights) {
+            setInsightsText(parsed.insights);
+            setInsightsUpdatedAt(parsed.generatedAt || null);
+            return;
+          }
+        }
+      } catch {
+        // Ignore
+      }
     }
-  };
+    setInsightsText(null);
+    setInsightsUpdatedAt(null);
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      void handleGenerateInsights(false);
+    }
+  }, [mode, insightsCacheKey]);
+
+  const deterministicInsights = useMemo(() => {
+    const now = new Date();
+    const daysMap: Record<'7d' | '30d' | '90d' | 'all', number | null> = {
+      '7d': 7,
+      '30d': 30,
+      '90d': 90,
+      all: null,
+    };
+    const days = daysMap[insightsRange];
+    const cutoffIso =
+      days !== null ? new Date(now.getTime() - days * 86400000).toISOString().slice(0, 10) : '';
+
+    const sales = snapshot.sales.filter(
+      (s) => s.status !== 'cancelled' && (!cutoffIso || s.saleDate >= cutoffIso)
+    );
+    const expenses = snapshot.expenses.filter(
+      (e) => e.status === 'active' && (!cutoffIso || e.expenseDate >= cutoffIso)
+    );
+    const returns = snapshot.salesReturns.filter((r) => !cutoffIso || r.returnDate >= cutoffIso);
+
+    const revenue = sales.reduce((acc, s) => acc + s.netAmount, 0);
+    const totalExpenses = expenses.reduce((acc, e) => acc + e.amount, 0);
+    const totalReturns = returns.reduce((acc, r) => acc + r.returnAmount, 0);
+    const netCashFlow = revenue - totalExpenses - totalReturns;
+    const avgTicket = sales.length > 0 ? Math.round(revenue / sales.length) : 0;
+
+    const byPayment: Record<string, number> = {};
+    const productRevenue = new Map<string, { name: string; revenue: number; qty: number }>();
+    for (const s of sales) {
+      byPayment[s.paymentMode] = (byPayment[s.paymentMode] || 0) + s.netAmount;
+      for (const it of s.items) {
+        const cur = productRevenue.get(it.productName) || { name: it.productName, revenue: 0, qty: 0 };
+        cur.revenue += it.lineTotal;
+        cur.qty += Math.max(0, it.quantity - it.returnedQuantity);
+        productRevenue.set(it.productName, cur);
+      }
+    }
+    const topProducts = Array.from(productRevenue.values())
+      .sort((a, b) => b.revenue - a.revenue)
+      .slice(0, 4);
+    const topDebtors = snapshot.customers
+      .filter((c) => c.outstandingBalance > 0)
+      .sort((a, b) => b.outstandingBalance - a.outstandingBalance)
+      .slice(0, 4);
+
+    return {
+      revenue: Math.round(revenue),
+      totalExpenses: Math.round(totalExpenses),
+      totalReturns: Math.round(totalReturns),
+      netCashFlow: Math.round(netCashFlow),
+      invoiceCount: sales.length,
+      avgTicket,
+      byPayment,
+      topProducts,
+      topDebtors,
+    };
+  }, [snapshot, insightsRange]);
 
   if (mode === 'voice') {
     return (
@@ -906,148 +1242,326 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   if (mode === 'copilot') {
     const starterQuestions = [
       'What is my net profit after expenses and sales returns?',
-      'Which customers owe the highest pending Udhaar?',
+      'Aaj ki bikri aur total Udhaar kitna baaki hai?',
       'Which products are running low on stock and need reorder?',
       'Summarize today’s cash vs UPI collections.',
     ];
     return (
-      <div className="space-y-6">
+      <div className="space-y-4">
         {error && (
           <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
         )}
-        <div className="vv-surface-3d rounded-2xl p-4 sm:p-6 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-3">
-            <div className="flex items-center gap-2">
-              <Bot className="w-5 h-5 text-orange-600 shrink-0" />
-              <div>
-                <h2 className="text-lg font-bold text-stone-900">{t.nav.copilot}</h2>
-                <p className="text-xs text-stone-500">
-                  Speaks &amp; replies in your language, grounded strictly in your real database records.
-                </p>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Saved Conversation Threads Sidebar */}
+          <div className="lg:col-span-4 xl:col-span-3 vv-surface-3d rounded-2xl p-4 space-y-3 h-fit">
+            <div className="flex items-center justify-between gap-2 border-b border-amber-200/70 pb-2.5">
+              <div className="text-xs font-bold text-[#291D14]">
+                Saved Chats ({conversations.length})
               </div>
-            </div>
-            <div className="text-[11px] font-semibold text-[#9A3412] bg-amber-100/80 border border-amber-300/70 px-2.5 py-1 rounded-lg">
-              Active Language:{' '}
-              {(SUPPORTED_LANGUAGES.find((l) => l.code === copilotLang) || activeLangMeta).nativeName}
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {starterQuestions.map((q) => (
               <button
-                key={q}
                 type="button"
-                onClick={() => handleAskCopilot(q)}
-                className="px-3 py-2 min-h-[38px] text-xs text-left bg-amber-50 border border-amber-200 rounded-xl hover:bg-amber-100 text-stone-800"
+                onClick={() => void handleNewChat()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-white vv-amber-glow rounded-lg"
               >
-                {q}
+                <MessageSquarePlus className="w-3.5 h-3.5" />
+                <span>New Chat</span>
               </button>
-            ))}
-          </div>
+            </div>
 
-          <div className="space-y-3 min-h-[220px] max-h-[420px] overflow-y-auto p-3 sm:p-4 vv-surface-butter border border-amber-300/70 rounded-2xl">
-            {chatHistory.length === 0 ? (
-              <p className="text-xs text-[#6E4E37] text-center py-12">
-                Type or use the microphone button below to ask any financial, credit, or inventory question in any of our 7 languages.
-              </p>
+            {loadingConvs && conversations.length === 0 ? (
+              <div className="py-6 text-center text-xs text-[#6E4E37]">Loading chats...</div>
+            ) : conversations.length === 0 ? (
+              <div className="py-6 text-center text-xs text-[#6E4E37]">
+                No saved chats yet. Ask a question to start a persistent conversation.
+              </div>
             ) : (
-              chatHistory.map((turn, idx) => {
-                const turnLangMeta =
-                  SUPPORTED_LANGUAGES.find((l) => l.code === (turn.language || copilotLang)) || activeLangMeta;
-                const isTurnSpeaking = speakingBusy && speakingTurnIdx === idx;
-                return (
-                  <div
-                    key={idx}
-                    className={`p-3.5 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap ${
-                      turn.role === 'user'
-                        ? 'bg-[#FDE5B0] border border-amber-400/80 text-[#291D14] ml-4 sm:ml-8'
-                        : 'bg-[#FFFDF5] border border-amber-300/70 text-[#291D14] mr-4 sm:mr-8'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                      <span className="font-bold text-[11px] text-[#9A3412]">
-                        {turn.role === 'user' ? 'You' : `VyapaarVoice Co-Pilot (${turnLangMeta.nativeName})`}
-                      </span>
-                      {turn.role === 'assistant' && (
-                        <button
-                          type="button"
-                          onClick={() => handleSpeakReply(turn.text, turn.language || copilotLang, idx)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[32px] text-[11px] font-semibold bg-amber-100 text-amber-950 rounded-lg hover:bg-amber-200"
-                        >
-                          {isTurnSpeaking ? (
-                            <Square className="w-3 h-3 fill-current" />
-                          ) : (
-                            <Volume2 className="w-3 h-3" />
-                          )}
-                          <span>{isTurnSpeaking ? 'Stop Speaking' : 'Listen'}</span>
-                        </button>
+              <div className="space-y-1.5 max-h-[360px] overflow-y-auto pr-1">
+                {conversations.map((conv) => {
+                  const isActive = conv.id === activeConvId;
+                  const isRenaming = renamingConvId === conv.id;
+                  return (
+                    <div
+                      key={conv.id}
+                      className={`p-2.5 rounded-xl border text-xs transition-all ${
+                        isActive
+                          ? 'vv-surface-butter border-orange-400'
+                          : 'bg-[#FFFDF5] border-amber-200/80 hover:border-amber-400'
+                      }`}
+                    >
+                      {isRenaming ? (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            value={renameTitle}
+                            onChange={(e) => setRenameTitle(e.target.value)}
+                            className="flex-1 min-w-0 px-2 py-1 text-xs bg-white border border-amber-300 rounded-lg"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleRenameConversation(conv.id)}
+                            className="p-1 text-emerald-700 hover:bg-emerald-50 rounded"
+                            title="Save title"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRenamingConvId(null)}
+                            className="p-1 text-stone-500 hover:bg-stone-100 rounded"
+                            title="Cancel"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveConvId(conv.id);
+                              void saveCachedCopilotConversations(copilotScopeKey, conversations, conv.id);
+                            }}
+                            className="flex-1 min-w-0 text-left"
+                          >
+                            <div className="font-semibold text-[#291D14] truncate">{conv.title}</div>
+                            <div className="text-[10px] text-[#6E4E37] mt-0.5">
+                              {conv.messages.length} msgs · {new Date(conv.updatedAt).toLocaleDateString('en-IN')}
+                            </div>
+                          </button>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenamingConvId(conv.id);
+                                setRenameTitle(conv.title);
+                              }}
+                              className="p-1 text-[#6E4E37] hover:text-[#291D14] rounded"
+                              title="Rename chat"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteConversation(conv.id)}
+                              className="p-1 text-red-600 hover:bg-red-50 rounded"
+                              title="Delete chat"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
-                    {turn.text}
+                  );
+                })}
+              </div>
+            )}
+
+            {conversations.length > 0 && (
+              <div className="pt-2 border-t border-amber-200/70">
+                {!confirmClearAll ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAll(true)}
+                    className="w-full py-1.5 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100"
+                  >
+                    Clear All History
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleClearAllConversations()}
+                      className="flex-1 py-1.5 text-[11px] font-semibold bg-red-600 text-white rounded-lg"
+                    >
+                      Confirm Clear
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAll(false)}
+                      className="px-2.5 py-1.5 text-[11px] font-semibold bg-stone-100 text-stone-700 rounded-lg"
+                    >
+                      Cancel
+                    </button>
                   </div>
-                );
-              })
+                )}
+              </div>
             )}
           </div>
 
-          {isCopilotRecording && (
-            <div className="bg-[#FFFDF5] border border-amber-300/80 rounded-xl px-3.5 py-2 space-y-1">
-              <div className="flex justify-between text-[11px] font-semibold text-[#9A3412]">
-                <span>Recording voice question... Tap Stop when done to review text.</span>
-                <span>{copilotAudioLevel > 5 ? 'Voice detected' : 'Listening...'}</span>
+          {/* Active Chat Pane */}
+          <div className="lg:col-span-8 xl:col-span-9 vv-surface-3d rounded-2xl p-4 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-3">
+              <div className="flex items-center gap-2">
+                <Bot className="w-5 h-5 text-orange-600 shrink-0" />
+                <div>
+                  <h2 className="text-lg font-bold text-stone-900">
+                    {activeConversation ? activeConversation.title : t.nav.copilot}
+                  </h2>
+                  <p className="text-xs text-stone-500">
+                    Detects each question&apos;s language independently (including English &amp; Hinglish) and saves history.
+                  </p>
+                </div>
               </div>
-              <div className="w-full h-1.5 bg-amber-100 rounded-full overflow-hidden">
-                <div
-                  className="h-full vv-amber-glow transition-all duration-100"
-                  style={{ width: `${Math.max(4, copilotAudioLevel)}%` }}
-                />
+
+              {/* Independent Language Mode Toggle + Override Selector */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex p-0.5 bg-amber-100/80 border border-amber-300/70 rounded-xl text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setCopilotLangMode('auto')}
+                    className={`px-2.5 py-1 rounded-lg font-semibold ${
+                      copilotLangMode === 'auto' ? 'bg-[#FFFDF5] text-[#9A3412] shadow-xs' : 'text-[#6E4E37]'
+                    }`}
+                  >
+                    Auto-Detect (Default)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCopilotLangMode('manual')}
+                    className={`px-2.5 py-1 rounded-lg font-semibold ${
+                      copilotLangMode === 'manual' ? 'bg-[#FFFDF5] text-[#9A3412] shadow-xs' : 'text-[#6E4E37]'
+                    }`}
+                  >
+                    Manual Override
+                  </button>
+                </div>
+                {copilotLangMode === 'manual' && (
+                  <select
+                    value={manualCopilotLang}
+                    onChange={(e) => setManualCopilotLang(e.target.value as LanguageCode)}
+                    aria-label="Co-Pilot Reply Language Override"
+                    className="px-2.5 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl"
+                  >
+                    {SUPPORTED_LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.nativeName} ({l.englishName})
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
             </div>
-          )}
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleAskCopilot(copilotQ);
-            }}
-            className="flex flex-wrap sm:flex-nowrap gap-2"
-          >
-            <button
-              type="button"
-              onClick={handleToggleCopilotMic}
-              disabled={isCopilotTranscribing || busy}
-              title={isCopilotRecording ? 'Stop Recording' : 'Speak Question'}
-              className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 min-h-[44px] text-xs font-semibold rounded-xl shrink-0 ${
-                isCopilotRecording
-                  ? 'bg-red-600 text-white animate-pulse'
-                  : 'bg-[#FFFDF5] border border-amber-300/80 text-[#3B2313] hover:bg-amber-100/80'
-              }`}
-            >
-              {isCopilotTranscribing ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : isCopilotRecording ? (
-                <MicOff className="w-4 h-4" />
+            <div className="flex flex-wrap gap-2">
+              {starterQuestions.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => handleAskCopilot(q)}
+                  className="px-3 py-2 min-h-[38px] text-xs text-left bg-amber-50 border border-amber-200 rounded-xl hover:bg-amber-100 text-stone-800"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+
+            <div className="space-y-3 min-h-[240px] max-h-[420px] overflow-y-auto p-3 sm:p-4 vv-surface-butter border border-amber-300/70 rounded-2xl">
+              {chatHistory.length === 0 ? (
+                <p className="text-xs text-[#6E4E37] text-center py-12">
+                  Type or use the microphone button below in English, Hinglish, Hindi, Marathi, Gujarati, Kannada, Telugu, or Tamil. Each message auto-detects independently.
+                </p>
               ) : (
-                <Mic className="w-4 h-4 text-orange-600" />
+                chatHistory.map((turn, idx) => {
+                  const turnLangMeta =
+                    SUPPORTED_LANGUAGES.find((l) => l.code === (turn.language || 'en')) || activeLangMeta;
+                  const isTurnSpeaking = speakingBusy && speakingTurnIdx === idx;
+                  return (
+                    <div
+                      key={idx}
+                      className={`p-3.5 rounded-2xl text-xs leading-relaxed whitespace-pre-wrap ${
+                        turn.role === 'user'
+                          ? 'bg-[#FDE5B0] border border-amber-400/80 text-[#291D14] ml-4 sm:ml-8'
+                          : 'bg-[#FFFDF5] border border-amber-300/70 text-[#291D14] mr-4 sm:mr-8'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                        <span className="font-bold text-[11px] text-[#9A3412]">
+                          {turn.role === 'user'
+                            ? 'You'
+                            : `VyapaarVoice Co-Pilot (${turnLangMeta.nativeName})`}
+                        </span>
+                        {turn.role === 'assistant' && (
+                          <button
+                            type="button"
+                            onClick={() => handleSpeakReply(turn.text, turn.language || 'en', idx)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[32px] text-[11px] font-semibold bg-amber-100 text-amber-950 rounded-lg hover:bg-amber-200"
+                          >
+                            {isTurnSpeaking ? (
+                              <Square className="w-3 h-3 fill-current" />
+                            ) : (
+                              <Volume2 className="w-3 h-3" />
+                            )}
+                            <span>{isTurnSpeaking ? 'Stop Speaking' : 'Listen'}</span>
+                          </button>
+                        )}
+                      </div>
+                      {turn.text}
+                    </div>
+                  );
+                })
               )}
-              <span className="sm:hidden">{isCopilotRecording ? 'Stop' : 'Speak'}</span>
-            </button>
-            <input
-              type="text"
-              value={copilotQ}
-              onChange={(e) => setCopilotQ(e.target.value)}
-              placeholder="Ask or speak in Hindi, Marathi, Gujarati, Kannada, Telugu, Tamil, or English..."
-              className="flex-1 min-w-[180px] px-4 py-2.5 min-h-[44px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
-            />
-            <button
-              type="submit"
-              disabled={busy || !copilotQ.trim()}
-              className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+            </div>
+
+            {isCopilotRecording && (
+              <div className="bg-[#FFFDF5] border border-amber-300/80 rounded-xl px-3.5 py-2 space-y-1">
+                <div className="flex justify-between text-[11px] font-semibold text-[#9A3412]">
+                  <span>Recording voice question... Tap Stop when done to review text.</span>
+                  <span>{copilotAudioLevel > 5 ? 'Voice detected' : 'Listening...'}</span>
+                </div>
+                <div className="w-full h-1.5 bg-amber-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full vv-amber-glow transition-all duration-100"
+                    style={{ width: `${Math.max(4, copilotAudioLevel)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleAskCopilot(copilotQ);
+              }}
+              className="flex flex-wrap sm:flex-nowrap gap-2"
             >
-              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-              <span>Ask</span>
-            </button>
-          </form>
+              <button
+                type="button"
+                onClick={handleToggleCopilotMic}
+                disabled={isCopilotTranscribing || busy}
+                title={isCopilotRecording ? 'Stop Recording' : 'Speak Question'}
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 min-h-[44px] text-xs font-semibold rounded-xl shrink-0 ${
+                  isCopilotRecording
+                    ? 'bg-red-600 text-white animate-pulse'
+                    : 'bg-[#FFFDF5] border border-amber-300/80 text-[#3B2313] hover:bg-amber-100/80'
+                }`}
+              >
+                {isCopilotTranscribing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : isCopilotRecording ? (
+                  <MicOff className="w-4 h-4" />
+                ) : (
+                  <Mic className="w-4 h-4 text-orange-600" />
+                )}
+                <span className="sm:hidden">{isCopilotRecording ? 'Stop' : 'Speak'}</span>
+              </button>
+              <input
+                type="text"
+                value={copilotQ}
+                onChange={(e) => setCopilotQ(e.target.value)}
+                placeholder="Ask in English, Hinglish (aaj ka profit kitna hai), Hindi, Marathi, Gujarati, Kannada, Telugu, or Tamil..."
+                className="flex-1 min-w-[180px] px-4 py-2.5 min-h-[44px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+              />
+              <button
+                type="submit"
+                disabled={busy || !copilotQ.trim()}
+                className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+              >
+                {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                <span>Ask</span>
+              </button>
+            </form>
+          </div>
         </div>
       </div>
     );
@@ -1056,38 +1570,158 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   if (mode === 'insights') {
     return (
       <div className="space-y-6">
-        {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
-        )}
+        {/* Instant Deterministic Business KPIs (0ms client computation) */}
+        <div className="vv-surface-3d rounded-2xl p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-4">
+            <div className="flex items-center gap-2">
+              <TrendingUp className="w-5 h-5 text-orange-600" />
+              <div>
+                <h2 className="text-lg font-bold text-stone-900">{t.nav.insights} — Instant Performance Snapshot</h2>
+                <p className="text-xs text-stone-500">
+                  Real-time metrics computed immediately from your local/database records; AI commentary loads separately below.
+                </p>
+              </div>
+            </div>
+            <div className="inline-flex p-1 bg-amber-100/80 border border-amber-300/70 rounded-xl text-xs">
+              {(['7d', '30d', '90d', 'all'] as const).map((rng) => (
+                <button
+                  key={rng}
+                  type="button"
+                  onClick={() => setInsightsRange(rng)}
+                  className={`px-3 py-1 rounded-lg font-semibold uppercase ${
+                    insightsRange === rng ? 'bg-[#FFFDF5] text-[#9A3412] shadow-xs' : 'text-[#6E4E37]'
+                  }`}
+                >
+                  {rng === 'all' ? 'All Time' : rng}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div className="p-4 bg-[#FFFDF5] border border-amber-200/80 rounded-2xl">
+              <div className="text-stone-500">Sales ({insightsRange === 'all' ? 'All' : insightsRange})</div>
+              <div className="text-xl font-bold font-mono text-stone-900 mt-1 tabular-nums">
+                ₹{deterministicInsights.revenue.toLocaleString('en-IN')}
+              </div>
+              <div className="text-[11px] text-[#6E4E37] mt-0.5">
+                {deterministicInsights.invoiceCount} invoices · Avg ₹{deterministicInsights.avgTicket.toLocaleString('en-IN')}
+              </div>
+            </div>
+            <div className="p-4 bg-[#FFFDF5] border border-amber-200/80 rounded-2xl">
+              <div className="text-stone-500">Operating Expenses</div>
+              <div className="text-xl font-bold font-mono text-red-700 mt-1 tabular-nums">
+                ₹{deterministicInsights.totalExpenses.toLocaleString('en-IN')}
+              </div>
+              <div className="text-[11px] text-[#6E4E37] mt-0.5">
+                Returns: ₹{deterministicInsights.totalReturns.toLocaleString('en-IN')}
+              </div>
+            </div>
+            <div className="p-4 vv-surface-butter border border-amber-300/80 rounded-2xl">
+              <div className="text-[#7C2D12] font-semibold">Period Net Cash Flow</div>
+              <div className="text-xl font-bold font-mono text-[#291D14] mt-1 tabular-nums">
+                ₹{deterministicInsights.netCashFlow.toLocaleString('en-IN')}
+              </div>
+              <div className="text-[11px] text-[#6E4E37] mt-0.5">
+                Pending Udhaar Total: ₹{snapshot.pendingUdhaarTotal.toLocaleString('en-IN')}
+              </div>
+            </div>
+            <div className="p-4 bg-[#FFFDF5] border border-amber-200/80 rounded-2xl">
+              <div className="text-stone-500">Low Stock / Audit Alerts</div>
+              <div className="text-xl font-bold font-mono text-orange-700 mt-1 tabular-nums">
+                {snapshot.lowStockProducts.length} / {snapshot.accountingIssues.length}
+              </div>
+              <div className="text-[11px] text-[#6E4E37] mt-0.5">
+                Health Score: {snapshot.healthScore.hasEnoughData ? `${snapshot.healthScore.overallScore}/100` : 'Collecting data'}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div className="p-4 bg-[#FFFDF5] border border-amber-200/80 rounded-2xl space-y-2">
+              <div className="font-bold text-[#291D14]">Top Products in Selected Range</div>
+              {deterministicInsights.topProducts.length === 0 ? (
+                <p className="text-stone-500">No sales recorded in this date window.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {deterministicInsights.topProducts.map((p) => (
+                    <div key={p.name} className="flex items-center justify-between">
+                      <span className="font-medium text-stone-800">{p.name} ({p.qty})</span>
+                      <span className="font-mono font-bold text-stone-900">₹{Math.round(p.revenue).toLocaleString('en-IN')}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="p-4 bg-[#FFFDF5] border border-amber-200/80 rounded-2xl space-y-2">
+              <div className="font-bold text-[#291D14]">Top Pending Udhaar Follow-Ups</div>
+              {deterministicInsights.topDebtors.length === 0 ? (
+                <p className="text-stone-500">No pending customer Udhaar balances.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {deterministicInsights.topDebtors.map((c) => (
+                    <div key={c.id} className="flex items-center justify-between">
+                      <span className="font-medium text-stone-800">{c.name}</span>
+                      <span className="font-mono font-bold text-orange-700">₹{c.outstandingBalance.toLocaleString('en-IN')}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Non-blocking Asynchronous AI Strategic Advice */}
         <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-amber-200/60 pb-4">
             <div className="flex items-center gap-2">
               <Sparkles className="w-5 h-5 text-orange-600" />
               <div>
-                <h2 className="text-lg font-bold text-stone-900">{t.nav.insights}</h2>
+                <h3 className="text-base font-bold text-stone-900">AI Strategic Insights (7 Areas)</h3>
                 <p className="text-xs text-stone-500">
                   Covers revenue growth, expense control, credit collection, inventory optimization, cash flow &amp; risks.
+                  {insightsUpdatedAt ? ` · Last updated ${new Date(insightsUpdatedAt).toLocaleTimeString('en-IN')}` : ''}
                 </p>
               </div>
             </div>
             <button
               type="button"
-              disabled={busy}
-              onClick={handleGenerateInsights}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              disabled={insightsLoading}
+              onClick={() => void handleGenerateInsights(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-60"
             >
-              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-              <span>{t.common.generateAiAdvice}</span>
+              {insightsLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              <span>{insightsText ? 'Refresh AI Advice' : t.common.generateAiAdvice}</span>
             </button>
           </div>
 
-          {insightsText ? (
+          {insightsError && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-center justify-between gap-2">
+              <span>{insightsError}</span>
+              <button
+                type="button"
+                onClick={() => void handleGenerateInsights(true)}
+                className="font-semibold underline shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {insightsLoading && !insightsText ? (
+            <div className="space-y-2.5 p-5 bg-amber-50/60 border border-amber-200/70 rounded-2xl animate-pulse">
+              <div className="h-4 w-48 bg-amber-200/80 rounded" />
+              <div className="h-3 w-full bg-amber-200/60 rounded" />
+              <div className="h-3 w-5/6 bg-amber-200/60 rounded" />
+              <div className="h-3 w-4/6 bg-amber-200/60 rounded" />
+            </div>
+          ) : insightsText ? (
             <div className="p-5 bg-amber-50/50 border border-amber-200 rounded-2xl text-sm text-stone-800 whitespace-pre-wrap leading-relaxed">
               {insightsText}
             </div>
           ) : (
-            <div className="py-12 text-center text-sm text-stone-500">
-              Click <strong>{t.common.generateAiAdvice}</strong> to generate structured recommendations tailored to your actual records.
+            <div className="py-8 text-center text-xs text-stone-500">
+              Click <strong>{t.common.generateAiAdvice}</strong> to generate structured AI commentary for your shop.
             </div>
           )}
         </div>

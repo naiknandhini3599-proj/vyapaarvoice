@@ -1,13 +1,16 @@
 import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentParameters } from '@google/genai';
 import type {
+  BulkProductImportRow,
   BusinessWorkspaceSnapshot,
   LanguageCode,
+  ParsedBillResult,
   ParsedVoiceCommand,
 } from '../shared/types.ts';
 
 const LANGUAGE_LABELS: Record<LanguageCode, string> = {
   en: 'English',
   hi: 'Hindi (Devanagari)',
+  hinglish: 'Hinglish (natural Romanized Hindi mixed with everyday English words)',
   mr: 'Marathi (Devanagari)',
   gu: 'Gujarati (ગુજરાતી)',
   kn: 'Kannada (ಕನ್ನಡ)',
@@ -381,37 +384,63 @@ Write "replyText" in natural, warm ${langName} confirming the extracted entry or
   return parseModelJson<ParsedVoiceCommand>(raw, 'Voice command parser');
 }
 
-function detectQuestionLanguage(text: string, fallback: LanguageCode): LanguageCode {
-  if (/[\u0A80-\u0AFF]/.test(text)) return 'gu';
-  if (/[\u0C80-\u0CFF]/.test(text)) return 'kn';
-  if (/[\u0C00-\u0C7F]/.test(text)) return 'te';
-  if (/[\u0B80-\u0BFF]/.test(text)) return 'ta';
-  if (/[\u0900-\u097F]/.test(text)) {
-    // Distinguish Marathi vs Hindi heuristics for Devanagari
-    if (/\b(आहे|नाही|माझा|माझी|किती|काय|आजचा|उधार|नफा|विक्री|खर्च|कर|सांगा)\b/.test(text) || text.includes('ळ')) {
+export function detectQuestionLanguage(
+  text: string,
+  mode: 'auto' | 'manual' = 'auto',
+  manualLanguage?: LanguageCode
+): LanguageCode {
+  if (mode === 'manual' && manualLanguage) {
+    return manualLanguage;
+  }
+  const clean = (text || '').trim();
+  if (!clean) return 'en';
+
+  // Native Indic scripts are strictly scoped to the current message
+  if (/[\u0A80-\u0AFF]/.test(clean)) return 'gu';
+  if (/[\u0C80-\u0CFF]/.test(clean)) return 'kn';
+  if (/[\u0C00-\u0C7F]/.test(clean)) return 'te';
+  if (/[\u0B80-\u0BFF]/.test(clean)) return 'ta';
+  if (/[\u0900-\u097F]/.test(clean)) {
+    if (
+      clean.includes('ळ') ||
+      /(आहे|आहेत|नाही|माझा|माझी|माझे|किती|काय|आजचा|आजची|आजचे|सांगा|विक्री|नफा|ठेवा|द्या|झाले|झाला|कसे|तुमचा|दुकानाचा)/.test(
+        clean
+      )
+    ) {
       return 'mr';
     }
-    return fallback === 'mr' ? 'mr' : 'hi';
+    return 'hi';
   }
-  const lower = text.toLowerCase();
-  if (/\b(kya|kitna|kitne|kitni|aaj|munafa|udhaar|becha|kharcha|batao|hisab)\b/.test(lower)) return 'hi';
-  if (/\b(kiti|aajcha|napha|vikri|kharch|sanga|aahe|udhar)\b/.test(lower)) return 'mr';
-  if (/\b(ketlu|aajnu|nafo|vechan|kharcho|baki)\b/.test(lower)) return 'gu';
-  if (/\b(eshtu|ivattu|laabha|kharchu|saala)\b/.test(lower)) return 'kn';
-  if (/\b(entha|eroju|laabham|kharchu|appu)\b/.test(lower)) return 'te';
-  if (/\b(evvalavu|inru|laabam|selavu|kadan)\b/.test(lower)) return 'ta';
-  if (/[a-z]{2,}/i.test(text) && !/[^\x00-\x7F]/.test(text)) return 'en';
-  return fallback;
+
+  // Romanized / Hinglish vs regional Romanized vs pure English
+  const lower = clean.toLowerCase();
+  if (
+    /\b(kya|kitna|kitne|kitni|aaj|kal|munafa|udhaar|udhar|bikri|becha|bechi|kharcha|batao|bataye|bataiye|hisab|hisaab|dukaan|dukan|kamai|maal|baaki|baki|bhai|yaar|chahiye|dikhao|samjhao|kaise|kaisa|kaisi|kaun|sabse|zyada|jyada|kam|haan|nahi|karo|likho|mera|meri|mere|hamara|aapka|rupaye|paisa|paise|mein|hain|tha|thi|the|kyu|kyun|kisko|kiska|bech|kharch)\b/.test(
+      lower
+    )
+  ) {
+    return 'hinglish';
+  }
+  if (/\b(aahe|ahe|kiti|aajcha|aajchi|napha|vikri|kharch|sanga|udhari|maza|mazi|maze|kasa|kase|kay)\b/.test(lower)) {
+    return 'mr';
+  }
+  if (/\b(ketlu|ketla|aajnu|nafo|vechan|kharcho|baki|chhe)\b/.test(lower)) return 'gu';
+  if (/\b(eshtu|ivattu|laabha|kharchu|saala|hege|beku)\b/.test(lower)) return 'kn';
+  if (/\b(entha|eroju|laabham|appu|cheppu)\b/.test(lower)) return 'te';
+  if (/\b(evvalavu|inru|laabam|selavu|kadan|sollu)\b/.test(lower)) return 'ta';
+
+  return 'en';
 }
 
 export async function askBusinessCopilotWithGemini(
   question: string,
   snapshot: BusinessWorkspaceSnapshot,
   language: LanguageCode,
-  history: Array<{ role: 'user' | 'assistant'; text: string }> = []
+  history: Array<{ role: 'user' | 'assistant'; text: string }> = [],
+  languageMode: 'auto' | 'manual' = 'auto'
 ): Promise<{ answer: string; detectedLanguage: LanguageCode }> {
-  const detectedLang = detectQuestionLanguage(question, language);
-  const langName = LANGUAGE_LABELS[detectedLang] || LANGUAGE_LABELS[language] || 'English';
+  const detectedLang = detectQuestionLanguage(question, languageMode, language);
+  const langName = LANGUAGE_LABELS[detectedLang] || 'English';
   const recentHistory = history
     .slice(-8)
     .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.text}`)
@@ -419,12 +448,15 @@ export async function askBusinessCopilotWithGemini(
 
   const systemInstruction = `You are the VyapaarVoice AI Business Co-Pilot for "${snapshot.business.name}".
 Language Policy:
-- Detect and respond strictly in the language of the user's current question (${langName}).
-- If the user asks in English, reply in English; if in Hindi, reply in Hindi (Devanagari); if in Marathi, reply in Marathi (Devanagari); if in Gujarati, Kannada, Telugu, or Tamil, reply in that matching language.
-- Maintain conversational continuity across the dialogue turns provided.
+- Respond STRICTLY in ${langName} based on the user's current question (unless manual override was chosen).
+- Do NOT inherit the language of older messages in conversation history if the current question uses a different language or script.
+- If the target language is Hinglish, write naturally in Romanized Hindi mixed with clear English business words (e.g., "Aaj ki total bikri ₹1,770 hai aur ₹920 Udhaar par hai.").
+- If the target language is English, reply in clean English.
+- If Hindi, reply in Devanagari Hindi; if Marathi, reply in Devanagari Marathi; if Gujarati, Kannada, Telugu, or Tamil, reply in that script/language.
+- Maintain conversational context (topics/entities) across history turns.
 Grounding Policy:
 - Rely strictly on the verified database figures provided below.
-- Never invent numbers, fake transactions, or unsupported estimates. If the user asks about a period or product with no recorded data, say so clearly and tell them what to record. Keep the answer concise, structured, and actionable.`;
+- Never invent numbers, fake transactions, or unsupported estimates. If data is absent, clearly say so and explain what to record. Keep the answer concise, structured, and actionable.`;
 
   const response = await generateTextWithResilience((model) => ({
     model,
@@ -594,4 +626,115 @@ export async function synthesizeSpeechWithGemini(
   }
   const finalInfo = formatGeminiError(lastErr);
   throw new GeminiApiError(finalInfo.message, finalInfo.status);
+}
+
+export async function parsePurchaseBillWithGemini(
+  base64Data: string,
+  mimeType: string,
+  language: LanguageCode = 'en'
+): Promise<ParsedBillResult> {
+  const normalizedMime = (mimeType || 'image/jpeg').split(';')[0].trim() || 'image/jpeg';
+  const promptText = `You are an Indian retail inventory OCR parser for VyapaarVoice (${LANGUAGE_LABELS[language] || 'English'}).
+Inspect this purchase bill / supplier invoice image or PDF carefully and extract every line item into clean structured JSON.
+Rules:
+- Extract product name, brand (if visible), barcode/SKU (if visible), category (e.g. Grains & Staples, Oils & Ghee, Dairy & Beverages, Spices & Condiments, Snacks & Packaged, General Groceries), unit (kg, ltr, pkt, pcs, box, dozen), quantity (positive number), purchasePrice (unit cost rate in INR), sellingPrice (MRP or suggested retail rate if shown, else estimate slightly above purchasePrice or 0), and minStockLevel (default 5).
+- Never invent fake items that are not visible on the bill. If unclear, omit or set 0 for unknown prices.`;
+
+  const ai = getAiClient();
+  const attempts = [PRIMARY_TEXT_MODEL, FALLBACK_TEXT_MODEL];
+  let lastErr: unknown;
+  for (const model of attempts) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            { inlineData: { mimeType: normalizedMime, data: base64Data } },
+            { text: promptText },
+          ],
+        },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              supplierName: { type: Type.STRING },
+              billDate: { type: Type.STRING },
+              notes: { type: Type.STRING },
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    brand: { type: Type.STRING },
+                    sku: { type: Type.STRING },
+                    barcode: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    unit: { type: Type.STRING },
+                    quantity: { type: Type.NUMBER },
+                    purchasePrice: { type: Type.NUMBER },
+                    sellingPrice: { type: Type.NUMBER },
+                    minStockLevel: { type: Type.NUMBER },
+                  },
+                  required: ['name', 'quantity'],
+                },
+              },
+            },
+            required: ['items'],
+          },
+        },
+      });
+      return parseModelJson<ParsedBillResult>(response.text ?? '{"items":[]}', 'Purchase bill scanner');
+    } catch (err) {
+      lastErr = err;
+      const info = formatGeminiError(err);
+      if (!info.retryable) throw new GeminiApiError(info.message, info.status);
+    }
+  }
+  const finalInfo = formatGeminiError(lastErr);
+  throw new GeminiApiError(finalInfo.message, finalInfo.status);
+}
+
+export async function parseBulkInventoryVoiceWithGemini(
+  transcript: string,
+  language: LanguageCode = 'en'
+): Promise<BulkProductImportRow[]> {
+  const response = await generateTextWithResilience((model) => ({
+    model,
+    contents: `Extract ALL inventory restock / new products mentioned in this spoken or typed shopkeeper list (${LANGUAGE_LABELS[language] || 'English'}).
+Text: "${transcript}"
+Return JSON { items: [...] } with name, brand, category, unit (kg, ltr, pkt, pcs, box), quantity, purchasePrice (unit cost if mentioned else 0), sellingPrice (selling price if mentioned else 0), minStockLevel (default 5).`,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          items: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                brand: { type: Type.STRING },
+                category: { type: Type.STRING },
+                unit: { type: Type.STRING },
+                quantity: { type: Type.NUMBER },
+                purchasePrice: { type: Type.NUMBER },
+                sellingPrice: { type: Type.NUMBER },
+                minStockLevel: { type: Type.NUMBER },
+              },
+              required: ['name', 'quantity'],
+            },
+          },
+        },
+        required: ['items'],
+      },
+    },
+  }));
+  const parsed = parseModelJson<{ items?: BulkProductImportRow[] }>(
+    response.text ?? '{"items":[]}',
+    'Bulk inventory voice parser'
+  );
+  return Array.isArray(parsed.items) ? parsed.items : [];
 }

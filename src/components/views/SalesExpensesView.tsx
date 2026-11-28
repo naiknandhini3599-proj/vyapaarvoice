@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Loader2, Plus, Receipt, Trash2, Wallet, XCircle } from 'lucide-react';
+import { Download, Loader2, Plus, Printer, Receipt, Trash2, Wallet, XCircle } from 'lucide-react';
 import type {
   AppModuleId,
   BusinessWorkspaceSnapshot,
@@ -8,6 +8,8 @@ import type {
 import type { TranslationPack } from '../../i18n/translations.ts';
 import { calculateLineTotal, roundCurrency } from '../../../shared/finance.ts';
 import { apiFetchJson } from '../../lib/api.ts';
+import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
+import { downloadStructuredReportPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
 
 interface SalesExpensesViewProps {
   mode: 'sales' | 'expenses';
@@ -37,6 +39,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
 }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   // Sales form state
   const [lines, setLines] = useState<DraftLine[]>([
@@ -118,11 +121,16 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     }
 
     setBusy(true);
+    setStatusMsg(null);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>('/api/sales', {
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({
+        url: '/api/sales',
+        body: {
           customerId: customerId || undefined,
           customerName: customerName.trim() || undefined,
           saleDate,
@@ -132,10 +140,17 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
           paymentMode,
           notes: saleNotes.trim(),
           items: validItems,
-        }),
+        },
+        label: `Sale invoice (${validItems.length} item${validItems.length > 1 ? 's' : ''})`,
+        apiHeaders,
+        onSnapshotUpdate,
       });
-      if (!json.snapshot) throw new Error(json.error || 'Failed to record sale.');
-      onSnapshotUpdate(json.snapshot);
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to record sale.');
+      }
+      if (queuedOffline) {
+        setStatusMsg('Saved offline — invoice queued and will sync automatically when connected.');
+      }
       setLines([{ productId: '', productName: '', quantity: '1', unit: 'pcs', unitPrice: '', discountAmount: '0' }]);
       setInvoiceDiscount('0');
       setTaxAmount('0');
@@ -176,21 +191,33 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
       return;
     }
     setBusy(true);
+    setStatusMsg(null);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>('/api/expenses', {
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({
+        url: '/api/expenses',
+        body: {
           title: expTitle.trim(),
           category: expCategory,
           amount: Number(expAmount),
           paymentMode: expMode,
           expenseDate: expDate,
           notes: expNotes.trim(),
-        }),
+        },
+        label: `Expense: ${expTitle.trim()} (₹${Number(expAmount)})`,
+        apiHeaders,
+        onSnapshotUpdate,
       });
-      if (!json.snapshot) throw new Error(json.error || 'Failed to record expense.');
-      onSnapshotUpdate(json.snapshot);
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to record expense.');
+      }
+      if (queuedOffline) {
+        setStatusMsg('Saved offline — expense queued and will sync automatically when connected.');
+      }
       setExpTitle('');
       setExpAmount('');
       setExpNotes('');
@@ -218,6 +245,73 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     }
   };
 
+  const handleDownloadSalesReportPdf = () => {
+    const activeSales = snapshot.sales.filter((s) => s.status !== 'cancelled');
+    const netTotal = activeSales.reduce((acc, s) => acc + s.netAmount, 0);
+    const collectedTotal = activeSales.reduce((acc, s) => acc + s.paidAmount, 0);
+    downloadStructuredReportPdf({
+      title: 'Sales Report',
+      subtitle: `All Recorded Invoices (${snapshot.sales.length})`,
+      business: snapshot.business,
+      summaryCards: [
+        { label: 'Active Invoices', value: String(activeSales.length) },
+        { label: 'Net Sales Total', value: `₹${netTotal.toLocaleString('en-IN')}` },
+        { label: 'Collected Amount', value: `₹${collectedTotal.toLocaleString('en-IN')}` },
+        { label: 'Outstanding Udhaar', value: `₹${Math.max(0, netTotal - collectedTotal).toLocaleString('en-IN')}` },
+      ],
+      columns: [
+        { label: 'Invoice #', widthFraction: 1.2 },
+        { label: 'Date', widthFraction: 1.0 },
+        { label: 'Customer', widthFraction: 1.5 },
+        { label: 'Items', widthFraction: 2.0 },
+        { label: 'Mode / Status', widthFraction: 1.2 },
+        { label: 'Net Amount', align: 'right', widthFraction: 1.1 },
+      ],
+      rows: snapshot.sales.map((sale) => [
+        sale.invoiceNumber,
+        sale.saleDate,
+        sale.customerName || 'Walk-in',
+        sale.items.map((i) => `${i.productName} x${i.quantity}`).join(', '),
+        `${sale.paymentMode} (${sale.status})`,
+        `₹${sale.netAmount.toLocaleString('en-IN')}`,
+      ]),
+      filename: `SalesReport_${new Date().toISOString().slice(0, 10)}.pdf`,
+    });
+  };
+
+  const handleDownloadExpenseReportPdf = () => {
+    const activeExp = snapshot.expenses.filter((e) => e.status === 'active');
+    const totalSpend = activeExp.reduce((acc, e) => acc + e.amount, 0);
+    const cashSpend = activeExp.filter((e) => e.paymentMode === 'Cash').reduce((acc, e) => acc + e.amount, 0);
+    const digitalSpend = totalSpend - cashSpend;
+    downloadStructuredReportPdf({
+      title: 'Expense Report',
+      subtitle: `Active Shop Expenses (${activeExp.length})`,
+      business: snapshot.business,
+      summaryCards: [
+        { label: 'Active Entries', value: String(activeExp.length) },
+        { label: 'Total Spend', value: `₹${totalSpend.toLocaleString('en-IN')}` },
+        { label: 'Cash Paid', value: `₹${cashSpend.toLocaleString('en-IN')}` },
+        { label: 'UPI / Bank Paid', value: `₹${digitalSpend.toLocaleString('en-IN')}` },
+      ],
+      columns: [
+        { label: 'Date', widthFraction: 1.0 },
+        { label: 'Expense Title', widthFraction: 2.0 },
+        { label: 'Category', widthFraction: 1.5 },
+        { label: 'Mode', widthFraction: 0.9 },
+        { label: 'Amount', align: 'right', widthFraction: 1.1 },
+      ],
+      rows: activeExp.map((exp) => [
+        exp.expenseDate,
+        exp.title,
+        exp.category,
+        exp.paymentMode,
+        `₹${exp.amount.toLocaleString('en-IN')}`,
+      ]),
+      filename: `ExpenseReport_${new Date().toISOString().slice(0, 10)}.pdf`,
+    });
+  };
+
   if (mode === 'sales') {
     const draftNet = computeDraftNet();
     return (
@@ -225,9 +319,12 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
         {error && (
           <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
         )}
+        {statusMsg && (
+          <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+        )}
 
         {/* Multi-Product Sales Form */}
-        <form onSubmit={handleCreateSale} className="vv-surface-3d rounded-2xl p-6 space-y-5">
+        <form onSubmit={handleCreateSale} className="no-print vv-surface-3d rounded-2xl p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-amber-200/60 pb-3">
             <div>
               <h2 className="text-lg font-bold text-stone-900">Create New Sale Invoice</h2>
@@ -445,17 +542,40 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
         </form>
 
         {/* Sales Invoices Table */}
-        <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-base font-bold text-stone-900">Recorded Sales ({snapshot.sales.length})</h3>
-            <button
-              type="button"
-              onClick={() => onNavigate('invoices')}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-orange-700 hover:underline"
-            >
-              <Receipt className="w-3.5 h-3.5" />
-              <span>Print &amp; Search Invoices</span>
-            </button>
+        <div id="vv-sales-print" className="vv-surface-3d vv-print-white rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-stone-900">Recorded Sales ({snapshot.sales.length})</h3>
+              <p className="text-[11px] text-stone-500">{snapshot.business.name} · Sales Register</p>
+            </div>
+            <div className="no-print flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => printTargetOnly('vv-sales-print')}
+                disabled={snapshot.sales.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
+              >
+                <Printer className="w-3.5 h-3.5 text-orange-600" />
+                <span>Print Sales Report</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadSalesReportPdf}
+                disabled={snapshot.sales.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Save PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('invoices')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-orange-700 hover:underline"
+              >
+                <Receipt className="w-3.5 h-3.5" />
+                <span>Print Invoices</span>
+              </button>
+            </div>
           </div>
           {snapshot.sales.length === 0 ? (
             <p className="text-sm text-stone-500 py-6 text-center">{t.empty.noSales}</p>
@@ -470,7 +590,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
                     <th className="py-2 pr-3 font-semibold">Items</th>
                     <th className="py-2 pr-3 font-semibold">Mode / Status</th>
                     <th className="py-2 pr-3 text-right font-semibold">Net Amount</th>
-                    <th className="py-2 text-right font-semibold">Actions</th>
+                    <th className="no-print py-2 text-right font-semibold">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
@@ -490,7 +610,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
                       <td className="py-2.5 pr-3 text-right font-mono font-bold tabular-nums">
                         ₹{sale.netAmount.toLocaleString('en-IN')}
                       </td>
-                      <td className="py-2.5 text-right">
+                      <td className="no-print py-2.5 text-right">
                         {sale.status !== 'cancelled' && (
                           <button
                             type="button"
@@ -521,8 +641,11 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
       {error && (
         <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
       )}
+      {statusMsg && (
+        <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+      )}
 
-      <form onSubmit={handleCreateExpense} className="vv-surface-3d rounded-2xl p-6 space-y-4">
+      <form onSubmit={handleCreateExpense} className="no-print vv-surface-3d rounded-2xl p-6 space-y-4">
         <div className="flex items-center gap-2 border-b border-amber-200/60 pb-3">
           <Wallet className="w-5 h-5 text-orange-600" />
           <h2 className="text-lg font-bold text-stone-900">Record Shop Expense</h2>
@@ -610,8 +733,33 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
         </div>
       </form>
 
-      <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
-        <h3 className="text-base font-bold text-stone-900">Recorded Expenses ({activeExpenses.length})</h3>
+      <div id="vv-expenses-print" className="vv-surface-3d vv-print-white rounded-2xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-bold text-stone-900">Recorded Expenses ({activeExpenses.length})</h3>
+            <p className="text-[11px] text-stone-500">{snapshot.business.name} · Expense Register</p>
+          </div>
+          <div className="no-print flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => printTargetOnly('vv-expenses-print')}
+              disabled={activeExpenses.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
+            >
+              <Printer className="w-3.5 h-3.5 text-orange-600" />
+              <span>Print Expense Report</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadExpenseReportPdf}
+              disabled={activeExpenses.length === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Save PDF</span>
+            </button>
+          </div>
+        </div>
         {activeExpenses.length === 0 ? (
           <p className="text-sm text-stone-500 py-6 text-center">{t.empty.noExpenses}</p>
         ) : (
@@ -624,7 +772,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
                   <th className="py-2 pr-3 font-semibold">Category</th>
                   <th className="py-2 pr-3 font-semibold">Mode</th>
                   <th className="py-2 pr-3 text-right font-semibold">Amount</th>
-                  <th className="py-2 text-right font-semibold">Action</th>
+                  <th className="no-print py-2 text-right font-semibold">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
@@ -637,7 +785,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
                     <td className="py-2.5 pr-3 text-right font-mono font-bold tabular-nums">
                       ₹{exp.amount.toLocaleString('en-IN')}
                     </td>
-                    <td className="py-2.5 text-right">
+                    <td className="no-print py-2.5 text-right">
                       <button
                         type="button"
                         onClick={() => handleCancelExpense(exp.id)}

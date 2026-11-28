@@ -1,8 +1,10 @@
 import type {
   BusinessCardRecord,
   BusinessProfile,
+  CustomerRecord,
   PaymentRecord,
   SaleRecord,
+  StorefrontOrderRecord,
 } from '../../shared/types.ts';
 
 /**
@@ -47,7 +49,7 @@ function wrapCanvasText(
   text: string,
   maxWidth: number
 ): string[] {
-  const words = text.split(/\s+/).filter(Boolean);
+  const words = String(text || '').split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];
   const lines: string[] = [];
   let current = words[0];
@@ -65,18 +67,14 @@ function wrapCanvasText(
 }
 
 /**
- * Pure TypeScript PDF-1.4 generator embedding a high-DPI JPEG rendered from HTML5 Canvas.
- * Preserves Unicode Devanagari/Gujarati/Kannada/Tamil/Telugu & Rupee symbols across all platforms.
+ * Pure TypeScript multi-page PDF-1.4 generator embedding high-DPI JPEG canvases.
+ * Preserves Unicode Devanagari/Gujarati/Kannada/Tamil/Telugu & Rupee symbols reliably across desktop & mobile.
  */
-function canvasToPdfBlob(canvas: HTMLCanvasElement, pageWidthPt = 595, pageHeightPt = 842): Blob {
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-  const base64 = dataUrl.split(',')[1] || '';
-  const binaryStr = atob(base64);
-  const imgBytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i++) {
-    imgBytes[i] = binaryStr.charCodeAt(i);
-  }
-
+function canvasesToPdfBlob(
+  canvases: HTMLCanvasElement[],
+  pageWidthPt = 595,
+  pageHeightPt = 842
+): Blob {
   const encoder = new TextEncoder();
   const chunks: Uint8Array[] = [];
   const offsets: number[] = [];
@@ -95,32 +93,53 @@ function canvasToPdfBlob(canvas: HTMLCanvasElement, pageWidthPt = 595, pageHeigh
 
   pushStr('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
 
-  // Object 1: Catalog
+  // Object 1: Catalog, Object 2: Pages
+  // Each page uses 3 objects: Page (3 + i*3), Image XObject (4 + i*3), Content stream (5 + i*3)
+  const pageObjIds: number[] = [];
+  for (let i = 0; i < canvases.length; i++) {
+    pageObjIds.push(3 + i * 3);
+  }
+
   offsets.push(byteLength);
   pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
 
-  // Object 2: Pages
-  offsets.push(byteLength);
-  pushStr('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
-
-  // Object 3: Page
   offsets.push(byteLength);
   pushStr(
-    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidthPt} ${pageHeightPt}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`
+    `2 0 obj\n<< /Type /Pages /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${canvases.length} >>\nendobj\n`
   );
 
-  // Object 4: JPEG XObject
-  offsets.push(byteLength);
-  pushStr(
-    `4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${imgBytes.length} >>\nstream\n`
-  );
-  pushBytes(imgBytes);
-  pushStr('\nendstream\nendobj\n');
+  for (let i = 0; i < canvases.length; i++) {
+    const canvas = canvases[i];
+    const pageId = 3 + i * 3;
+    const imgId = 4 + i * 3;
+    const contentId = 5 + i * 3;
 
-  // Object 5: Content stream fitting image cleanly inside page
-  const contentStream = `q\n${pageWidthPt} 0 0 ${pageHeightPt} 0 0 cm\n/Im0 Do\nQ\n`;
-  offsets.push(byteLength);
-  pushStr(`5 0 obj\n<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const base64 = dataUrl.split(',')[1] || '';
+    const binaryStr = atob(base64);
+    const imgBytes = new Uint8Array(binaryStr.length);
+    for (let j = 0; j < binaryStr.length; j++) {
+      imgBytes[j] = binaryStr.charCodeAt(j);
+    }
+
+    offsets.push(byteLength);
+    pushStr(
+      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidthPt} ${pageHeightPt}] /Resources << /XObject << /Im0 ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`
+    );
+
+    offsets.push(byteLength);
+    pushStr(
+      `${imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${imgBytes.length} >>\nstream\n`
+    );
+    pushBytes(imgBytes);
+    pushStr('\nendstream\nendobj\n');
+
+    const contentStream = `q\n${pageWidthPt} 0 0 ${pageHeightPt} 0 0 cm\n/Im0 Do\nQ\n`;
+    offsets.push(byteLength);
+    pushStr(
+      `${contentId} 0 obj\n<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`
+    );
+  }
 
   const xrefOffset = byteLength;
   pushStr(`xref\n0 ${offsets.length + 1}\n0000000000 65535 f \n`);
@@ -138,16 +157,21 @@ function canvasToPdfBlob(canvas: HTMLCanvasElement, pageWidthPt = 595, pageHeigh
   return new Blob([combined], { type: 'application/pdf' });
 }
 
+function canvasToPdfBlob(canvas: HTMLCanvasElement, pageWidthPt = 595, pageHeightPt = 842): Blob {
+  return canvasesToPdfBlob([canvas], pageWidthPt, pageHeightPt);
+}
+
 function triggerPdfDownload(blob: Blob, filename: string): void {
   const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = safeName.endsWith('.pdf') ? safeName : `${safeName}.pdf`;
+  link.style.display = 'none';
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+  window.setTimeout(() => URL.revokeObjectURL(url), 15000);
 }
 
 export function getInvoicePaymentStatus(sale: SaleRecord): {
@@ -563,3 +587,264 @@ export async function downloadBusinessCardPdf(
   const blob = canvasToPdfBlob(canvas, 842, Math.round((842 * height) / width));
   triggerPdfDownload(blob, `BusinessCard_${business.slug || 'store'}.pdf`);
 }
+
+export interface StructuredPdfColumn {
+  label: string;
+  align?: 'left' | 'right';
+  widthFraction?: number;
+}
+
+export interface StructuredReportPdfOptions {
+  title: string;
+  subtitle?: string;
+  business: BusinessProfile;
+  summaryCards?: Array<{ label: string; value: string }>;
+  columns: StructuredPdfColumn[];
+  rows: string[][];
+  filename: string;
+  footerNote?: string;
+}
+
+/**
+ * Reliable multi-page A4 PDF generator for Sales, Expenses, P&L, Financial Reports,
+ * Inventory, Business Ledger, and Customer Ledger statements.
+ */
+export function downloadStructuredReportPdf(opts: StructuredReportPdfOptions): boolean {
+  if (typeof document === 'undefined') return false;
+  const width = 1240;
+  const height = 1754; // A4 @ 150 DPI
+  const left = 64;
+  const right = width - 64;
+  const usableWidth = right - left;
+  const fontStack =
+    '"DM Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Tamil", sans-serif';
+  const monoFont = '"JetBrains Mono", monospace';
+
+  const pages: HTMLCanvasElement[] = [];
+
+  const createPageCanvas = (pageIndex: number) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = '#EA580C';
+    ctx.fillRect(0, 0, width, 14);
+
+    let y = 70;
+    ctx.fillStyle = '#291D14';
+    ctx.font = `700 30px ${fontStack}`;
+    ctx.fillText(opts.business.name, left, y);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#C2410C';
+    ctx.font = `700 18px ${fontStack}`;
+    ctx.fillText(opts.title.toUpperCase(), right, y - 4);
+    ctx.textAlign = 'left';
+
+    y += 30;
+    ctx.fillStyle = '#5C4328';
+    ctx.font = `400 17px ${fontStack}`;
+    ctx.fillText(
+      [opts.business.address || opts.business.location, opts.business.phone ? `Ph: ${opts.business.phone}` : '']
+        .filter(Boolean)
+        .join('  ·  '),
+      left,
+      y
+    );
+
+    ctx.textAlign = 'right';
+    ctx.fillText(`Generated: ${new Date().toLocaleDateString('en-IN')}`, right, y);
+    ctx.textAlign = 'left';
+
+    if (opts.subtitle && pageIndex === 0) {
+      y += 28;
+      ctx.fillStyle = '#4B5563';
+      ctx.font = `500 16px ${fontStack}`;
+      ctx.fillText(opts.subtitle.slice(0, 110), left, y);
+    }
+
+    y += 22;
+    ctx.strokeStyle = '#E5E7EB';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(left, y);
+    ctx.lineTo(right, y);
+    ctx.stroke();
+
+    return { canvas, ctx, y: y + 26 };
+  };
+
+  let current = createPageCanvas(0);
+  if (!current) return false;
+  pages.push(current.canvas);
+  let { ctx, y } = current;
+
+  if (opts.summaryCards && opts.summaryCards.length > 0) {
+    const cards = opts.summaryCards.slice(0, 4);
+    const gap = 16;
+    const cardW = (usableWidth - gap * (cards.length - 1)) / cards.length;
+    cards.forEach((card, i) => {
+      const cx = left + i * (cardW + gap);
+      ctx.fillStyle = '#FFFBEB';
+      ctx.fillRect(cx, y, cardW, 78);
+      ctx.strokeStyle = '#FCD34D';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(cx, y, cardW, 78);
+
+      ctx.fillStyle = '#6B7280';
+      ctx.font = `600 15px ${fontStack}`;
+      ctx.fillText(card.label.slice(0, 26), cx + 14, y + 28);
+
+      ctx.fillStyle = '#111827';
+      ctx.font = `700 21px ${monoFont}`;
+      ctx.fillText(card.value.slice(0, 22), cx + 14, y + 58);
+    });
+    y += 104;
+  }
+
+  // Compute column layout positions
+  const totalFraction = opts.columns.reduce((acc, col) => acc + (col.widthFraction || 1), 0) || 1;
+  const colPositions: Array<{ xStart: number; width: number; align: 'left' | 'right' }> = [];
+  let cursorX = left;
+  for (const col of opts.columns) {
+    const w = (usableWidth * (col.widthFraction || 1)) / totalFraction;
+    colPositions.push({ xStart: cursorX, width: w, align: col.align || 'left' });
+    cursorX += w;
+  }
+
+  const drawTableHeader = () => {
+    ctx.fillStyle = '#F3F4F6';
+    ctx.fillRect(left, y, usableWidth, 40);
+    ctx.fillStyle = '#374151';
+    ctx.font = `700 16px ${fontStack}`;
+    opts.columns.forEach((col, i) => {
+      const pos = colPositions[i];
+      if (pos.align === 'right') {
+        ctx.textAlign = 'right';
+        ctx.fillText(col.label, pos.xStart + pos.width - 10, y + 26);
+      } else {
+        ctx.textAlign = 'left';
+        ctx.fillText(col.label, pos.xStart + 10, y + 26);
+      }
+    });
+    ctx.textAlign = 'left';
+    y += 54;
+  };
+
+  drawTableHeader();
+
+  for (const row of opts.rows) {
+    if (y > height - 110) {
+      current = createPageCanvas(pages.length);
+      if (!current) break;
+      pages.push(current.canvas);
+      ctx = current.ctx;
+      y = current.y;
+      drawTableHeader();
+    }
+
+    opts.columns.forEach((_col, i) => {
+      const pos = colPositions[i];
+      const cellText = String(row[i] ?? '').slice(0, Math.max(8, Math.floor(pos.width / 10)));
+      const isRight = pos.align === 'right';
+      ctx.fillStyle = isRight ? '#111827' : '#1F2937';
+      ctx.font = isRight ? `600 16px ${monoFont}` : `500 16px ${fontStack}`;
+      if (isRight) {
+        ctx.textAlign = 'right';
+        ctx.fillText(cellText, pos.xStart + pos.width - 10, y);
+      } else {
+        ctx.textAlign = 'left';
+        ctx.fillText(cellText, pos.xStart + 10, y);
+      }
+    });
+    ctx.textAlign = 'left';
+
+    y += 12;
+    ctx.strokeStyle = '#F3F4F6';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(left, y);
+    ctx.lineTo(right, y);
+    ctx.stroke();
+    y += 28;
+  }
+
+  pages.forEach((pageCanvas, idx) => {
+    const pCtx = pageCanvas.getContext('2d');
+    if (!pCtx) return;
+    pCtx.fillStyle = '#9CA3AF';
+    pCtx.font = `400 14px ${fontStack}`;
+    pCtx.textAlign = 'center';
+    const note = opts.footerNote || `VyapaarVoice · ${opts.business.name}`;
+    pCtx.fillText(`${note} · Page ${idx + 1} of ${pages.length}`, width / 2, height - 38);
+  });
+
+  triggerPdfDownload(canvasesToPdfBlob(pages), opts.filename);
+  return true;
+}
+
+export function downloadCustomerLedgerPdf(
+  business: BusinessProfile,
+  customer: CustomerRecord,
+  rows: Array<{ date: string; kind: string; note: string; amount: number; isCredit: boolean }>
+): boolean {
+  return downloadStructuredReportPdf({
+    title: `Customer Ledger — ${customer.name}`,
+    subtitle: `Phone: ${customer.phone || 'Not saved'}  ·  Address: ${customer.address || 'Not saved'}`,
+    business,
+    summaryCards: [
+      { label: 'Total Credit Given', value: formatInr(customer.totalCredit) },
+      { label: 'Total Payments Paid', value: formatInr(customer.totalPaid) },
+      { label: 'Adjustments', value: formatInr(customer.totalAdjustments) },
+      { label: 'Net Outstanding Due', value: formatInr(customer.outstandingBalance) },
+    ],
+    columns: [
+      { label: 'Date', widthFraction: 1.1 },
+      { label: 'Entry Type', widthFraction: 1.4 },
+      { label: 'Notes / Particulars', widthFraction: 2.8 },
+      { label: 'Amount', align: 'right', widthFraction: 1.2 },
+    ],
+    rows: rows.map((r) => [
+      r.date,
+      r.kind,
+      r.note || 'Ledger entry',
+      `${r.isCredit ? '+' : '-'}${formatInr(r.amount)}`,
+    ]),
+    filename: `CustomerLedger_${customer.name}_${new Date().toISOString().slice(0, 10)}.pdf`,
+  });
+}
+
+export function downloadOrderSlipPdf(business: BusinessProfile, order: StorefrontOrderRecord): boolean {
+  return downloadStructuredReportPdf({
+    title: `Online Order Slip · ${order.orderCode}`,
+    subtitle: `Customer: ${order.customerName} (${order.customerPhone})  ·  ${
+      order.fulfillmentType === 'delivery' ? 'Home Delivery' : 'Store Pickup'
+    }  ·  Status: ${order.status.toUpperCase()}`,
+    business,
+    summaryCards: [
+      { label: 'Order Code', value: order.orderCode },
+      { label: 'Fulfillment', value: order.fulfillmentType === 'delivery' ? 'Delivery' : 'Pickup' },
+      { label: 'Payment', value: order.paymentMethod.replace(/_/g, ' ') },
+      { label: 'Order Total', value: formatInr(order.totalAmount) },
+    ],
+    columns: [
+      { label: 'Product Item', widthFraction: 3 },
+      { label: 'Quantity', align: 'right', widthFraction: 1.2 },
+      { label: 'Unit Price', align: 'right', widthFraction: 1.2 },
+      { label: 'Line Total', align: 'right', widthFraction: 1.2 },
+    ],
+    rows: order.items.map((it) => [
+      it.productName,
+      `${it.quantity} ${it.unit}`,
+      formatInr(it.unitPrice),
+      formatInr(it.lineTotal),
+    ]),
+    filename: `Order_${order.orderCode}.pdf`,
+    footerNote: order.customerAddress ? `Delivery Address: ${order.customerAddress}` : undefined,
+  });
+}
+

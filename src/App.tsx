@@ -10,17 +10,32 @@ import type {
 } from '../shared/types.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from './i18n/translations.ts';
 import { apiFetchJson, ApiRequestError } from './lib/api.ts';
+import { getAppBasePath, getOAuthCallbackUrl, isEmbeddedFrame, mapAuthError } from './lib/authHelpers.ts';
 import { getSupabaseBrowserClient, initSupabaseRuntimeConfig } from './lib/supabase.ts';
+import {
+  listOutboxItems,
+  loadCachedWorkspaceSnapshot,
+  saveCachedWorkspaceSnapshot,
+  type OfflineMutationItem,
+} from './lib/offlineDb.ts';
+import {
+  apiMutationWithOfflineQueue,
+  discardOutboxItem,
+  flushOfflineOutbox,
+  isOfflineOrNetworkError,
+  retryOutboxItem,
+} from './lib/offlineSync.ts';
 import {
   ensureNotificationServiceWorker,
   getNotifiedKeys,
   getSnoozedMap,
   isReminderDueNow,
   markReminderNotified,
-  playReminderChime,
+  playReminderChimeDetailed,
   showReminderNotification,
   snoozeReminderForMinutes,
 } from './utils/notifications.ts';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
 import { PublicStorefrontView } from './components/PublicStorefrontView.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
@@ -32,7 +47,22 @@ import { InventoryReturnsView } from './components/views/InventoryReturnsView.ts
 import { LedgerReportsView } from './components/views/LedgerReportsView.tsx';
 import { VoiceCopilotInsightsView } from './components/views/VoiceCopilotInsightsView.tsx';
 import { AuditErrorsInvoicesPaymentsView } from './components/views/AuditErrorsInvoicesPaymentsView.tsx';
+import { OrdersView } from './components/views/OrdersView.tsx';
 import { CardStorefrontOpsView } from './components/views/CardStorefrontOpsView.tsx';
+
+function readStoreSlugFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const pathMatch = window.location.pathname.match(/^\/store\/([^/?#]+)/);
+  if (pathMatch?.[1]) {
+    try {
+      return decodeURIComponent(pathMatch[1]);
+    } catch {
+      return pathMatch[1];
+    }
+  }
+  const sp = new URLSearchParams(window.location.search);
+  return sp.get('store');
+}
 
 type ScreenViewMode = 'landing' | 'auth' | 'workspace';
 
@@ -42,16 +72,29 @@ function readCallbackParams(): {
   isCallbackRoute: boolean;
   hasAuthParams: boolean;
   isRecovery: boolean;
+  autoGoogleOAuth: boolean;
+  requestedAuthView: 'login' | 'register';
   errorText: string | null;
 } {
   if (typeof window === 'undefined') {
-    return { isCallbackRoute: false, hasAuthParams: false, isRecovery: false, errorText: null };
+    return {
+      isCallbackRoute: false,
+      hasAuthParams: false,
+      isRecovery: false,
+      autoGoogleOAuth: false,
+      requestedAuthView: 'login',
+      errorText: null,
+    };
   }
   const searchParams = new URLSearchParams(window.location.search);
   const hashRaw = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
   const hashParams = new URLSearchParams(hashRaw);
 
-  const isCallbackRoute = window.location.pathname === '/auth/callback';
+  const basePrefix = getAppBasePath() === '/' ? '' : getAppBasePath().slice(0, -1);
+  const isCallbackRoute =
+    window.location.pathname === '/auth/callback' ||
+    (Boolean(basePrefix) && window.location.pathname === `${basePrefix}/auth/callback`);
+
   const rawError =
     searchParams.get('error_description') ||
     hashParams.get('error_description') ||
@@ -59,6 +102,9 @@ function readCallbackParams(): {
     hashParams.get('error');
 
   const typeParam = searchParams.get('type') || hashParams.get('type');
+  const oauthParam = searchParams.get('oauth');
+  const authViewParam = searchParams.get('auth');
+
   const hasAuthParams =
     isCallbackRoute ||
     searchParams.has('code') ||
@@ -67,22 +113,23 @@ function readCallbackParams(): {
     hashParams.has('access_token') ||
     hashParams.has('error') ||
     hashParams.has('error_description') ||
-    typeParam === 'recovery';
+    typeParam === 'recovery' ||
+    oauthParam === 'google' ||
+    authViewParam === 'login' ||
+    authViewParam === 'register';
 
   let errorText: string | null = null;
   if (rawError) {
     const decoded = rawError.replace(/\+/g, ' ').trim();
-    if (/access_denied/i.test(decoded)) {
-      errorText = 'Google Sign-In was cancelled before completion. Please try again.';
-    } else {
-      errorText = decoded;
-    }
+    errorText = mapAuthError(decoded, 'oauth');
   }
 
   return {
     isCallbackRoute,
     hasAuthParams,
     isRecovery: typeParam === 'recovery',
+    autoGoogleOAuth: oauthParam === 'google',
+    requestedAuthView: authViewParam === 'register' ? 'register' : 'login',
     errorText,
   };
 }
@@ -113,12 +160,18 @@ export function App() {
   const [screenMode, setScreenMode] = useState<ScreenViewMode>('landing');
   const [authInitialView, setAuthInitialView] = useState<'login' | 'register' | 'recovery'>('login');
   const [authBannerMsg, setAuthBannerMsg] = useState<string | null>(null);
-  const [activeModule, setActiveModule] = useState<AppModuleId>('overview');
-
-  const [publicStoreSlug, setPublicStoreSlug] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null;
+  const [activeModule, setActiveModule] = useState<AppModuleId>(() => {
+    if (typeof window === 'undefined') return 'overview';
     const sp = new URLSearchParams(window.location.search);
-    return sp.get('store');
+    const mod = sp.get('module');
+    if (mod === 'reminders' || mod === 'orders') return mod;
+    return 'overview';
+  });
+
+  const [publicStoreSlug, setPublicStoreSlug] = useState<string | null>(() => readStoreSlugFromLocation());
+  const [highlightReminderId, setHighlightReminderId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('reminderId');
   });
 
   const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
@@ -138,6 +191,13 @@ export function App() {
   const [schemaSql, setSchemaSql] = useState<string>('');
   const [copiedSql, setCopiedSql] = useState(false);
 
+  // Offline-first & outbox sync states
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [outboxItems, setOutboxItems] = useState<OfflineMutationItem[]>([]);
+
   // First-time onboarding (e.g. new Google OAuth user without business metadata yet)
   const [needsBusinessSetup, setNeedsBusinessSetup] = useState(false);
   const [setupOwnerName, setSetupOwnerName] = useState('');
@@ -149,6 +209,7 @@ export function App() {
   const [setupError, setSetupError] = useState<string | null>(null);
   const [dueAlertReminders, setDueAlertReminders] = useState<BusinessReminderRecord[]>([]);
   const [dismissedReminderIds, setDismissedReminderIds] = useState<Record<string, boolean>>({});
+  const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState(false);
 
   const passwordRecoveryModeRef = useRef(false);
   const manualSignOutRef = useRef(false);
@@ -178,12 +239,73 @@ export function App() {
     return { 'X-Demo-Mode': 'true' };
   }, [authUser?.mode, accessToken, snapshot?.business.id, requestedBusinessId]);
 
+  const offlineScopeKey = useMemo(() => {
+    if (!snapshot) {
+      if (authUser?.mode === 'demo') return 'demo:demo-biz-001';
+      if (authUser?.mode === 'supabase' && requestedBusinessId) return `supabase:${requestedBusinessId}`;
+      return null;
+    }
+    return `${snapshot.mode}:${snapshot.business.id}`;
+  }, [snapshot, authUser?.mode, requestedBusinessId]);
+
+  const refreshOutboxList = useCallback(async () => {
+    if (!offlineScopeKey) {
+      setOutboxItems([]);
+      return;
+    }
+    const items = await listOutboxItems(offlineScopeKey);
+    setOutboxItems(items);
+  }, [offlineScopeKey]);
+
+  const handleSnapshotUpdate = useCallback(
+    (nextSnap: BusinessWorkspaceSnapshot) => {
+      setSnapshot(nextSnap);
+      const key = `${nextSnap.mode}:${nextSnap.business.id}`;
+      void saveCachedWorkspaceSnapshot(key, nextSnap);
+    },
+    []
+  );
+
+  const handleSyncNow = useCallback(async () => {
+    if (!offlineScopeKey || isSyncing || !isOnline) return;
+    setIsSyncing(true);
+    try {
+      const outcome = await flushOfflineOutbox({
+        scopeKey: offlineScopeKey,
+        apiHeaders,
+        onSnapshot: (snap) => setSnapshot(snap),
+      });
+      setOutboxItems(outcome.remainingItems);
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [offlineScopeKey, isSyncing, isOnline, apiHeaders]);
+
+  const handleRetryOutboxItem = useCallback(
+    async (item: OfflineMutationItem) => {
+      await retryOutboxItem(item);
+      await refreshOutboxList();
+      if (isOnline) {
+        void handleSyncNow();
+      }
+    },
+    [refreshOutboxList, isOnline, handleSyncNow]
+  );
+
+  const handleDiscardOutboxItem = useCallback(
+    async (id: string) => {
+      await discardOutboxItem(id);
+      await refreshOutboxList();
+    },
+    [refreshOutboxList]
+  );
+
   const loadDiagnostics = useCallback(async () => {
     try {
       const diag = await apiFetchJson<SystemDiagnostics>('/api/diagnostics');
       setDiagnostics(diag);
     } catch {
-      // Ignore transient startup checks
+      // Non-fatal diagnostic check
     }
   }, []);
 
@@ -193,6 +315,12 @@ export function App() {
       setErrorMsg(null);
       setSchemaNotReady(false);
       setNeedsBusinessSetup(false);
+      const fallbackCacheKey =
+        mode === 'demo'
+          ? 'demo:demo-biz-001'
+          : bizIdOverride
+            ? `supabase:${bizIdOverride}`
+            : null;
       try {
         const headers: Record<string, string> =
           mode === 'supabase' && token ? { Authorization: `Bearer ${token}` } : { 'X-Demo-Mode': 'true' };
@@ -230,6 +358,7 @@ export function App() {
         }
 
         setSnapshot(json.snapshot);
+        void saveCachedWorkspaceSnapshot(`${json.snapshot.mode}:${json.snapshot.business.id}`, json.snapshot);
         if (mode === 'supabase' && typeof window !== 'undefined') {
           window.localStorage.setItem(SELECTED_BUSINESS_STORAGE_KEY, json.snapshot.business.id);
         }
@@ -266,6 +395,15 @@ export function App() {
           }
         }
 
+        if (isOfflineOrNetworkError(err) && fallbackCacheKey) {
+          const cached = await loadCachedWorkspaceSnapshot(fallbackCacheKey);
+          if (cached?.snapshot) {
+            setSnapshot(cached.snapshot);
+            setErrorMsg('You are offline. Showing your cached shop ledger; changes will sync automatically when online.');
+            return;
+          }
+        }
+
         const msg = err instanceof Error ? err.message : 'Unable to connect to workspace API.';
         const code = err instanceof ApiRequestError ? err.code : undefined;
         if (
@@ -291,6 +429,67 @@ export function App() {
     void loadDiagnostics();
   }, [loadDiagnostics]);
 
+  // Listen to browser navigation (/store/:slug), notification deep-links, online/offline, and outbox updates
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handlePopState = () => {
+      setPublicStoreSlug(readStoreSlugFromLocation());
+      const sp = new URLSearchParams(window.location.search);
+      const mod = sp.get('module');
+      const remId = sp.get('reminderId');
+      if (mod === 'reminders') {
+        setActiveModule('reminders');
+        if (remId) setHighlightReminderId(remId);
+      } else if (mod === 'orders') {
+        setActiveModule('orders');
+      }
+    };
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      void handleSyncNow();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    const handleOutboxChanged = () => {
+      void refreshOutboxList();
+    };
+    const handleNavReminder = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ reminderId?: string | null }>).detail;
+      setActiveModule('reminders');
+      setHighlightReminderId(detail?.reminderId || null);
+    };
+    const handleSwMessage = (ev: MessageEvent) => {
+      const data = ev.data as { type?: string; reminderId?: string | null; url?: string } | null;
+      if (data?.type === 'VV_NOTIFICATION_CLICK') {
+        setActiveModule('reminders');
+        if (data.reminderId) setHighlightReminderId(data.reminderId);
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('vv-outbox-changed', handleOutboxChanged);
+    window.addEventListener('vv-navigate-reminder', handleNavReminder);
+    navigator.serviceWorker?.addEventListener('message', handleSwMessage);
+
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('vv-outbox-changed', handleOutboxChanged);
+      window.removeEventListener('vv-navigate-reminder', handleNavReminder);
+      navigator.serviceWorker?.removeEventListener('message', handleSwMessage);
+    };
+  }, [handleSyncNow, refreshOutboxList]);
+
+  useEffect(() => {
+    void refreshOutboxList();
+  }, [refreshOutboxList]);
+
   // Real Supabase session restoration, OAuth callback & password recovery handler
   useEffect(() => {
     const callbackInfo = readCallbackParams();
@@ -310,7 +509,8 @@ export function App() {
       if (!callbackInfo.hasAuthParams || typeof window === 'undefined') return;
       const sp = new URLSearchParams(window.location.search);
       const storeParam = sp.get('store');
-      const nextUrl = storeParam ? `/?store=${encodeURIComponent(storeParam)}` : '/';
+      const basePath = getAppBasePath();
+      const nextUrl = storeParam ? `${basePath}?store=${encodeURIComponent(storeParam)}` : basePath;
       window.history.replaceState({}, '', nextUrl);
     };
 
@@ -320,6 +520,11 @@ export function App() {
 
       const supabase = getSupabaseBrowserClient();
       if (!supabase) {
+        if (callbackInfo.autoGoogleOAuth || callbackInfo.isCallbackRoute) {
+          setAuthBannerMsg('Google Sign-In requires Supabase Authentication configuration.');
+          setAuthInitialView(callbackInfo.requestedAuthView);
+          setScreenMode('auth');
+        }
         cleanCallbackUrl();
         setAuthChecking(false);
         return;
@@ -338,6 +543,7 @@ export function App() {
         }
 
         if (session?.user) {
+          manualSignOutRef.current = false;
           const metaLang = session.user.user_metadata?.preferred_language as LanguageCode | undefined;
           const hasExplicitLang = Boolean(metaLang && SUPPORTED_LANGUAGES.some((l) => l.code === metaLang));
           const profile = buildAuthUserFromSessionUser(session.user, languageRef.current);
@@ -379,6 +585,7 @@ export function App() {
       let pkceResolved = !pkceCode;
 
       const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+        if (!mounted) return;
         if (event === 'PASSWORD_RECOVERY') {
           passwordRecoveryModeRef.current = true;
         }
@@ -397,23 +604,77 @@ export function App() {
       const { data, error } = await supabase.auth.getSession();
       if (!mounted) return;
       if (error && callbackInfo.hasAuthParams) {
-        setAuthBannerMsg(error.message || 'Authentication callback failed. Please try signing in again.');
+        setAuthBannerMsg(mapAuthError(error, 'oauth'));
         setAuthInitialView('login');
         setScreenMode('auth');
       }
       if (!callbackInfo.errorText && data.session) {
         applySession(data.session);
         pkceResolved = true;
+        cleanCallbackUrl();
+        setAuthChecking(false);
+        return;
+      }
+
+      // If opened in a standalone browser tab from an embedded preview (?oauth=google),
+      // immediately launch Google OAuth here in the top-level window where PKCE storage & redirects succeed.
+      if (callbackInfo.autoGoogleOAuth && !isEmbeddedFrame() && !callbackInfo.errorText && !pkceCode) {
+        cleanCallbackUrl();
+        setAuthInitialView(callbackInfo.requestedAuthView);
+        setScreenMode('auth');
+        try {
+          const { data: oauthData, error: oauthErr } = await supabase.auth.signInWithOAuth({
+            provider: 'google',
+            options: {
+              redirectTo: getOAuthCallbackUrl(),
+              queryParams: { prompt: 'select_account' },
+            },
+          });
+          if (oauthErr) throw oauthErr;
+          if (!oauthData?.url) {
+            throw new Error('Google Sign-In redirect URL could not be generated.');
+          }
+          window.setTimeout(() => {
+            if (mounted) setAuthChecking(false);
+          }, 4000);
+          return;
+        } catch (oauthErr) {
+          if (!mounted) return;
+          setAuthBannerMsg(mapAuthError(oauthErr, 'oauth'));
+          setAuthChecking(false);
+          return;
+        }
       }
 
       if (!pkceResolved && pkceCode) {
-        // Give Supabase PKCE code exchange a brief moment to complete before clearing URL params
-        window.setTimeout(() => {
+        // Wait for Supabase PKCE exchange to settle, verify once more, and surface a clear error if unverified
+        window.setTimeout(async () => {
+          if (!mounted || pkceResolved) return;
+          const retry = await supabase.auth.getSession().catch(() => ({ data: { session: null }, error: null }));
           if (!mounted) return;
+          if (retry.data.session) {
+            applySession(retry.data.session);
+            pkceResolved = true;
+          } else if (!callbackInfo.errorText) {
+            setAuthBannerMsg(
+              mapAuthError(retry.error || 'PKCE verification expired or did not complete.', 'oauth')
+            );
+            setAuthInitialView('login');
+            setScreenMode('auth');
+          }
           cleanCallbackUrl();
           setAuthChecking(false);
-        }, 900);
+        }, 1800);
         return;
+      }
+
+      if (callbackInfo.isCallbackRoute && !callbackInfo.errorText && !data.session) {
+        setAuthBannerMsg('Google Sign-In did not return a verified session. Please try Continue with Google again.');
+        setAuthInitialView('login');
+        setScreenMode('auth');
+      } else if (callbackInfo.requestedAuthView && callbackInfo.hasAuthParams && !callbackInfo.isCallbackRoute) {
+        setAuthInitialView(callbackInfo.requestedAuthView);
+        setScreenMode('auth');
       }
 
       cleanCallbackUrl();
@@ -479,12 +740,19 @@ export function App() {
           void showReminderNotification(
             `VyapaarVoice Reminder (${r.category})`,
             `${r.title} · Due ${r.dueDate}${r.dueTime ? ` at ${r.dueTime}` : ''}`,
-            `vv-rem-${r.id}`
+            `vv-rem-${r.id}`,
+            r.id
           );
         }
       }
       if (newlyTriggered) {
-        void playReminderChime(false);
+        void playReminderChimeDetailed(false).then((res) => {
+          if (res.blockedByAutoplay) {
+            setAudioAutoplayBlocked(true);
+          } else if (res.played) {
+            setAudioAutoplayBlocked(false);
+          }
+        });
       }
     };
 
@@ -539,8 +807,12 @@ export function App() {
     manualSignOutRef.current = true;
     passwordRecoveryModeRef.current = false;
     const supabase = getSupabaseBrowserClient();
-    if (supabase && authUser?.mode === 'supabase') {
-      await supabase.auth.signOut().catch(() => {});
+    try {
+      if (supabase && authUser?.mode === 'supabase') {
+        await supabase.auth.signOut().catch(() => {});
+      }
+    } finally {
+      manualSignOutRef.current = false;
     }
     if (typeof window !== 'undefined') {
       window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_KEY);
@@ -642,16 +914,12 @@ export function App() {
 
   const handleOpenPublicStore = (slug: string) => {
     setPublicStoreSlug(slug);
-    const url = new URL(window.location.href);
-    url.searchParams.set('store', slug);
-    window.history.pushState({}, '', url.toString());
+    window.history.pushState({}, '', `/store/${encodeURIComponent(slug)}`);
   };
 
   const handleExitPublicStore = () => {
     setPublicStoreSlug(null);
-    const url = new URL(window.location.href);
-    url.searchParams.delete('store');
-    window.history.pushState({}, '', url.toString());
+    window.history.pushState({}, '', '/');
   };
 
   if (publicStoreSlug) {
@@ -757,7 +1025,7 @@ export function App() {
           snapshot={snapshot}
           t={t}
           apiHeaders={apiHeaders}
-          onSnapshotUpdate={setSnapshot}
+          onSnapshotUpdate={handleSnapshotUpdate}
           onNavigate={setActiveModule}
         />
       );
@@ -771,7 +1039,7 @@ export function App() {
           language={language}
           t={t}
           apiHeaders={apiHeaders}
-          onSnapshotUpdate={setSnapshot}
+          onSnapshotUpdate={handleSnapshotUpdate}
         />
       );
     }
@@ -783,7 +1051,7 @@ export function App() {
           snapshot={snapshot}
           t={t}
           apiHeaders={apiHeaders}
-          onSnapshotUpdate={setSnapshot}
+          onSnapshotUpdate={handleSnapshotUpdate}
         />
       );
     }
@@ -815,7 +1083,7 @@ export function App() {
           t={t}
           diagnostics={diagnostics}
           apiHeaders={apiHeaders}
-          onSnapshotUpdate={setSnapshot}
+          onSnapshotUpdate={handleSnapshotUpdate}
           onNavigate={setActiveModule}
         />
       );
@@ -833,7 +1101,18 @@ export function App() {
           snapshot={snapshot}
           t={t}
           apiHeaders={apiHeaders}
-          onSnapshotUpdate={setSnapshot}
+          onSnapshotUpdate={handleSnapshotUpdate}
+        />
+      );
+    }
+
+    if (activeModule === 'orders') {
+      return (
+        <OrdersView
+          snapshot={snapshot}
+          t={t}
+          apiHeaders={apiHeaders}
+          onSnapshotUpdate={handleSnapshotUpdate}
         />
       );
     }
@@ -847,11 +1126,15 @@ export function App() {
         t={t}
         diagnostics={diagnostics}
         apiHeaders={apiHeaders}
-        onSnapshotUpdate={setSnapshot}
+        onSnapshotUpdate={handleSnapshotUpdate}
         onOpenPublicStore={handleOpenPublicStore}
+        highlightReminderId={highlightReminderId}
+        onClearHighlightReminder={() => setHighlightReminderId(null)}
       />
     );
   };
+
+  const pendingOrderCount = (snapshot?.orders || []).filter((o) => o.status === 'pending').length;
 
   return (
     <LayoutShell
@@ -871,6 +1154,13 @@ export function App() {
         }
       }}
       onSignOut={handleSignOut}
+      pendingOrderCount={pendingOrderCount}
+      isOnline={isOnline}
+      isSyncing={isSyncing}
+      outboxItems={outboxItems}
+      onSyncNow={() => void handleSyncNow()}
+      onRetryOutboxItem={(item) => void handleRetryOutboxItem(item)}
+      onDiscardOutboxItem={(id) => void handleDiscardOutboxItem(id)}
     >
       {dueAlertReminders.length > 0 && (
         <div className="no-print vv-surface-apricot border border-orange-400/80 rounded-2xl px-4 py-3 space-y-2">
@@ -878,13 +1168,28 @@ export function App() {
             <span className="text-xs font-bold text-[#9A3412]">
               Due Reminder Alert ({dueAlertReminders.length})
             </span>
-            <button
-              type="button"
-              onClick={() => setActiveModule('reminders')}
-              className="text-xs font-semibold text-[#C2410C] underline"
-            >
-              Open Reminders
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              {audioAutoplayBlocked && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void playReminderChimeDetailed(true).then((res) => {
+                      if (res.played) setAudioAutoplayBlocked(false);
+                    });
+                  }}
+                  className="text-[11px] font-semibold bg-amber-100 border border-amber-300 text-[#9A3412] px-2 py-0.5 rounded-lg"
+                >
+                  Tap to Play Alert Sound
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveModule('reminders')}
+                className="text-xs font-semibold text-[#C2410C] underline"
+              >
+                Open Reminders
+              </button>
+            </div>
           </div>
           <div className="space-y-1.5">
             {dueAlertReminders.slice(0, 3).map((r) => (
@@ -902,12 +1207,16 @@ export function App() {
                   <button
                     type="button"
                     onClick={async () => {
+                      if (!snapshot) return;
                       try {
-                        const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>(
-                          `/api/reminders/${r.id}/toggle`,
-                          { method: 'PATCH', headers: { ...apiHeaders } }
-                        );
-                        if (json.snapshot) setSnapshot(json.snapshot);
+                        await apiMutationWithOfflineQueue({
+                          snapshot,
+                          method: 'PATCH',
+                          url: `/api/reminders/${r.id}/toggle`,
+                          label: `Complete reminder: ${r.title}`,
+                          apiHeaders,
+                          onSnapshotUpdate: handleSnapshotUpdate,
+                        });
                       } catch {
                         // Ignore transient error
                       }
@@ -1129,7 +1438,7 @@ export function App() {
           </div>
         </div>
       ) : (
-        renderActiveModule()
+        <ErrorBoundary resetKey={activeModule}>{renderActiveModule()}</ErrorBoundary>
       )}
     </LayoutShell>
   );

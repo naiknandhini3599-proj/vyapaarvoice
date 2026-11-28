@@ -5,10 +5,12 @@ import {
   BookOpen,
   Download,
   FileSpreadsheet,
+  Printer,
   Search,
 } from 'lucide-react';
 import type { AppModuleId, BusinessWorkspaceSnapshot } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
+import { downloadStructuredReportPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
 
 interface LedgerReportsViewProps {
   mode: 'ledger' | 'pnl' | 'reports';
@@ -159,33 +161,124 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadLedgerPdf = () => {
+    const totalIn = filteredLedger
+      .filter((r) => r.direction === 'In')
+      .reduce((acc, r) => acc + r.amount, 0);
+    const totalOut = filteredLedger
+      .filter((r) => r.direction === 'Out')
+      .reduce((acc, r) => acc + r.amount, 0);
+    downloadStructuredReportPdf({
+      title: 'Unified Business Ledger',
+      subtitle: `${snapshot.business.name} · ${filteredLedger.length} entries (${typeFilter === 'ALL' ? 'All Types' : typeFilter})`,
+      business: snapshot.business,
+      summaryCards: [
+        { label: 'Total Entries', value: String(filteredLedger.length) },
+        { label: 'Recorded Inflow', value: `₹${totalIn.toLocaleString('en-IN')}` },
+        { label: 'Recorded Outflow', value: `₹${totalOut.toLocaleString('en-IN')}` },
+        { label: 'Pending Udhaar', value: `₹${snapshot.pendingUdhaarTotal.toLocaleString('en-IN')}` },
+      ],
+      columns: [
+        { label: 'Date', widthFraction: 0.9 },
+        { label: 'Type', widthFraction: 0.8 },
+        { label: 'Reference', widthFraction: 1.1 },
+        { label: 'Party / Title', widthFraction: 1.5 },
+        { label: 'Mode', widthFraction: 0.8 },
+        { label: 'Amount', align: 'right', widthFraction: 1.0 },
+      ],
+      rows: filteredLedger.map((r) => [
+        r.date,
+        r.kind,
+        r.reference,
+        r.party,
+        r.mode,
+        `${r.direction === 'Out' ? '-' : ''}₹${r.amount.toLocaleString('en-IN')}`,
+      ]),
+      filename: `BusinessLedger_${new Date().toISOString().slice(0, 10)}.pdf`,
+    });
+  };
+
+  const handleDownloadPnlPdf = () => {
+    const { pnl } = snapshot;
+    const rows = [
+      ['Gross Sales', '', `₹${pnl.grossSales.toLocaleString('en-IN')}`],
+      ['Less: Sales Returns', 'Deduction', `-₹${pnl.salesReturns.toLocaleString('en-IN')}`],
+      ['Less: Invoice & Line Discounts', 'Deduction', `-₹${pnl.discounts.toLocaleString('en-IN')}`],
+      ['Net Sales Revenue', 'Subtotal', `₹${pnl.netSales.toLocaleString('en-IN')}`],
+      ['Less: Cost of Goods Sold (COGS)', 'Cost', `-₹${pnl.costOfGoodsSold.toLocaleString('en-IN')}`],
+      [`Gross Profit (${pnl.grossMarginPct}% Margin)`, 'Subtotal', `₹${pnl.grossProfit.toLocaleString('en-IN')}`],
+      ['Less: Operating Expenses', 'Expense', `-₹${pnl.operatingExpenses.toLocaleString('en-IN')}`],
+      [`Net Profit (${pnl.netMarginPct}% Net Margin)`, 'Bottom Line', `₹${pnl.netProfit.toLocaleString('en-IN')}`],
+    ];
+    downloadStructuredReportPdf({
+      title: 'Profit & Loss Statement',
+      subtitle: pnl.isEstimated
+        ? `Estimated P&L (${pnl.missingCostItemCount} sold item line(s) missing cost price)`
+        : 'Verified P&L Statement from recorded sales, returns, COGS & expenses',
+      business: snapshot.business,
+      summaryCards: [
+        { label: 'Net Sales', value: `₹${pnl.netSales.toLocaleString('en-IN')}` },
+        { label: 'Gross Profit', value: `₹${pnl.grossProfit.toLocaleString('en-IN')}` },
+        { label: 'Expenses', value: `₹${pnl.operatingExpenses.toLocaleString('en-IN')}` },
+        { label: 'Net Profit', value: `₹${pnl.netProfit.toLocaleString('en-IN')}` },
+      ],
+      columns: [
+        { label: 'Statement Line', widthFraction: 3.0 },
+        { label: 'Category', widthFraction: 1.2 },
+        { label: 'Amount (INR)', align: 'right', widthFraction: 1.4 },
+      ],
+      rows,
+      filename: `ProfitAndLoss_${new Date().toISOString().slice(0, 10)}.pdf`,
+    });
+  };
+
   if (mode === 'ledger') {
     return (
       <div className="space-y-6">
-        <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
+        <div id="vv-ledger-print" className="vv-surface-3d vv-print-white rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-4">
             <div className="flex items-center gap-2">
               <BookOpen className="w-5 h-5 text-orange-600" />
               <div>
                 <h2 className="text-lg font-bold text-stone-900">{t.nav.ledger}</h2>
                 <p className="text-xs text-stone-500">
-                  Unified ledger combining sales, operating expenses, udhaar credit, payments, and returns.
+                  {snapshot.business.name} · Unified ledger combining sales, operating expenses, udhaar credit, payments, and returns.
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleExportLedgerCsv}
-              disabled={filteredLedger.length === 0}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>{t.common.exportCsv}</span>
-            </button>
+            <div className="no-print flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => printTargetOnly('vv-ledger-print')}
+                disabled={filteredLedger.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
+              >
+                <Printer className="w-3.5 h-3.5 text-orange-600" />
+                <span>Print Ledger</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadLedgerPdf}
+                disabled={filteredLedger.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5 text-orange-700" />
+                <span>Save PDF</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportLedgerCsv}
+                disabled={filteredLedger.length === 0}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{t.common.exportCsv}</span>
+              </button>
+            </div>
           </div>
 
           {/* Filters */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          <div className="no-print grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <div className="lg:col-span-2 relative">
               <Search className="w-3.5 h-3.5 text-[#8A6743] absolute left-3 top-2.5" />
               <input
@@ -291,23 +384,45 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
 
     return (
       <div className="space-y-6">
-        <div className="vv-surface-3d rounded-2xl p-6 space-y-5">
+        <div id="vv-pnl-print" className="vv-surface-3d vv-print-white rounded-2xl p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-4">
             <div className="flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-orange-600" />
               <div>
                 <h2 className="text-lg font-bold text-stone-900">{t.nav.pnl}</h2>
                 <p className="text-xs text-stone-500">
-                  Verified statement separating Gross Sales, Sales Returns, Discounts, Cost of Goods Sold &amp; Operating Expenses.
+                  {snapshot.business.name} · Verified statement separating Gross Sales, Sales Returns, Discounts, COGS &amp; Operating Expenses.
                 </p>
               </div>
             </div>
-            {pnl.isEstimated && (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-100 text-amber-950 rounded-xl text-xs font-semibold">
-                <AlertCircle className="w-3.5 h-3.5 text-orange-600" />
-                <span>Estimated ({pnl.missingCostItemCount} item line(s) missing purchase cost)</span>
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {pnl.isEstimated && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-100 text-amber-950 rounded-xl text-xs font-semibold">
+                  <AlertCircle className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Estimated ({pnl.missingCostItemCount} item line(s) missing purchase cost)</span>
+                </span>
+              )}
+              {hasActivity && (
+                <div className="no-print flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => printTargetOnly('vv-pnl-print')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70"
+                  >
+                    <Printer className="w-3.5 h-3.5 text-orange-600" />
+                    <span>Print P&amp;L</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadPnlPdf}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Save PDF</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           {!hasActivity ? (
@@ -382,27 +497,87 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
     .filter((c) => c.outstandingBalance > 0)
     .sort((a, b) => b.outstandingBalance - a.outstandingBalance);
 
+  const handleDownloadFinancialReportsPdf = () => {
+    const paymentSummary = Object.entries(paymentSplit)
+      .map(([k, v]) => `${k}: ₹${v.toLocaleString('en-IN')}`)
+      .join(' · ');
+    downloadStructuredReportPdf({
+      title: 'Financial Performance Report',
+      subtitle: paymentSummary ? `Payment Mix — ${paymentSummary}` : `${snapshot.business.name} · Product & Credit Analytics`,
+      business: snapshot.business,
+      summaryCards: [
+        { label: 'Net Sales', value: `₹${snapshot.pnl.netSales.toLocaleString('en-IN')}` },
+        { label: 'Operating Expenses', value: `₹${snapshot.pnl.operatingExpenses.toLocaleString('en-IN')}` },
+        { label: 'Net Profit', value: `₹${snapshot.pnl.netProfit.toLocaleString('en-IN')}` },
+        { label: 'Pending Udhaar', value: `₹${snapshot.pendingUdhaarTotal.toLocaleString('en-IN')}` },
+      ],
+      columns: [
+        { label: 'Product Item', widthFraction: 2.4 },
+        { label: 'Net Qty Sold', align: 'right', widthFraction: 1.0 },
+        { label: 'Revenue', align: 'right', widthFraction: 1.3 },
+        { label: 'Gross Margin', align: 'right', widthFraction: 1.3 },
+      ],
+      rows:
+        productPerf.length > 0
+          ? productPerf.map((p) => [
+              p.name,
+              String(p.qty),
+              `₹${p.revenue.toLocaleString('en-IN')}`,
+              p.estCost > 0 ? `₹${(p.revenue - p.estCost).toLocaleString('en-IN')}` : 'Cost missing',
+            ])
+          : [['No product sales recorded', '0', '₹0', '—']],
+      filename: `FinancialReport_${new Date().toISOString().slice(0, 10)}.pdf`,
+      footerNote:
+        customersWithDue.length > 0
+          ? `Top Udhaar Due: ${customersWithDue
+              .slice(0, 3)
+              .map((c) => `${c.name} (₹${c.outstandingBalance.toLocaleString('en-IN')})`)
+              .join(', ')}`
+          : undefined,
+    });
+  };
+
   return (
-    <div className="space-y-6">
+    <div id="vv-reports-print" className="space-y-6 vv-print-white">
       <div className="vv-surface-3d rounded-2xl p-6 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <BarChart3 className="w-5 h-5 text-orange-600" />
           <div>
             <h2 className="text-lg font-bold text-stone-900">{t.nav.reports}</h2>
             <p className="text-xs text-stone-500">
-              Product-wise revenue breakdown, payment mode mix, and customer credit aging from real database records.
+              {snapshot.business.name} · Product-wise revenue breakdown, payment mode mix, and customer credit aging from real database records.
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={handleExportLedgerCsv}
-          disabled={ledgerRows.length === 0}
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>{t.common.exportCsv}</span>
-        </button>
+        <div className="no-print flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => printTargetOnly('vv-reports-print')}
+            disabled={activeSales.length === 0 && activeExpenses.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
+          >
+            <Printer className="w-3.5 h-3.5 text-orange-600" />
+            <span>Print Report</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadFinancialReportsPdf}
+            disabled={activeSales.length === 0 && activeExpenses.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200 disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5 text-orange-700" />
+            <span>Save PDF</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportLedgerCsv}
+            disabled={ledgerRows.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{t.common.exportCsv}</span>
+          </button>
+        </div>
       </div>
 
       {activeSales.length === 0 && activeExpenses.length === 0 ? (

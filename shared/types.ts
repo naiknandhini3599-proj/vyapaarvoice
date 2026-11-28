@@ -1,4 +1,4 @@
-export type LanguageCode = 'en' | 'hi' | 'mr' | 'gu' | 'kn' | 'te' | 'ta';
+export type LanguageCode = 'en' | 'hi' | 'mr' | 'gu' | 'kn' | 'te' | 'ta' | 'hinglish';
 
 export type PaymentMode = 'Cash' | 'UPI' | 'Udhaar' | 'Mixed';
 
@@ -38,6 +38,9 @@ export interface ProductRecord {
   id: string;
   businessId: string;
   name: string;
+  brand?: string;
+  sku?: string;
+  barcode?: string;
   aliases: string[];
   category: string;
   unit: string;
@@ -193,6 +196,94 @@ export interface BusinessCardRecord {
   categories: string[];
   isPublished: boolean;
   publicSlug: string;
+  allowPickup?: boolean;
+  allowDelivery?: boolean;
+}
+
+export interface AiMessageRecord {
+  id: string;
+  conversationId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  detectedLanguage?: LanguageCode;
+  languageMode?: 'auto' | 'manual';
+  createdAt: string;
+}
+
+export interface AiConversationRecord {
+  id: string;
+  businessId: string;
+  title: string;
+  messages: AiMessageRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type StorefrontOrderStatus =
+  | 'pending'
+  | 'accepted'
+  | 'preparing'
+  | 'ready'
+  | 'completed'
+  | 'rejected'
+  | 'cancelled';
+
+export interface StorefrontOrderItemRecord {
+  id: string;
+  orderId: string;
+  productId?: string | null;
+  productName: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+export interface StorefrontOrderRecord {
+  id: string;
+  businessId: string;
+  orderCode: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress?: string;
+  fulfillmentType: 'pickup' | 'delivery';
+  paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
+  notes?: string;
+  status: StorefrontOrderStatus;
+  totalAmount: number;
+  saleId?: string | null;
+  items: StorefrontOrderItemRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BulkProductImportRow {
+  name: string;
+  brand?: string;
+  sku?: string;
+  barcode?: string;
+  category?: string;
+  unit?: string;
+  purchasePrice?: number;
+  sellingPrice?: number;
+  quantity: number;
+  minStockLevel?: number;
+  description?: string;
+  showInStorefront?: boolean;
+}
+
+export interface BulkImportResult {
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  errors: Array<{ rowIndex: number; name: string; error: string }>;
+}
+
+export interface ParsedBillResult {
+  supplierName?: string;
+  billDate?: string;
+  items: BulkProductImportRow[];
+  notes?: string;
 }
 
 export interface FeedbackRequestRecord {
@@ -354,6 +445,8 @@ export interface BusinessWorkspaceSnapshot {
   stockMovements: StockMovementRecord[];
   reminders: BusinessReminderRecord[];
   businessCard: BusinessCardRecord;
+  orders?: StorefrontOrderRecord[];
+  conversations?: AiConversationRecord[];
   feedbackRequests: FeedbackRequestRecord[];
   issueReports: IssueReportRecord[];
   auditLogs: AuditLogRecord[];
@@ -437,6 +530,7 @@ export interface PublicStorefrontPayload {
   products: {
     id: string;
     name: string;
+    brand?: string;
     description?: string;
     imageUrl?: string;
     category: string;
@@ -457,6 +551,8 @@ export interface SystemDiagnostics {
   supabaseSchemaReady: boolean;
   adminSupportConfigured?: boolean;
   localPersistenceEnabled?: boolean;
+  pushConfigured?: boolean;
+  vapidPublicKeyConfigured?: boolean;
   missingTables?: string[];
   schemaError?: string;
   viteHmrMode: string;
@@ -495,6 +591,7 @@ export type AppModuleId =
   | 'payments'
   | 'business_card'
   | 'storefront'
+  | 'orders'
   | 'health_score'
   | 'cash_flow'
   | 'stock_prediction'

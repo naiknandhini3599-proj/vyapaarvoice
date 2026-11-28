@@ -5,10 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { User } from '@supabase/supabase-js';
 import type {
+  BulkProductImportRow,
   BusinessWorkspaceSnapshot,
   LanguageCode,
   ParsedVoiceCommand,
   PaymentMode,
+  StorefrontOrderStatus,
   SupportTicketItem,
   VoiceActionResult,
 } from './shared/types.ts';
@@ -20,23 +22,35 @@ import {
 import {
   createDemoUndoSnapshot,
   demoAdjustStock,
+  demoAppendConversationTurn,
   demoApplyAccountingFix,
+  demoBulkImportProducts,
   demoCancelSale,
+  demoClearAllConversations,
+  demoCreateConversation,
   demoCreateExpense,
   demoCreateFeedback,
   demoCreateIssueReport,
+  demoCreatePublicStorefrontOrder,
   demoCreateReminder,
   demoCreateSale,
+  demoDeleteConversation,
   demoDeleteExpense,
   demoDeleteProduct,
   demoDeleteReminder,
+  demoFetchPublicStorefrontOrderStatus,
   demoFindProduct,
+  demoFindProductByBarcode,
   demoListAllSupportTickets,
+  demoListConversations,
   demoRecordCredit,
   demoRecordPayment,
   demoRecordSalesReturn,
+  demoRenameConversation,
   demoToggleReminder,
   demoUpdateBusiness,
+  demoUpdateOrderStatus,
+  demoUpdateReminder,
   demoUpdateSupportTicket,
   demoUpsertBusinessCard,
   demoUpsertCustomer,
@@ -50,24 +64,40 @@ import {
   BusinessOnboardingRequiredError,
   ForbiddenBusinessError,
   dbAdjustStock,
+  dbAppendConversationTurn,
   dbApplyAccountingFix,
+  dbBulkImportProducts,
   dbCancelSale,
+  dbClearAllConversations,
   dbCompleteBusinessSetup,
+  dbCreateConversation,
   dbCreateExpense,
   dbCreateFeedback,
   dbCreateIssueReport,
+  dbCreatePublicStorefrontOrder,
   dbCreateReminder,
   dbCreateSale,
+  dbDeleteConversation,
   dbDeleteExpense,
   dbDeleteProduct,
   dbDeleteReminder,
   dbFetchPublicStorefront,
+  dbFetchPublicStorefrontOrderStatus,
+  dbFindProductByBarcode,
+  dbListDuePushJobs,
   dbListAllSupportTickets,
+  dbListConversations,
+  dbListPushSubscriptionsForBusiness,
   dbRecordCredit,
   dbRecordPayment,
   dbRecordSalesReturn,
+  dbRemovePushSubscription,
+  dbRenameConversation,
+  dbSavePushSubscription,
   dbToggleReminder,
   dbUpdateBusiness,
+  dbUpdateOrderStatus,
+  dbUpdateReminder,
   dbUpdateSupportTicket,
   dbUpsertBusinessCard,
   dbUpsertCustomer,
@@ -80,10 +110,21 @@ import {
   designBusinessCardWithGemini,
   generateBusinessInsightsWithGemini,
   generateDailyBriefingWithGemini,
+  parseBulkInventoryVoiceWithGemini,
+  parsePurchaseBillWithGemini,
   parseVoiceCommandWithGemini,
   synthesizeSpeechWithGemini,
   transcribeAudioWithGemini,
 } from './server/gemini.ts';
+import {
+  getVapidPublicKey,
+  listLocalPushSubscriptions,
+  removeLocalPushSubscription,
+  saveLocalPushSubscription,
+  sendPushNotificationToTargets,
+  startReminderPushScheduler,
+  stopReminderPushScheduler,
+} from './server/push.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -98,7 +139,7 @@ try {
   // Ignore missing or unreadable .env
 }
 
-const VALID_LANGS: LanguageCode[] = ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'];
+const VALID_LANGS: LanguageCode[] = ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'];
 
 const app = express();
 app.set('trust proxy', 1);
@@ -126,7 +167,7 @@ app.use((req, res, next) => {
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Demo-Mode, X-Business-Id, X-Admin-Token'
+        'Content-Type, Authorization, X-Demo-Mode, X-Business-Id, X-Admin-Token, Idempotency-Key'
       );
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
@@ -150,6 +191,13 @@ function sanitizeOptionalUrl(raw?: string): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith('/')) return trimmed;
+  // Safe compressed raster image data URL only (explicitly excludes SVG XSS vectors)
+  if (
+    trimmed.length <= 350_000 &&
+    /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)
+  ) {
+    return trimmed;
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
@@ -314,6 +362,7 @@ app.get('/api/public-config', async (_req, res) => {
     supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
     geminiConfigured: diagnostics.geminiConfigured,
     adminSupportConfigured: Boolean(diagnostics.adminSupportConfigured),
+    vapidPublicKey: getVapidPublicKey(),
   });
 });
 
@@ -348,6 +397,103 @@ app.get('/api/public/store/:slug', async (req, res) => {
     res.status(404).json({ error: 'Published storefront not found for this link.' });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load public storefront.' });
+  }
+});
+
+// Public Storefront Order Placement (Server-side authoritative prices + stock validation)
+app.post('/api/public/store/:slug/orders', async (req, res) => {
+  try {
+    const slug = String(req.params.slug || '').trim();
+    if (!slug) {
+      res.status(400).json({ error: 'Store slug is required.' });
+      return;
+    }
+    const body = req.body as {
+      customerName?: string;
+      customerPhone?: string;
+      customerAddress?: string;
+      fulfillmentType?: 'pickup' | 'delivery';
+      paymentMethod?: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
+      notes?: string;
+      idempotencyKey?: string;
+      items?: Array<{ productId: string; quantity: number }>;
+    };
+    const customerName = String(body.customerName || '').trim();
+    const customerPhone = String(body.customerPhone || '').trim();
+    const phoneDigits = customerPhone.replace(/\D/g, '');
+    if (customerName.length < 2) {
+      res.status(400).json({ error: 'Please enter your full name.' });
+      return;
+    }
+    if (phoneDigits.length < 6) {
+      res.status(400).json({ error: 'Please enter a valid mobile number (at least 6 digits).' });
+      return;
+    }
+    if (!Array.isArray(body.items) || body.items.length === 0) {
+      res.status(400).json({ error: 'Add at least one item to your cart before ordering.' });
+      return;
+    }
+    const fulfillmentType: 'pickup' | 'delivery' =
+      body.fulfillmentType === 'delivery' ? 'delivery' : 'pickup';
+    const paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery' =
+      body.paymentMethod === 'cash_on_delivery' || body.paymentMethod === 'pay_at_store'
+        ? body.paymentMethod
+        : fulfillmentType === 'delivery'
+          ? 'cash_on_delivery'
+          : 'cash_on_pickup';
+    const headerIdemp =
+      typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : undefined;
+
+    const payload = {
+      customerName,
+      customerPhone,
+      customerAddress: String(body.customerAddress || '').trim(),
+      fulfillmentType,
+      paymentMethod,
+      notes: String(body.notes || '').trim(),
+      idempotencyKey: body.idempotencyKey || headerIdemp,
+      items: body.items.map((i) => ({ productId: String(i.productId || ''), quantity: Number(i.quantity || 0) })),
+    };
+
+    const dbOrder = await dbCreatePublicStorefrontOrder(slug, payload);
+    if (dbOrder) {
+      res.status(201).json({ order: dbOrder });
+      return;
+    }
+    const demoOrder = demoCreatePublicStorefrontOrder(slug, payload);
+    if (demoOrder) {
+      res.status(201).json({ order: demoOrder });
+      return;
+    }
+    res.status(404).json({ error: 'Published storefront not found for this link.' });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to place online order.' });
+  }
+});
+
+// Public Storefront Isolated Order Status Tracking (Order Code + Phone Verification only)
+app.get('/api/public/store/:slug/orders/:orderCode', async (req, res) => {
+  try {
+    const slug = String(req.params.slug || '').trim();
+    const orderCode = String(req.params.orderCode || '').trim();
+    const phone = String(req.query.phone || '').trim();
+    if (!slug || !orderCode || phone.replace(/\D/g, '').length < 4) {
+      res.status(400).json({ error: 'Provide order code and at least 4 digits of your phone number.' });
+      return;
+    }
+    const dbStatus = await dbFetchPublicStorefrontOrderStatus(slug, orderCode, phone);
+    if (dbStatus) {
+      res.json({ order: dbStatus });
+      return;
+    }
+    const demoStatus = demoFetchPublicStorefrontOrderStatus(slug, orderCode, phone);
+    if (demoStatus) {
+      res.json({ order: demoStatus });
+      return;
+    }
+    res.status(404).json({ error: 'No matching order found for that order code and phone number.' });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to track order.' });
   }
 });
 
@@ -658,6 +804,9 @@ app.post('/api/products', async (req, res) => {
     const {
       id,
       name,
+      brand,
+      sku,
+      barcode,
       category,
       unit,
       purchasePrice,
@@ -671,6 +820,9 @@ app.post('/api/products', async (req, res) => {
     } = req.body as {
       id?: string;
       name: string;
+      brand?: string;
+      sku?: string;
+      barcode?: string;
       category?: string;
       unit?: string;
       purchasePrice?: number;
@@ -689,6 +841,9 @@ app.post('/api/products', async (req, res) => {
     const payload = {
       id,
       name,
+      brand: brand?.trim() || undefined,
+      sku: sku?.trim() || undefined,
+      barcode: barcode?.trim() || undefined,
       category,
       unit,
       purchasePrice: purchasePrice !== undefined ? Number(purchasePrice) : undefined,
@@ -707,6 +862,120 @@ app.post('/api/products', async (req, res) => {
     res.status(201).json({ snapshot });
   } catch (err) {
     sendRouteError(res, err, 400, 'Failed to save product.');
+  }
+});
+
+app.post('/api/products/import/scan-bill', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const { fileBase64, mimeType, language } = req.body as {
+      fileBase64?: string;
+      mimeType?: string;
+      language?: LanguageCode;
+    };
+    if (!fileBase64) {
+      res.status(400).json({ error: 'Purchase bill image or PDF data is required.' });
+      return;
+    }
+    const lang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
+    const parsed = await parsePurchaseBillWithGemini(fileBase64, mimeType || 'image/jpeg', lang);
+    res.json({ parsed });
+  } catch (err) {
+    const status = err instanceof GeminiApiError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Bill scanning failed.' });
+  }
+});
+
+app.post('/api/products/import/voice-parse', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const { transcript, language } = req.body as { transcript?: string; language?: LanguageCode };
+    if (!transcript?.trim()) {
+      res.status(400).json({ error: 'Spoken or typed product list cannot be empty.' });
+      return;
+    }
+    const lang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
+    const items = await parseBulkInventoryVoiceWithGemini(transcript.trim(), lang);
+    res.json({ items });
+  } catch (err) {
+    const status = err instanceof GeminiApiError ? err.statusCode : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Voice inventory parser failed.' });
+  }
+});
+
+app.post('/api/products/bulk-import', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const { rows, duplicateMode, note } = req.body as {
+      rows?: BulkProductImportRow[];
+      duplicateMode?: 'add_stock' | 'replace_stock' | 'skip';
+      note?: string;
+    };
+    if (!Array.isArray(rows) || rows.length === 0) {
+      res.status(400).json({ error: 'Provide at least one product row to import.' });
+      return;
+    }
+    const mode = duplicateMode === 'replace_stock' || duplicateMode === 'skip' ? duplicateMode : 'add_stock';
+    const outcome =
+      ctx.mode === 'demo'
+        ? demoBulkImportProducts(rows, mode, note || 'Bulk inventory import')
+        : await dbBulkImportProducts(ctx.user, rows, mode, note || 'Bulk inventory import', ctx.businessId);
+    res.status(201).json(outcome);
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Bulk inventory import failed.');
+  }
+});
+
+app.get('/api/products/barcode/:code', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const code = String(req.params.code || '').trim();
+    if (!code) {
+      res.status(400).json({ error: 'Barcode is required.' });
+      return;
+    }
+    const localProduct =
+      ctx.mode === 'demo'
+        ? demoFindProductByBarcode(code)
+        : await dbFindProductByBarcode(ctx.user, code, ctx.businessId);
+    if (localProduct) {
+      res.json({ foundInCatalog: true, product: localProduct });
+      return;
+    }
+    // Optional public OpenFoodFacts lookup when barcode is absent from local catalog
+    try {
+      const offRes = await fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (offRes.ok) {
+        const offJson = (await offRes.json().catch(() => null)) as {
+          status?: number;
+          product?: { product_name?: string; brands?: string; categories?: string; quantity?: string };
+        } | null;
+        if (offJson?.status === 1 && offJson.product?.product_name) {
+          res.json({
+            foundInCatalog: false,
+            externalMatch: {
+              name: offJson.product.product_name,
+              brand: offJson.product.brands || '',
+              category: (offJson.product.categories || '').split(',')[0]?.trim() || 'Packaged Goods',
+              barcode: code,
+              unit: 'pkt',
+            },
+          });
+          return;
+        }
+      }
+    } catch {
+      // Ignore external barcode lookup network timeout
+    }
+    res.json({ foundInCatalog: false, externalMatch: null });
+  } catch (err) {
+    sendRouteError(res, err, 500, 'Barcode lookup failed.');
   }
 });
 
@@ -801,6 +1070,31 @@ app.post('/api/reminders', async (req, res) => {
   }
 });
 
+app.patch('/api/reminders/:id', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const patch = req.body as {
+      title?: string;
+      category?: 'Payment' | 'Supplier' | 'Stock' | 'General';
+      dueDate?: string;
+      dueTime?: string;
+      isCompleted?: boolean;
+    };
+    const snapshot =
+      ctx.mode === 'demo'
+        ? demoUpdateReminder(req.params.id, patch)
+        : await dbUpdateReminder(ctx.user, req.params.id, patch, ctx.businessId);
+    if (!snapshot) {
+      res.status(404).json({ error: 'Reminder not found.' });
+      return;
+    }
+    res.json({ snapshot });
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Failed to update reminder.');
+  }
+});
+
 app.patch('/api/reminders/:id/toggle', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
@@ -834,6 +1128,137 @@ app.delete('/api/reminders/:id', async (req, res) => {
     res.json({ snapshot });
   } catch (err) {
     sendRouteError(res, err, 500, 'Failed to delete reminder.');
+  }
+});
+
+// Shopkeeper Online Orders Management
+app.get('/api/orders', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const snapshot = await getSnapshotForContext(ctx);
+    res.json({ orders: snapshot.orders || [] });
+  } catch (err) {
+    sendRouteError(res, err, 500, 'Failed to fetch orders.');
+  }
+});
+
+app.patch('/api/orders/:id/status', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const VALID_STATUSES: StorefrontOrderStatus[] = [
+      'pending',
+      'accepted',
+      'preparing',
+      'ready',
+      'completed',
+      'rejected',
+      'cancelled',
+    ];
+    const status = String((req.body as { status?: string }).status || '').trim() as StorefrontOrderStatus;
+    if (!VALID_STATUSES.includes(status)) {
+      res.status(400).json({ error: 'Valid order status is required.' });
+      return;
+    }
+    const snapshot =
+      ctx.mode === 'demo'
+        ? demoUpdateOrderStatus(req.params.id, status)
+        : await dbUpdateOrderStatus(ctx.user, req.params.id, status, ctx.businessId);
+    if (!snapshot) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    res.json({ snapshot });
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Failed to update order status.');
+  }
+});
+
+// Web Push Notifications Subscription & Test
+app.get('/api/push/vapid-public-key', (_req, res) => {
+  res.json({ publicKey: getVapidPublicKey() });
+});
+
+app.post('/api/push/subscribe', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const { endpoint, keys } = req.body as {
+      endpoint?: string;
+      keys?: { p256dh?: string; auth?: string };
+    };
+    if (!endpoint || !keys?.p256dh || !keys?.auth) {
+      res.status(400).json({ error: 'Valid PushSubscription endpoint and keys are required.' });
+      return;
+    }
+    const snap = await getSnapshotForContext(ctx);
+    const subRecord = {
+      endpoint,
+      p256dh: keys.p256dh,
+      auth: keys.auth,
+      businessId: snap.business.id,
+      userId: ctx.mode === 'supabase' ? ctx.user.id : 'demo-user-001',
+      userAgent: req.get('user-agent') || '',
+      updatedAt: new Date().toISOString(),
+    };
+    if (ctx.mode === 'demo') {
+      saveLocalPushSubscription(subRecord);
+    } else {
+      await dbSavePushSubscription(ctx.user, subRecord, ctx.businessId);
+    }
+    res.status(201).json({ subscribed: true });
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Failed to save push subscription.');
+  }
+});
+
+app.post('/api/push/unsubscribe', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const endpoint = String((req.body as { endpoint?: string }).endpoint || '').trim();
+    if (!endpoint) {
+      res.status(400).json({ error: 'Endpoint is required.' });
+      return;
+    }
+    if (ctx.mode === 'demo') {
+      removeLocalPushSubscription(endpoint);
+    } else {
+      await dbRemovePushSubscription(endpoint);
+    }
+    res.json({ unsubscribed: true });
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Failed to unsubscribe push.');
+  }
+});
+
+app.post('/api/push/test', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const snap = await getSnapshotForContext(ctx);
+    const targets =
+      ctx.mode === 'demo'
+        ? listLocalPushSubscriptions(snap.business.id)
+        : await dbListPushSubscriptionsForBusiness(snap.business.id);
+    if (targets.length === 0) {
+      res.status(400).json({ error: 'No active push subscription found on this device. Enable Web Push first.' });
+      return;
+    }
+    const result = await sendPushNotificationToTargets(
+      targets,
+      {
+        title: `${snap.business.name} — Reminder Alerts Active`,
+        body: 'Background Web Push notifications are verified and working for your shop!',
+        tag: 'vv-push-test',
+        url: '/?module=reminders',
+      },
+      ctx.mode === 'demo' ? removeLocalPushSubscription : dbRemovePushSubscription
+    );
+    res.json(result);
+  } catch (err) {
+    sendRouteError(res, err, 500, 'Failed to send test push notification.');
   }
 });
 
@@ -1310,14 +1735,101 @@ app.post('/api/voice/speak', async (req, res) => {
   }
 });
 
-// AI Business Co-Pilot Q&A
+// AI Business Co-Pilot Q&A + Persistent Conversations
+app.get('/api/copilot/conversations', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const conversations =
+      ctx.mode === 'demo'
+        ? demoListConversations()
+        : await dbListConversations(ctx.user, ctx.businessId);
+    res.json({ conversations });
+  } catch (err) {
+    sendRouteError(res, err, 500, 'Failed to load AI Co-Pilot conversations.');
+  }
+});
+
+app.post('/api/copilot/conversations', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const title = String((req.body as { title?: string }).title || 'New Co-Pilot Chat').trim();
+    const conversation =
+      ctx.mode === 'demo'
+        ? demoCreateConversation(title)
+        : await dbCreateConversation(ctx.user, title, ctx.businessId);
+    res.status(201).json({ conversation });
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Failed to create conversation.');
+  }
+});
+
+app.patch('/api/copilot/conversations/:id', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const title = String((req.body as { title?: string }).title || '').trim();
+    if (!title) {
+      res.status(400).json({ error: 'Conversation title is required.' });
+      return;
+    }
+    const conversation =
+      ctx.mode === 'demo'
+        ? demoRenameConversation(req.params.id, title)
+        : await dbRenameConversation(ctx.user, req.params.id, title, ctx.businessId);
+    if (!conversation) {
+      res.status(404).json({ error: 'Conversation not found.' });
+      return;
+    }
+    res.json({ conversation });
+  } catch (err) {
+    sendRouteError(res, err, 400, 'Failed to rename conversation.');
+  }
+});
+
+app.delete('/api/copilot/conversations/:id', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const deleted =
+      ctx.mode === 'demo'
+        ? demoDeleteConversation(req.params.id)
+        : await dbDeleteConversation(ctx.user, req.params.id, ctx.businessId);
+    if (!deleted) {
+      res.status(404).json({ error: 'Conversation not found.' });
+      return;
+    }
+    res.json({ deleted: true });
+  } catch (err) {
+    sendRouteError(res, err, 500, 'Failed to delete conversation.');
+  }
+});
+
+app.delete('/api/copilot/conversations', async (req, res) => {
+  try {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    if (ctx.mode === 'demo') {
+      demoClearAllConversations();
+    } else {
+      await dbClearAllConversations(ctx.user, ctx.businessId);
+    }
+    res.json({ cleared: true });
+  } catch (err) {
+    sendRouteError(res, err, 500, 'Failed to clear conversations.');
+  }
+});
+
 app.post('/api/copilot', async (req, res) => {
   try {
     const ctx = await resolveContext(req, res);
     if (!ctx) return;
-    const { question, language, history } = req.body as {
+    const { question, language, languageMode, conversationId, history } = req.body as {
       question: string;
       language?: LanguageCode;
+      languageMode?: 'auto' | 'manual';
+      conversationId?: string;
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
     };
     if (!question?.trim()) {
@@ -1325,6 +1837,7 @@ app.post('/api/copilot', async (req, res) => {
       return;
     }
     const lang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
+    const mode: 'auto' | 'manual' = languageMode === 'manual' ? 'manual' : 'auto';
     const cleanHistory = Array.isArray(history)
       ? history
           .filter(
@@ -1337,8 +1850,37 @@ app.post('/api/copilot', async (req, res) => {
           .slice(-8)
       : [];
     const snapshot = await getSnapshotForContext(ctx);
-    const result = await askBusinessCopilotWithGemini(question.trim(), snapshot, lang, cleanHistory);
-    res.json({ answer: result.answer, detectedLanguage: result.detectedLanguage });
+    const result = await askBusinessCopilotWithGemini(question.trim(), snapshot, lang, cleanHistory, mode);
+
+    let conversation = null;
+    try {
+      conversation =
+        ctx.mode === 'demo'
+          ? demoAppendConversationTurn(
+              conversationId || '',
+              question.trim(),
+              result.answer,
+              result.detectedLanguage,
+              mode
+            )
+          : await dbAppendConversationTurn(
+              ctx.user,
+              conversationId,
+              question.trim(),
+              result.answer,
+              result.detectedLanguage,
+              mode,
+              ctx.businessId
+            );
+    } catch {
+      // Non-fatal if user DB hasn't created ai_conversations table yet; answer is still returned
+    }
+
+    res.json({
+      answer: result.answer,
+      detectedLanguage: result.detectedLanguage,
+      conversation,
+    });
   } catch (err) {
     const status = err instanceof GeminiApiError ? err.statusCode : 500;
     res.status(status).json({ error: err instanceof Error ? err.message : 'AI Co-Pilot error.' });
@@ -1410,7 +1952,26 @@ app.use((err: unknown, req: Request, res: Response, next: express.NextFunction) 
 
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
-  const isProd = process.env.NODE_ENV === 'production';
+  const rawBase = (process.env.VITE_BASE_PATH || process.env.BASE_PATH || '/').trim();
+  const appBase = (() => {
+    if (!rawBase || rawBase === '/') return '/';
+    const withLead = rawBase.startsWith('/') ? rawBase : `/${rawBase}`;
+    return withLead.endsWith('/') ? withLead : `${withLead}/`;
+  })();
+  const basePrefix = appBase === '/' ? '' : appBase.slice(0, -1);
+
+  const distDir = path.join(__dirname, 'dist');
+  const distIndexPath = path.join(distDir, 'index.html');
+  const distSwPath = path.join(distDir, 'sw.js');
+  const distManifestPath = path.join(distDir, 'manifest.webmanifest');
+
+  const isRunningUnderTsx = process.execArgv.some((arg) => arg.includes('tsx'));
+  const hasProductionBundle = fs.existsSync(distIndexPath) && fs.existsSync(distSwPath);
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    (!isRunningUnderTsx && hasProductionBundle);
+
   const http = await import('node:http');
   const httpServer = http.createServer(app);
   let viteServer: { close: () => Promise<void> } | null = null;
@@ -1424,6 +1985,46 @@ async function startServer() {
   });
 
   if (!isProd) {
+    // Serve valid Web App Manifest in development without triggering dev-sw.js redirects
+    app.get([`${basePrefix}/manifest.webmanifest`, '/manifest.webmanifest'], (_req, res) => {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      if (fs.existsSync(distManifestPath)) {
+        res.status(200).sendFile(distManifestPath);
+        return;
+      }
+      res.status(200).json({
+        id: appBase,
+        name: 'VyapaarVoice — Voice Business Co-Pilot',
+        short_name: 'VyapaarVoice',
+        description:
+          'Multilingual voice-first ledger, udhaar, inventory, GST billing, and storefront platform for Indian businesses.',
+        theme_color: '#EA580C',
+        background_color: '#FDF6E7',
+        display: 'standalone',
+        start_url: appBase,
+        scope: appBase,
+        icons: [
+          { src: `${appBase}pwa-192x192.png`, sizes: '192x192', type: 'image/png', purpose: 'any' },
+          { src: `${appBase}pwa-512x512.png`, sizes: '512x512', type: 'image/png', purpose: 'any' },
+          { src: `${appBase}pwa-maskable-512x512.png`, sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+        ],
+      });
+    });
+
+    if (process.env.VITE_PWA_DEV !== 'true') {
+      app.get(
+        [`${basePrefix}/sw.js`, '/sw.js', `${basePrefix}/dev-sw.js`, '/dev-sw.js'],
+        (_req, res) => {
+          res
+            .status(404)
+            .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+            .setHeader('Cache-Control', 'no-store')
+            .send('// Service worker is disabled in development mode. Build & run npm start for /sw.js.');
+        }
+      );
+    }
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -1437,10 +2038,84 @@ async function startServer() {
     viteServer = vite;
     app.use(vite.middlewares);
   } else {
-    const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    if (!fs.existsSync(distIndexPath)) {
+      throw new Error(
+        `Production frontend bundle not found at ${distIndexPath}. Run "npm run build" before starting the production server.`
+      );
+    }
+
+    // Serve Service Worker directly with exact JS MIME type, no-cache headers, and zero redirects BEFORE static/SPA fallback
+    app.get([`${basePrefix}/sw.js`, '/sw.js'], (_req, res) => {
+      if (!fs.existsSync(distSwPath)) {
+        res
+          .status(404)
+          .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+          .setHeader('Cache-Control', 'no-store')
+          .send('// Production /sw.js not found. Run npm run build.');
+        return;
+      }
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Service-Worker-Allowed', appBase);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).sendFile(distSwPath);
+    });
+
+    // Never allow dev-sw requests to hit SPA index.html in production
+    app.get([`${basePrefix}/dev-sw.js`, '/dev-sw.js'], (_req, res) => {
+      res
+        .status(404)
+        .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+        .setHeader('Cache-Control', 'no-store')
+        .send('// Development service worker is not served in production. Use /sw.js.');
+    });
+
+    // Serve Web App Manifest with manifest+json MIME type before static/SPA fallback
+    app.get([`${basePrefix}/manifest.webmanifest`, '/manifest.webmanifest'], (_req, res) => {
+      if (!fs.existsSync(distManifestPath)) {
+        res.status(404).json({ error: 'manifest.webmanifest not found in production build.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).sendFile(distManifestPath);
+    });
+
+    // Serve built static assets without directory redirects or implicit index fallback
+    const staticMiddleware = express.static(distDir, {
+      redirect: false,
+      index: false,
+      fallthrough: true,
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
+    });
+    if (basePrefix) {
+      app.use(basePrefix, staticMiddleware);
+    }
+    app.use(staticMiddleware);
+
+    // SPA fallback strictly for non-asset client navigation routes
+    app.get('/{*splat}', (req, res) => {
+      const reqPath = req.path || '/';
+      if (
+        reqPath.startsWith('/api/') ||
+        reqPath === '/api' ||
+        reqPath.startsWith(`${basePrefix}/assets/`) ||
+        reqPath.startsWith('/assets/') ||
+        /\/workbox-[^/]+\.js$/i.test(reqPath) ||
+        /\.(?:js|mjs|css|map|png|jpe?g|webp|svg|ico|woff2?|webmanifest|json|txt)$/i.test(reqPath)
+      ) {
+        res.status(404).json({ error: `Static asset not found: ${reqPath}` });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      res.sendFile(distIndexPath);
     });
   }
 
@@ -1448,6 +2123,7 @@ async function startServer() {
   const shutdown = async () => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    stopReminderPushScheduler();
     try {
       if (viteServer) {
         await viteServer.close();
@@ -1467,6 +2143,24 @@ async function startServer() {
 
   process.once('SIGTERM', () => void shutdown());
   process.once('SIGINT', () => void shutdown());
+
+  startReminderPushScheduler(async () => {
+    const jobs = [];
+    const demoSnap = getDemoWorkspaceSnapshot();
+    const demoSubs = listLocalPushSubscriptions(demoSnap.business.id);
+    if (demoSubs.length > 0) {
+      jobs.push({
+        businessId: demoSnap.business.id,
+        businessName: demoSnap.business.name,
+        reminders: demoSnap.reminders,
+        subscriptions: demoSubs,
+        onExpired: removeLocalPushSubscription,
+      });
+    }
+    const dbJobs = await dbListDuePushJobs();
+    jobs.push(...dbJobs);
+    return jobs;
+  });
 
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`VyapaarVoice server running on http://0.0.0.0:${port}`);

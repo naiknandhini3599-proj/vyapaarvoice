@@ -1,8 +1,40 @@
-import React, { useState } from 'react';
-import { Loader2, Minus, Package, Pencil, Plus, RotateCcw, Trash2, X } from 'lucide-react';
-import type { BusinessWorkspaceSnapshot, ProductRecord } from '../../../shared/types.ts';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Barcode,
+  Camera,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  ImagePlus,
+  Loader2,
+  Mic,
+  MicOff,
+  Minus,
+  Package,
+  Pencil,
+  Plus,
+  Printer,
+  RotateCcw,
+  ScanLine,
+  Table2,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import * as XLSX from 'xlsx';
+import type {
+  BulkImportResult,
+  BulkProductImportRow,
+  BusinessWorkspaceSnapshot,
+  ParsedBillResult,
+  ProductRecord,
+} from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
+import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
+import { AudioCaptureSession, mapMicError } from '../../utils/audioRecorder.ts';
+import { downloadStructuredReportPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
 
 interface InventoryReturnsViewProps {
   mode: 'inventory' | 'returns';
@@ -10,6 +42,139 @@ interface InventoryReturnsViewProps {
   t: TranslationPack;
   apiHeaders: Record<string, string>;
   onSnapshotUpdate: (snap: BusinessWorkspaceSnapshot) => void;
+}
+
+type ImportTab = 'bill' | 'voice' | 'spreadsheet' | 'barcode' | 'quick';
+
+interface StagedImportRow {
+  rowKey: string;
+  name: string;
+  brand: string;
+  sku: string;
+  barcode: string;
+  category: string;
+  unit: string;
+  quantity: string;
+  purchasePrice: string;
+  sellingPrice: string;
+  minStockLevel: string;
+  warning?: string;
+}
+
+interface SpreadsheetMapping {
+  name: number;
+  brand: number;
+  sku: number;
+  barcode: number;
+  category: number;
+  unit: number;
+  quantity: number;
+  purchasePrice: number;
+  sellingPrice: number;
+  minStockLevel: number;
+}
+
+interface BrowserBarcodeDetector {
+  detect(source: HTMLVideoElement): Promise<Array<{ rawValue?: string }>>;
+}
+
+function makeRowKey(prefix = 'row'): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+async function compressImageFileToDataUrl(
+  file: File,
+  maxDimension = 640,
+  maxBytes = 175 * 1024
+): Promise<string> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode selected image.'));
+      el.src = objectUrl;
+    });
+    const ratio = Math.min(1, maxDimension / Math.max(img.width || 1, img.height || 1));
+    const width = Math.max(1, Math.round(img.width * ratio));
+    const height = Math.max(1, Math.round(img.height * ratio));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas compression is unavailable.');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    let quality = 0.82;
+    let dataUrl = canvas.toDataURL('image/jpeg', quality);
+    while (dataUrl.length > maxBytes * 1.37 && quality > 0.35) {
+      quality -= 0.12;
+      dataUrl = canvas.toDataURL('image/jpeg', quality);
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function fileToScanPayload(file: File): Promise<{ fileBase64: string; mimeType: string }> {
+  const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+  if (!isPdf && file.size > 1.2 * 1024 * 1024) {
+    const compressedUrl = await compressImageFileToDataUrl(file, 1600, 950 * 1024);
+    return {
+      fileBase64: compressedUrl.split(',')[1] || '',
+      mimeType: 'image/jpeg',
+    };
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = String(reader.result || '');
+      const base64 = result.split(',')[1] || '';
+      if (!base64) {
+        reject(new Error('Failed to read selected file.'));
+        return;
+      }
+      resolve({
+        fileBase64: base64,
+        mimeType: file.type || (isPdf ? 'application/pdf' : 'image/jpeg'),
+      });
+    };
+    reader.onerror = () => reject(new Error('Could not read uploaded file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function guessColumnIndex(headers: string[], patterns: RegExp[]): number {
+  for (const pat of patterns) {
+    const idx = headers.findIndex((h) => pat.test(h));
+    if (idx >= 0) return idx;
+  }
+  return -1;
+}
+
+function toStagedRow(r: BulkProductImportRow): StagedImportRow {
+  const qty = Number(r.quantity);
+  const name = String(r.name || '').trim();
+  const warnings: string[] = [];
+  if (!name) warnings.push('Missing product name');
+  if (!Number.isFinite(qty) || qty < 0) warnings.push('Invalid qty');
+  return {
+    rowKey: makeRowKey('imp'),
+    name,
+    brand: r.brand || '',
+    sku: r.sku || '',
+    barcode: r.barcode || '',
+    category: r.category || 'General Groceries',
+    unit: r.unit || 'pcs',
+    quantity: Number.isFinite(qty) ? String(qty) : '1',
+    purchasePrice: r.purchasePrice !== undefined ? String(r.purchasePrice) : '0',
+    sellingPrice: r.sellingPrice !== undefined ? String(r.sellingPrice) : '0',
+    minStockLevel: r.minStockLevel !== undefined ? String(r.minStockLevel) : '5',
+    warning: warnings.length > 0 ? warnings.join(' · ') : undefined,
+  };
 }
 
 export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
@@ -21,11 +186,15 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
 }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [filterLowOnly, setFilterLowOnly] = useState(false);
 
   // Inventory form
   const [editingProdId, setEditingProdId] = useState<string | null>(null);
   const [prodName, setProdName] = useState('');
+  const [prodBrand, setProdBrand] = useState('');
+  const [prodSku, setProdSku] = useState('');
+  const [prodBarcode, setProdBarcode] = useState('');
   const [prodCategory, setProdCategory] = useState('Grains & Staples');
   const [prodUnit, setProdUnit] = useState('kg');
   const [prodCost, setProdCost] = useState('');
@@ -35,6 +204,51 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [prodDesc, setProdDesc] = useState('');
   const [prodImageUrl, setProdImageUrl] = useState('');
   const [prodShowInStorefront, setProdShowInStorefront] = useState(true);
+  const [imageCompressing, setImageCompressing] = useState(false);
+
+  // Smart Inventory Import states
+  const [showSmartImport, setShowSmartImport] = useState(false);
+  const [importTab, setImportTab] = useState<ImportTab>('bill');
+  const [importBusy, setImportBusy] = useState(false);
+  const [stagedRows, setStagedRows] = useState<StagedImportRow[]>([]);
+  const [duplicateMode, setDuplicateMode] = useState<'add_stock' | 'replace_stock' | 'skip'>('add_stock');
+  const [importNote, setImportNote] = useState('');
+  const [billMeta, setBillMeta] = useState<{ supplierName?: string; billDate?: string; notes?: string } | null>(null);
+  const [importSummary, setImportSummary] = useState<BulkImportResult | null>(null);
+
+  // Voice bulk entry states
+  const [voiceBulkText, setVoiceBulkText] = useState('');
+  const [voiceRecording, setVoiceRecording] = useState(false);
+  const [voiceAudioLevel, setVoiceAudioLevel] = useState(0);
+  const voiceSessionRef = useRef<AudioCaptureSession | null>(null);
+
+  // CSV/Excel states
+  const [sheetFileName, setSheetFileName] = useState('');
+  const [sheetHeaders, setSheetHeaders] = useState<string[]>([]);
+  const [sheetRawRows, setSheetRawRows] = useState<string[][]>([]);
+  const [sheetMap, setSheetMap] = useState<SpreadsheetMapping>({
+    name: -1,
+    brand: -1,
+    sku: -1,
+    barcode: -1,
+    category: -1,
+    unit: -1,
+    quantity: -1,
+    purchasePrice: -1,
+    sellingPrice: -1,
+    minStockLevel: -1,
+  });
+
+  // Barcode camera / manual lookup states
+  const [manualBarcode, setManualBarcode] = useState('');
+  const [scannerActive, setScannerActive] = useState(false);
+  const [barcodeSupported] = useState<boolean>(
+    () => typeof window !== 'undefined' && 'BarcodeDetector' in window
+  );
+  const [barcodeMatchNote, setBarcodeMatchNote] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const scannerStreamRef = useRef<MediaStream | null>(null);
+  const scannerRafRef = useRef<number | null>(null);
 
   // Sales Return form
   const returnableSales = snapshot.sales.filter(
@@ -51,9 +265,31 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [retRefundMode, setRetRefundMode] = useState<'Cash' | 'UPI' | 'CreditAdjustment'>('Cash');
   const [retReason, setRetReason] = useState('');
 
+  const stopBarcodeScanner = () => {
+    if (scannerRafRef.current !== null) {
+      window.cancelAnimationFrame(scannerRafRef.current);
+      scannerRafRef.current = null;
+    }
+    if (scannerStreamRef.current) {
+      scannerStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      scannerStreamRef.current = null;
+    }
+    setScannerActive(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopBarcodeScanner();
+      voiceSessionRef.current?.cancel();
+    };
+  }, []);
+
   const handleStartEditProduct = (p: ProductRecord) => {
     setEditingProdId(p.id);
     setProdName(p.name);
+    setProdBrand(p.brand || '');
+    setProdSku(p.sku || '');
+    setProdBarcode(p.barcode || '');
     setProdCategory(p.category);
     setProdUnit(p.unit);
     setProdCost(String(p.purchasePrice));
@@ -69,6 +305,9 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const handleCancelEditProduct = () => {
     setEditingProdId(null);
     setProdName('');
+    setProdBrand('');
+    setProdSku('');
+    setProdBarcode('');
     setProdCost('');
     setProdSell('');
     setProdStock('');
@@ -78,18 +317,43 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setProdShowInStorefront(true);
   };
 
+  const handleProductImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setImageCompressing(true);
+    try {
+      const compressed = await compressImageFileToDataUrl(file, 640, 175 * 1024);
+      setProdImageUrl(compressed);
+      setStatusMsg('Product photo compressed and attached safely.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to process selected photo.');
+    } finally {
+      setImageCompressing(false);
+    }
+  };
+
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setStatusMsg(null);
     if (!prodName.trim() || prodStock === '') return;
     setBusy(true);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>('/api/products', {
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({
+        url: '/api/products',
+        body: {
           id: editingProdId || undefined,
           name: prodName.trim(),
+          brand: prodBrand.trim() || undefined,
+          sku: prodSku.trim() || undefined,
+          barcode: prodBarcode.trim() || undefined,
           category: prodCategory,
           unit: prodUnit,
           purchasePrice: Number(prodCost) || 0,
@@ -100,10 +364,17 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
           imageUrl: prodImageUrl.trim() || undefined,
           showInStorefront: prodShowInStorefront,
           mode: 'set',
-        }),
+        },
+        label: `${editingProdId ? 'Update' : 'Add'} product: ${prodName.trim()}`,
+        apiHeaders,
+        onSnapshotUpdate,
       });
-      if (!json.snapshot) throw new Error(json.error || 'Failed to save product.');
-      onSnapshotUpdate(json.snapshot);
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to save product.');
+      }
+      if (queuedOffline) {
+        setStatusMsg('Saved offline — product update queued and will sync when connected.');
+      }
       handleCancelEditProduct();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save product.');
@@ -114,17 +385,23 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
 
   const handleAdjustStock = async (id: string, delta: number) => {
     setBusy(true);
+    setError(null);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>(
-        `/api/products/${id}/adjust`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', ...apiHeaders },
-          body: JSON.stringify({ delta }),
-        }
-      );
-      if (!json.snapshot) throw new Error(json.error || 'Failed to adjust stock.');
-      onSnapshotUpdate(json.snapshot);
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
+        method: 'PATCH',
+        url: `/api/products/${id}/adjust`,
+        body: { delta },
+        label: `Adjust stock (${delta > 0 ? `+${delta}` : delta})`,
+        apiHeaders,
+        onSnapshotUpdate,
+      });
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to adjust stock.');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Stock adjustment failed.');
     } finally {
@@ -134,6 +411,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
 
   const handleDeleteProduct = async (id: string) => {
     setBusy(true);
+    setError(null);
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>(
         `/api/products/${id}`,
@@ -148,6 +426,457 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       setError(err instanceof Error ? err.message : 'Unable to delete product.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  // --- SMART INVENTORY IMPORT HANDLERS ---
+  const findExistingMatch = (row: StagedImportRow): ProductRecord | undefined => {
+    const normName = row.name.trim().toLowerCase();
+    const normBarcode = row.barcode.trim().toLowerCase();
+    const normSku = row.sku.trim().toLowerCase();
+    return snapshot.products.find((p) => {
+      if (normBarcode && p.barcode && p.barcode.trim().toLowerCase() === normBarcode) return true;
+      if (normSku && p.sku && p.sku.trim().toLowerCase() === normSku) return true;
+      return Boolean(normName) && p.name.trim().toLowerCase() === normName;
+    });
+  };
+
+  const handleBillFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setImportSummary(null);
+    setImportBusy(true);
+    try {
+      const payload = await fileToScanPayload(file);
+      const json = await apiFetchJson<{ parsed?: ParsedBillResult; error?: string }>(
+        '/api/products/import/scan-bill',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...apiHeaders },
+          body: JSON.stringify({
+            ...payload,
+            language: snapshot.business.preferredLanguage || 'en',
+          }),
+        }
+      );
+      if (!json.parsed || json.parsed.items.length === 0) {
+        throw new Error('Could not detect any line items on that bill. Try a sharper photo or enter rows manually.');
+      }
+      setBillMeta({
+        supplierName: json.parsed.supplierName,
+        billDate: json.parsed.billDate,
+        notes: json.parsed.notes,
+      });
+      if (json.parsed.supplierName) {
+        setImportNote(`Purchase bill from ${json.parsed.supplierName}${json.parsed.billDate ? ` (${json.parsed.billDate})` : ''}`);
+      }
+      setStagedRows((prev) => [...prev, ...json.parsed!.items.map(toStagedRow)]);
+      setStatusMsg(`Extracted ${json.parsed.items.length} item(s) from bill. Review quantities & prices before saving.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bill scan failed.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleToggleBulkVoiceMic = async () => {
+    setError(null);
+    if (voiceRecording) {
+      const session = voiceSessionRef.current;
+      voiceSessionRef.current = null;
+      setVoiceRecording(false);
+      setVoiceAudioLevel(0);
+      if (!session) return;
+      setImportBusy(true);
+      try {
+        const res = await session.stop();
+        if (res.isSilent) {
+          throw new Error('Audio appeared silent. Speak clearly into your microphone and retry.');
+        }
+        const trans = await apiFetchJson<{ transcript?: string }>('/api/voice/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...apiHeaders },
+          body: JSON.stringify({
+            audioBase64: res.audioBase64,
+            mimeType: res.mimeType,
+            language: snapshot.business.preferredLanguage || 'en',
+          }),
+        });
+        if (!trans.transcript?.trim()) {
+          throw new Error('Could not hear clear speech. Please retry or type your list.');
+        }
+        setVoiceBulkText((prev) => (prev.trim() ? `${prev.trim()}, ${trans.transcript!.trim()}` : trans.transcript!.trim()));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Voice transcription failed.');
+      } finally {
+        setImportBusy(false);
+      }
+      return;
+    }
+
+    try {
+      const session = new AudioCaptureSession();
+      voiceSessionRef.current = session;
+      await session.start((rms) => setVoiceAudioLevel(Math.min(100, Math.round(rms * 420))));
+      setVoiceRecording(true);
+    } catch (err) {
+      voiceSessionRef.current = null;
+      const mapped = mapMicError(err);
+      setError(mapped.message);
+    }
+  };
+
+  const handleParseVoiceInventory = async () => {
+    if (!voiceBulkText.trim()) {
+      setError('Speak or type the products you want to add.');
+      return;
+    }
+    setError(null);
+    setImportSummary(null);
+    setImportBusy(true);
+    try {
+      const json = await apiFetchJson<{ items?: BulkProductImportRow[]; error?: string }>(
+        '/api/products/import/voice-parse',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...apiHeaders },
+          body: JSON.stringify({
+            transcript: voiceBulkText.trim(),
+            language: snapshot.business.preferredLanguage || 'en',
+          }),
+        }
+      );
+      if (!json.items || json.items.length === 0) {
+        throw new Error('No product items could be parsed from that phrase.');
+      }
+      setStagedRows((prev) => [...prev, ...json.items!.map(toStagedRow)]);
+      setStatusMsg(`Parsed ${json.items.length} item(s) from voice list into the preview grid.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to extract products from voice text.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleSpreadsheetUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setImportSummary(null);
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+      const firstSheetName = workbook.SheetNames[0];
+      if (!firstSheetName) throw new Error('The uploaded spreadsheet contains no sheets.');
+      const sheet = workbook.Sheets[firstSheetName];
+      const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+      if (matrix.length < 2) {
+        throw new Error('Spreadsheet must include a header row and at least one product data row.');
+      }
+      const headers = (matrix[0] || []).map((cell, idx) => String(cell || `Column ${idx + 1}`).trim());
+      const dataRows = matrix
+        .slice(1)
+        .filter((row) => Array.isArray(row) && row.some((c) => String(c ?? '').trim() !== ''))
+        .map((row) => headers.map((_, idx) => String(row[idx] ?? '').trim()));
+
+      if (dataRows.length === 0) {
+        throw new Error('No non-empty product rows found below the header.');
+      }
+
+      setSheetFileName(file.name);
+      setSheetHeaders(headers);
+      setSheetRawRows(dataRows);
+      setSheetMap({
+        name: guessColumnIndex(headers, [/product|item|name|title/i]),
+        brand: guessColumnIndex(headers, [/brand|company|make/i]),
+        sku: guessColumnIndex(headers, [/sku|code|item.?code/i]),
+        barcode: guessColumnIndex(headers, [/barcode|ean|upc|gtin/i]),
+        category: guessColumnIndex(headers, [/cat|group|type/i]),
+        unit: guessColumnIndex(headers, [/unit|uom|pack/i]),
+        quantity: guessColumnIndex(headers, [/qty|quantity|stock|count|units/i]),
+        purchasePrice: guessColumnIndex(headers, [/cost|buy|purchase|cp/i]),
+        sellingPrice: guessColumnIndex(headers, [/sell|mrp|rate|price|sp/i]),
+        minStockLevel: guessColumnIndex(headers, [/min|reorder|alert/i]),
+      });
+      setStatusMsg(`Loaded ${dataRows.length} rows from "${file.name}". Verify column mapping and click Load Rows.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to read CSV / Excel file.');
+    }
+  };
+
+  const handleApplySpreadsheetMapping = () => {
+    setError(null);
+    if (sheetMap.name < 0) {
+      setError('Map the "Product Name" column first.');
+      return;
+    }
+    const mapped = sheetRawRows.map((cols) => {
+      const getVal = (idx: number) => (idx >= 0 ? (cols[idx] || '').trim() : '');
+      const numVal = (idx: number, fallback: number) => {
+        if (idx < 0) return fallback;
+        const cleaned = (cols[idx] || '').replace(/[₹,\s]/g, '');
+        const parsed = Number(cleaned);
+        return Number.isFinite(parsed) ? parsed : NaN;
+      };
+      const qtyNum = sheetMap.quantity >= 0 ? numVal(sheetMap.quantity, 0) : 1;
+      const buyNum = numVal(sheetMap.purchasePrice, 0);
+      const sellNum = numVal(sheetMap.sellingPrice, 0);
+      const minNum = numVal(sheetMap.minStockLevel, 5);
+      const warnings: string[] = [];
+      const name = getVal(sheetMap.name);
+      if (!name) warnings.push('Missing product name');
+      if (!Number.isFinite(qtyNum) || qtyNum < 0) warnings.push('Invalid quantity');
+
+      return {
+        rowKey: makeRowKey('xl'),
+        name,
+        brand: getVal(sheetMap.brand),
+        sku: getVal(sheetMap.sku),
+        barcode: getVal(sheetMap.barcode),
+        category: getVal(sheetMap.category) || 'General Groceries',
+        unit: getVal(sheetMap.unit) || 'pcs',
+        quantity: Number.isFinite(qtyNum) ? String(qtyNum) : '0',
+        purchasePrice: Number.isFinite(buyNum) ? String(buyNum) : '0',
+        sellingPrice: Number.isFinite(sellNum) ? String(sellNum) : '0',
+        minStockLevel: Number.isFinite(minNum) ? String(minNum) : '5',
+        warning: warnings.length > 0 ? warnings.join(' · ') : undefined,
+      } satisfies StagedImportRow;
+    });
+    setStagedRows((prev) => [...prev, ...mapped]);
+    setImportNote((prev) => prev || `Imported from ${sheetFileName}`);
+    setStatusMsg(`Added ${mapped.length} row(s) from ${sheetFileName} to the preview grid.`);
+  };
+
+  const lookupBarcode = async (rawCode: string) => {
+    const code = rawCode.trim();
+    if (!code) return;
+    setError(null);
+    setBarcodeMatchNote(null);
+    setImportBusy(true);
+    try {
+      const json = await apiFetchJson<{
+        foundInCatalog: boolean;
+        product?: ProductRecord;
+        externalMatch?: { name: string; brand?: string; category?: string; barcode?: string; unit?: string } | null;
+      }>(`/api/products/barcode/${encodeURIComponent(code)}`, {
+        headers: { ...apiHeaders },
+      });
+
+      if (json.foundInCatalog && json.product) {
+        const p = json.product;
+        setBarcodeMatchNote(
+          `Found in your catalog: "${p.name}" (${p.availableStock} ${p.unit} in stock). Added a restock row to preview below.`
+        );
+        setStagedRows((prev) => [
+          ...prev,
+          toStagedRow({
+            name: p.name,
+            brand: p.brand,
+            sku: p.sku,
+            barcode: p.barcode || code,
+            category: p.category,
+            unit: p.unit,
+            purchasePrice: p.purchasePrice,
+            sellingPrice: p.sellingPrice,
+            quantity: 1,
+            minStockLevel: p.minStockLevel,
+          }),
+        ]);
+      } else if (json.externalMatch) {
+        const m = json.externalMatch;
+        setBarcodeMatchNote(`Matched barcode ${code}: "${m.name}". Added to preview — enter purchase & selling price.`);
+        setStagedRows((prev) => [
+          ...prev,
+          toStagedRow({
+            name: m.name,
+            brand: m.brand,
+            barcode: code,
+            category: m.category || 'Packaged Goods',
+            unit: m.unit || 'pkt',
+            quantity: 1,
+            purchasePrice: 0,
+            sellingPrice: 0,
+            minStockLevel: 5,
+          }),
+        ]);
+      } else {
+        setBarcodeMatchNote(`Barcode ${code} is not in catalog yet. Added blank row with barcode pre-filled.`);
+        setStagedRows((prev) => [
+          ...prev,
+          {
+            rowKey: makeRowKey('bc'),
+            name: '',
+            brand: '',
+            sku: '',
+            barcode: code,
+            category: 'Packaged Goods',
+            unit: 'pkt',
+            quantity: '1',
+            purchasePrice: '0',
+            sellingPrice: '0',
+            minStockLevel: '5',
+            warning: 'Enter product name & price',
+          },
+        ]);
+      }
+      setManualBarcode('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Barcode lookup failed.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const handleStartCameraBarcodeScan = async () => {
+    if (!barcodeSupported) {
+      setError('Camera barcode detection is unavailable in this browser. Type or paste barcode manually.');
+      return;
+    }
+    setError(null);
+    setBarcodeMatchNote(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+      });
+      scannerStreamRef.current = stream;
+      setScannerActive(true);
+      window.setTimeout(async () => {
+        const video = videoRef.current;
+        if (!video) return;
+        video.srcObject = stream;
+        await video.play().catch(() => {});
+
+        const DetectorCtor = (
+          window as unknown as {
+            BarcodeDetector?: new (opts?: { formats?: string[] }) => BrowserBarcodeDetector;
+          }
+        ).BarcodeDetector;
+        if (!DetectorCtor) {
+          stopBarcodeScanner();
+          return;
+        }
+        const detector = new DetectorCtor({
+          formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
+        });
+
+        const tick = async () => {
+          if (!scannerStreamRef.current || !videoRef.current) return;
+          try {
+            if (videoRef.current.readyState >= 2) {
+              const hits = await detector.detect(videoRef.current);
+              const firstCode = hits.find((h) => h.rawValue)?.rawValue;
+              if (firstCode) {
+                stopBarcodeScanner();
+                void lookupBarcode(firstCode);
+                return;
+              }
+            }
+          } catch {
+            // Keep scanning frame
+          }
+          scannerRafRef.current = window.requestAnimationFrame(() => {
+            void tick();
+          });
+        };
+        scannerRafRef.current = window.requestAnimationFrame(() => {
+          void tick();
+        });
+      }, 60);
+    } catch (err) {
+      stopBarcodeScanner();
+      setError(err instanceof Error ? err.message : 'Unable to start camera for barcode scanning.');
+    }
+  };
+
+  const handleAddQuickRows = (count: number) => {
+    const blanks: StagedImportRow[] = Array.from({ length: count }, () => ({
+      rowKey: makeRowKey('quick'),
+      name: '',
+      brand: '',
+      sku: '',
+      barcode: '',
+      category: 'General Groceries',
+      unit: 'pcs',
+      quantity: '1',
+      purchasePrice: '0',
+      sellingPrice: '0',
+      minStockLevel: '5',
+    }));
+    setStagedRows((prev) => [...prev, ...blanks]);
+  };
+
+  const updateStagedRow = (rowKey: string, patch: Partial<StagedImportRow>) => {
+    setStagedRows((prev) =>
+      prev.map((row) => {
+        if (row.rowKey !== rowKey) return row;
+        const next = { ...row, ...patch };
+        const qty = Number(next.quantity);
+        const warnings: string[] = [];
+        if (!next.name.trim()) warnings.push('Missing product name');
+        if (!Number.isFinite(qty) || qty < 0) warnings.push('Invalid qty');
+        next.warning = warnings.length > 0 ? warnings.join(' · ') : undefined;
+        return next;
+      })
+    );
+  };
+
+  const handleCommitBulkImport = async () => {
+    setError(null);
+    setImportSummary(null);
+    if (stagedRows.length === 0) return;
+
+    const payloadRows: BulkProductImportRow[] = stagedRows.map((r) => ({
+      name: r.name.trim(),
+      brand: r.brand.trim() || undefined,
+      sku: r.sku.trim() || undefined,
+      barcode: r.barcode.trim() || undefined,
+      category: r.category.trim() || 'General Groceries',
+      unit: r.unit.trim() || 'pcs',
+      quantity: Number(r.quantity),
+      purchasePrice: Number(r.purchasePrice) || 0,
+      sellingPrice: Number(r.sellingPrice) || 0,
+      minStockLevel: Number(r.minStockLevel) || 5,
+    }));
+
+    setImportBusy(true);
+    try {
+      const json = await apiFetchJson<{
+        result?: BulkImportResult;
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>('/api/products/bulk-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({
+          rows: payloadRows,
+          duplicateMode,
+          note: importNote.trim() || 'Smart bulk inventory import',
+        }),
+      });
+      if (!json.snapshot || !json.result) {
+        throw new Error(json.error || 'Bulk inventory import failed.');
+      }
+      onSnapshotUpdate(json.snapshot);
+      setImportSummary(json.result);
+
+      if (json.result.errors.length === 0) {
+        setStagedRows([]);
+        setImportNote('');
+        setBillMeta(null);
+      } else {
+        const failedIdxSet = new Set(json.result.errors.map((er) => er.rowIndex));
+        setStagedRows((prev) => prev.filter((_, idx) => failedIdxSet.has(idx + 1)));
+      }
+      setStatusMsg(
+        `Bulk import finished: ${json.result.importedCount} added, ${json.result.updatedCount} updated, ${json.result.skippedCount} skipped.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to commit bulk import.');
+    } finally {
+      setImportBusy(false);
     }
   };
 
@@ -189,13 +918,558 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       ? snapshot.products.filter((p) => p.availableStock <= p.minStockLevel)
       : snapshot.products;
 
+    const handleDownloadInventoryPdf = () => {
+      const stockCostValue = snapshot.products.reduce(
+        (acc, p) => acc + Math.max(0, p.availableStock) * Math.max(0, p.purchasePrice),
+        0
+      );
+      const stockRetailValue = snapshot.products.reduce(
+        (acc, p) => acc + Math.max(0, p.availableStock) * Math.max(0, p.sellingPrice),
+        0
+      );
+      downloadStructuredReportPdf({
+        title: 'Inventory Stock Report',
+        subtitle: `${snapshot.business.name} · Showing ${visibleProducts.length} SKU(s)`,
+        business: snapshot.business,
+        summaryCards: [
+          { label: 'Total Products', value: String(snapshot.products.length) },
+          { label: 'Low Stock Alerts', value: String(snapshot.lowStockProducts.length) },
+          { label: 'Est. Cost Value', value: `₹${Math.round(stockCostValue).toLocaleString('en-IN')}` },
+          { label: 'Est. Retail Value', value: `₹${Math.round(stockRetailValue).toLocaleString('en-IN')}` },
+        ],
+        columns: [
+          { label: 'Product / Brand', widthFraction: 2.0 },
+          { label: 'Category', widthFraction: 1.2 },
+          { label: 'SKU / Barcode', widthFraction: 1.1 },
+          { label: 'Buy ₹', align: 'right', widthFraction: 0.8 },
+          { label: 'Sell ₹', align: 'right', widthFraction: 0.8 },
+          { label: 'Stock', align: 'right', widthFraction: 1.0 },
+        ],
+        rows: visibleProducts.map((p) => [
+          p.brand ? `${p.name} (${p.brand})` : p.name,
+          p.category,
+          p.sku || p.barcode || '—',
+          `₹${p.purchasePrice}`,
+          `₹${p.sellingPrice}`,
+          `${p.availableStock} ${p.unit}`,
+        ]),
+        filename: `InventoryReport_${new Date().toISOString().slice(0, 10)}.pdf`,
+      });
+    };
+
     return (
       <div className="space-y-6">
         {error && (
           <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
         )}
+        {statusMsg && (
+          <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+        )}
 
-        <form onSubmit={handleSaveProduct} className="vv-surface-3d rounded-2xl p-6 space-y-4">
+        {/* Smart Inventory Import Launcher & Workspace */}
+        <div className="no-print vv-surface-3d rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-stone-900 flex items-center gap-2">
+                <ScanLine className="w-4 h-4 text-orange-600" />
+                <span>Smart Bulk Inventory Import</span>
+              </h2>
+              <p className="text-xs text-stone-500">
+                Scan wholesale purchase bills, speak multiple items, upload CSV/Excel sheets, scan barcodes, or rapid-type rows.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSmartImport((v) => !v)}
+              className="px-4 py-2 text-xs font-semibold rounded-xl text-white vv-amber-glow"
+            >
+              {showSmartImport ? 'Hide Smart Import' : 'Open Smart Import'}
+            </button>
+          </div>
+
+          {showSmartImport && (
+            <div className="space-y-4 pt-3 border-t border-amber-200/70">
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    { id: 'bill', label: 'Scan Purchase Bill', icon: Camera },
+                    { id: 'voice', label: 'Voice Bulk Entry', icon: Mic },
+                    { id: 'spreadsheet', label: 'CSV / Excel', icon: FileSpreadsheet },
+                    { id: 'barcode', label: 'Barcode Scan / Lookup', icon: Barcode },
+                    { id: 'quick', label: 'Quick Add Rows', icon: Table2 },
+                  ] as const
+                ).map((tab) => {
+                  const Icon = tab.icon;
+                  const active = importTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setImportTab(tab.id)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border ${
+                        active
+                          ? 'bg-orange-600 text-white border-orange-600'
+                          : 'bg-[#FFFDF5] text-[#4A321F] border-amber-300/80 hover:bg-amber-100/70'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {importTab === 'bill' && (
+                <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-3 text-xs">
+                  <div className="font-semibold text-stone-800">
+                    Upload or photograph a distributor / wholesale purchase invoice (JPG, PNG, or PDF)
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-2 px-4 py-2.5 bg-white border border-amber-300 rounded-xl font-semibold text-[#291D14] cursor-pointer hover:bg-amber-100/60">
+                      <Upload className="w-4 h-4 text-orange-600" />
+                      <span>Choose Bill Photo / PDF</span>
+                      <input
+                        type="file"
+                        accept="image/*,application/pdf"
+                        onChange={handleBillFileUpload}
+                        disabled={importBusy}
+                        className="hidden"
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-2 px-4 py-2.5 bg-white border border-amber-300 rounded-xl font-semibold text-[#291D14] cursor-pointer hover:bg-amber-100/60">
+                      <Camera className="w-4 h-4 text-orange-600" />
+                      <span>Capture Bill Camera</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={handleBillFileUpload}
+                        disabled={importBusy}
+                        className="hidden"
+                      />
+                    </label>
+                    {importBusy && (
+                      <span className="inline-flex items-center gap-1.5 text-orange-700 font-semibold">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Reading bill with Gemini Vision...</span>
+                      </span>
+                    )}
+                  </div>
+                  {billMeta && (
+                    <div className="text-[11px] text-stone-600">
+                      Extracted Bill Info: <strong>{billMeta.supplierName || 'Supplier not detected'}</strong>
+                      {billMeta.billDate ? ` · Date: ${billMeta.billDate}` : ''}
+                      {billMeta.notes ? ` · ${billMeta.notes}` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {importTab === 'voice' && (
+                <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-3 text-xs">
+                  <div className="font-semibold text-stone-800">
+                    Speak or type multiple stock additions at once (English, Hindi, or Hinglish)
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleBulkVoiceMic()}
+                      disabled={importBusy}
+                      className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold ${
+                        voiceRecording ? 'bg-red-600 text-white' : 'vv-amber-glow text-white'
+                      }`}
+                    >
+                      {voiceRecording ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                      <span>{voiceRecording ? 'Stop Mic & Transcribe' : 'Record Voice Stock List'}</span>
+                    </button>
+                    {voiceRecording && (
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] text-red-700 font-semibold">Listening...</span>
+                        <div className="w-24 h-2 bg-amber-200 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-orange-600 transition-all"
+                            style={{ width: `${Math.max(10, voiceAudioLevel)}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={voiceBulkText}
+                    onChange={(e) => setVoiceBulkText(e.target.value)}
+                    placeholder="e.g., 20 kg Basmati Rice at 75 buy 95 sell, 15 litre Fortune Sunflower Oil at 125 buy 145 sell, 30 Maggi packets"
+                    className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300 rounded-xl"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={importBusy || !voiceBulkText.trim()}
+                      onClick={() => void handleParseVoiceInventory()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+                    >
+                      {importBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Extract Items to Preview Grid</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {importTab === 'spreadsheet' && (
+                <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="font-semibold text-stone-800">Upload CSV, XLS, or XLSX stock spreadsheet</div>
+                      <div className="text-[11px] text-stone-500">
+                        Parsed locally with SheetJS (`xlsx`), with interactive column mapping before commit.
+                      </div>
+                    </div>
+                    <label className="inline-flex items-center gap-2 px-4 py-2.5 bg-white border border-amber-300 rounded-xl font-semibold text-[#291D14] cursor-pointer hover:bg-amber-100/60">
+                      <Upload className="w-4 h-4 text-orange-600" />
+                      <span>Select CSV / Excel File</span>
+                      <input
+                        type="file"
+                        accept=".csv,.xlsx,.xls"
+                        onChange={handleSpreadsheetUpload}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  {sheetHeaders.length > 0 && (
+                    <div className="space-y-3 pt-2 border-t border-amber-200/70">
+                      <div className="text-[11px] font-semibold text-stone-700">
+                        Map Columns from {sheetFileName} ({sheetRawRows.length} rows detected):
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                        {(
+                          [
+                            ['name', 'Product Name *'],
+                            ['quantity', 'Quantity *'],
+                            ['purchasePrice', 'Buy Cost (₹)'],
+                            ['sellingPrice', 'Sell Price (₹)'],
+                            ['unit', 'Unit'],
+                            ['category', 'Category'],
+                            ['brand', 'Brand'],
+                            ['sku', 'SKU'],
+                            ['barcode', 'Barcode'],
+                            ['minStockLevel', 'Min Stock'],
+                          ] as Array<[keyof SpreadsheetMapping, string]>
+                        ).map(([fieldKey, label]) => (
+                          <div key={fieldKey}>
+                            <label className="block text-[10px] font-medium text-stone-600 mb-0.5">{label}</label>
+                            <select
+                              value={sheetMap[fieldKey]}
+                              onChange={(e) =>
+                                setSheetMap((prev) => ({ ...prev, [fieldKey]: Number(e.target.value) }))
+                              }
+                              className="w-full px-2 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                            >
+                              <option value={-1}>-- Ignore --</option>
+                              {sheetHeaders.map((h, idx) => (
+                                <option key={`${fieldKey}_${idx}`} value={idx}>
+                                  {h}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={handleApplySpreadsheetMapping}
+                          className="px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                        >
+                          Load Mapped Rows into Preview
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {importTab === 'barcode' && (
+                <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={manualBarcode}
+                      onChange={(e) => setManualBarcode(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void lookupBarcode(manualBarcode);
+                        }
+                      }}
+                      placeholder="Scan with USB scanner or type EAN / UPC barcode..."
+                      className="flex-1 min-w-[200px] px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300 rounded-xl font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={importBusy || !manualBarcode.trim()}
+                      onClick={() => void lookupBarcode(manualBarcode)}
+                      className="px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+                    >
+                      Lookup Barcode
+                    </button>
+                    {barcodeSupported && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          scannerActive ? stopBarcodeScanner() : void handleStartCameraBarcodeScan()
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-white border border-amber-300 text-[#291D14] rounded-xl"
+                      >
+                        <Camera className="w-3.5 h-3.5 text-orange-600" />
+                        <span>{scannerActive ? 'Stop Camera' : 'Camera Scan'}</span>
+                      </button>
+                    )}
+                  </div>
+                  {!barcodeSupported && (
+                    <div className="text-[11px] text-stone-600">
+                      Live camera BarcodeDetector API is not available in this browser — enter or USB-scan any barcode above to look it up.
+                    </div>
+                  )}
+                  {scannerActive && (
+                    <div className="max-w-sm rounded-xl overflow-hidden border border-amber-400 bg-black">
+                      <video ref={videoRef} playsInline muted className="w-full h-48 object-cover" />
+                    </div>
+                  )}
+                  {barcodeMatchNote && (
+                    <div className="p-2.5 bg-white border border-amber-300 rounded-lg text-xs text-stone-800">
+                      {barcodeMatchNote}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {importTab === 'quick' && (
+                <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <span className="font-medium text-stone-800">
+                    Append blank rows directly to the staging grid below for fast multi-item entry.
+                  </span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleAddQuickRows(1)}
+                      className="px-3 py-1.5 font-semibold bg-white border border-amber-300 rounded-xl"
+                    >
+                      +1 Row
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddQuickRows(5)}
+                      className="px-3 py-1.5 font-semibold text-white vv-amber-glow rounded-xl"
+                    >
+                      +5 Rows
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {importSummary && (
+                <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs space-y-1">
+                  <div className="font-bold text-stone-900 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-orange-600" />
+                    <span>
+                      Import Result: {importSummary.importedCount} new · {importSummary.updatedCount} updated ·{' '}
+                      {importSummary.skippedCount} skipped
+                    </span>
+                  </div>
+                  {importSummary.errors.length > 0 && (
+                    <ul className="list-disc pl-5 text-red-700 space-y-0.5">
+                      {importSummary.errors.map((er, i) => (
+                        <li key={i}>
+                          Row {er.rowIndex + 1} ({er.name || 'Unnamed'}): {er.error}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {stagedRows.length > 0 && (
+                <div className="space-y-3 pt-2 border-t border-amber-200/70">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-stone-900">
+                      Staged Import Preview ({stagedRows.length} rows)
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <select
+                        value={duplicateMode}
+                        onChange={(e) =>
+                          setDuplicateMode(e.target.value as 'add_stock' | 'replace_stock' | 'skip')
+                        }
+                        className="px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300 rounded-xl"
+                      >
+                        <option value="add_stock">Existing match: Add to stock</option>
+                        <option value="replace_stock">Existing match: Replace stock</option>
+                        <option value="skip">Existing match: Skip row</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setStagedRows([])}
+                        className="px-3 py-1.5 font-semibold text-stone-600 bg-stone-100 rounded-xl"
+                      >
+                        Clear All
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto max-h-80 border border-amber-200 rounded-xl bg-[#FFFDF5]">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-amber-50/80 border-b border-amber-200 text-stone-600">
+                        <tr>
+                          <th className="p-2 font-semibold">Product Name *</th>
+                          <th className="p-2 font-semibold">Brand</th>
+                          <th className="p-2 font-semibold">Barcode / SKU</th>
+                          <th className="p-2 font-semibold">Category</th>
+                          <th className="p-2 font-semibold">Unit</th>
+                          <th className="p-2 font-semibold">Qty *</th>
+                          <th className="p-2 font-semibold">Buy ₹</th>
+                          <th className="p-2 font-semibold">Sell ₹</th>
+                          <th className="p-2 font-semibold">Status</th>
+                          <th className="p-2 text-right font-semibold">Del</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-amber-100">
+                        {stagedRows.map((row) => {
+                          const existing = findExistingMatch(row);
+                          return (
+                            <tr key={row.rowKey}>
+                              <td className="p-1.5 min-w-[140px]">
+                                <input
+                                  type="text"
+                                  value={row.name}
+                                  onChange={(e) => updateStagedRow(row.rowKey, { name: e.target.value })}
+                                  placeholder="Product name"
+                                  className="w-full px-2 py-1 bg-white border border-amber-200 rounded"
+                                />
+                              </td>
+                              <td className="p-1.5 min-w-[90px]">
+                                <input
+                                  type="text"
+                                  value={row.brand}
+                                  onChange={(e) => updateStagedRow(row.rowKey, { brand: e.target.value })}
+                                  placeholder="Brand"
+                                  className="w-full px-2 py-1 bg-white border border-amber-200 rounded"
+                                />
+                              </td>
+                              <td className="p-1.5 min-w-[100px]">
+                                <input
+                                  type="text"
+                                  value={row.barcode || row.sku}
+                                  onChange={(e) =>
+                                    updateStagedRow(row.rowKey, { barcode: e.target.value })
+                                  }
+                                  placeholder="Barcode"
+                                  className="w-full px-2 py-1 bg-white border border-amber-200 rounded font-mono"
+                                />
+                              </td>
+                              <td className="p-1.5 min-w-[110px]">
+                                <input
+                                  type="text"
+                                  value={row.category}
+                                  onChange={(e) => updateStagedRow(row.rowKey, { category: e.target.value })}
+                                  className="w-full px-2 py-1 bg-white border border-amber-200 rounded"
+                                />
+                              </td>
+                              <td className="p-1.5 w-16">
+                                <input
+                                  type="text"
+                                  value={row.unit}
+                                  onChange={(e) => updateStagedRow(row.rowKey, { unit: e.target.value })}
+                                  className="w-full px-2 py-1 bg-white border border-amber-200 rounded"
+                                />
+                              </td>
+                              <td className="p-1.5 w-20">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  value={row.quantity}
+                                  onChange={(e) => updateStagedRow(row.rowKey, { quantity: e.target.value })}
+                                  className="w-full px-2 py-1 bg-white border border-amber-200 rounded font-mono"
+                                />
+                              </td>
+                              <td className="p-1.5 w-20">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  value={row.purchasePrice}
+                                  onChange={(e) => updateStagedRow(row.rowKey, { purchasePrice: e.target.value })}
+                                  className="w-full px-2 py-1 bg-white border border-amber-200 rounded font-mono"
+                                />
+                              </td>
+                              <td className="p-1.5 w-20">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  value={row.sellingPrice}
+                                  onChange={(e) => updateStagedRow(row.rowKey, { sellingPrice: e.target.value })}
+                                  className="w-full px-2 py-1 bg-white border border-amber-200 rounded font-mono"
+                                />
+                              </td>
+                              <td className="p-1.5 min-w-[110px]">
+                                {row.warning ? (
+                                  <span className="inline-flex items-center gap-1 text-red-700 font-semibold">
+                                    <AlertTriangle className="w-3 h-3" />
+                                    <span>{row.warning}</span>
+                                  </span>
+                                ) : existing ? (
+                                  <span className="text-orange-700 font-semibold">
+                                    Matches catalog ({existing.availableStock} {existing.unit})
+                                  </span>
+                                ) : (
+                                  <span className="text-emerald-700 font-semibold">New item</span>
+                                )}
+                              </td>
+                              <td className="p-1.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setStagedRows((prev) => prev.filter((x) => x.rowKey !== row.rowKey))
+                                  }
+                                  className="p-1 text-red-600 hover:bg-red-50 rounded"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <input
+                      type="text"
+                      value={importNote}
+                      onChange={(e) => setImportNote(e.target.value)}
+                      placeholder="Stock movement note (e.g., Supplier invoice #408)..."
+                      className="flex-1 min-w-[200px] px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300 rounded-xl"
+                    />
+                    <button
+                      type="button"
+                      disabled={importBusy}
+                      onClick={() => void handleCommitBulkImport()}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-60"
+                    >
+                      {importBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>Commit {stagedRows.length} Row(s) to Inventory</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <form onSubmit={handleSaveProduct} className="no-print vv-surface-3d rounded-2xl p-6 space-y-4">
           <div className="flex items-center justify-between gap-2 border-b border-amber-200/60 pb-3">
             <div className="flex items-center gap-2">
               <Package className="w-5 h-5 text-orange-600" />
@@ -248,6 +1522,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 <option value="pkt">pkt</option>
                 <option value="pcs">pcs</option>
                 <option value="box">box</option>
+                <option value="dozen">dozen</option>
               </select>
             </div>
             <div>
@@ -300,7 +1575,37 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
+            <div>
+              <label className="block text-xs font-medium text-stone-700 mb-1">Brand (Optional)</label>
+              <input
+                type="text"
+                value={prodBrand}
+                onChange={(e) => setProdBrand(e.target.value)}
+                placeholder="India Gate / Fortune"
+                className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-stone-700 mb-1">SKU (Optional)</label>
+              <input
+                type="text"
+                value={prodSku}
+                onChange={(e) => setProdSku(e.target.value)}
+                placeholder="RICE-01"
+                className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-stone-700 mb-1">Barcode (Optional)</label>
+              <input
+                type="text"
+                value={prodBarcode}
+                onChange={(e) => setProdBarcode(e.target.value)}
+                placeholder="8901234567890"
+                className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl font-mono"
+              />
+            </div>
             <div className="lg:col-span-3">
               <label className="block text-xs font-medium text-stone-700 mb-1">Storefront Description (Optional)</label>
               <input
@@ -311,17 +1616,52 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
               />
             </div>
-            <div className="lg:col-span-2">
-              <label className="block text-xs font-medium text-stone-700 mb-1">Product Image URL (Optional)</label>
-              <input
-                type="url"
-                value={prodImageUrl}
-                onChange={(e) => setProdImageUrl(e.target.value)}
-                placeholder="https://..."
-                className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
-              />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-1 items-end">
+            <div className="lg:col-span-3">
+              <label className="block text-xs font-medium text-stone-700 mb-1">
+                Product Photo (Upload / Camera or HTTPS URL)
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-semibold rounded-xl cursor-pointer">
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  <span>{imageCompressing ? 'Compressing...' : 'Upload Photo'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleProductImageUpload}
+                    disabled={imageCompressing}
+                    className="hidden"
+                  />
+                </label>
+                <input
+                  type="text"
+                  value={prodImageUrl}
+                  onChange={(e) => setProdImageUrl(e.target.value)}
+                  placeholder="https://... or upload photo"
+                  className="flex-1 min-w-[150px] px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+                />
+                {prodImageUrl && (
+                  <div className="flex items-center gap-1.5">
+                    <img
+                      src={prodImageUrl}
+                      alt="Product preview"
+                      className="w-9 h-9 rounded-lg object-cover border border-amber-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setProdImageUrl('')}
+                      className="p-1.5 text-stone-500 hover:text-red-600 rounded-lg"
+                      title="Remove image"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
-            <div className="flex items-end pb-1">
+            <div className="lg:col-span-2">
               <label className="inline-flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer min-h-[38px]">
                 <input
                   type="checkbox"
@@ -331,40 +1671,62 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 <span>Show on Storefront</span>
               </label>
             </div>
-          </div>
-
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={busy}
-              className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
-            >
-              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-              <span>{editingProdId ? 'Update Product' : 'Save Product'}</span>
-            </button>
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={busy}
+                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              >
+                {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                <span>{editingProdId ? 'Update Product' : 'Save Product'}</span>
+              </button>
+            </div>
           </div>
         </form>
 
-        <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
+        <div id="vv-inventory-print" className="vv-surface-3d vv-print-white rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h3 className="text-base font-bold text-stone-900">
-              Products ({visibleProducts.length})
-            </h3>
-            <div className="inline-flex p-1 bg-amber-100/70 rounded-xl text-xs">
+            <div>
+              <h3 className="text-base font-bold text-stone-900">
+                Products ({visibleProducts.length})
+              </h3>
+              <p className="text-[11px] text-stone-500">{snapshot.business.name} · Current Inventory Catalog</p>
+            </div>
+            <div className="no-print flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => setFilterLowOnly(false)}
-                className={`px-3 py-1 rounded-lg font-medium ${!filterLowOnly ? 'bg-[#FFFDF5] text-[#291D14] shadow-xs' : 'text-[#5C4328]'}`}
+                onClick={() => printTargetOnly('vv-inventory-print')}
+                disabled={visibleProducts.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
               >
-                All ({snapshot.products.length})
+                <Printer className="w-3.5 h-3.5 text-orange-600" />
+                <span>Print Inventory</span>
               </button>
               <button
                 type="button"
-                onClick={() => setFilterLowOnly(true)}
-                className={`px-3 py-1 rounded-lg font-medium ${filterLowOnly ? 'bg-orange-600 text-white' : 'text-stone-600'}`}
+                onClick={handleDownloadInventoryPdf}
+                disabled={visibleProducts.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
               >
-                Low Stock ({snapshot.lowStockProducts.length})
+                <Download className="w-3.5 h-3.5" />
+                <span>Save PDF</span>
               </button>
+              <div className="inline-flex p-1 bg-amber-100/70 rounded-xl text-xs">
+                <button
+                  type="button"
+                  onClick={() => setFilterLowOnly(false)}
+                  className={`px-3 py-1 rounded-lg font-medium ${!filterLowOnly ? 'bg-[#FFFDF5] text-[#291D14] shadow-xs' : 'text-[#5C4328]'}`}
+                >
+                  All ({snapshot.products.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilterLowOnly(true)}
+                  className={`px-3 py-1 rounded-lg font-medium ${filterLowOnly ? 'bg-orange-600 text-white' : 'text-stone-600'}`}
+                >
+                  Low Stock ({snapshot.lowStockProducts.length})
+                </button>
+              </div>
             </div>
           </div>
 
@@ -380,7 +1742,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                     <th className="py-2 pr-3 text-right font-semibold">Buy</th>
                     <th className="py-2 pr-3 text-right font-semibold">Sell</th>
                     <th className="py-2 pr-3 text-right font-semibold">Available Stock</th>
-                    <th className="py-2 text-right font-semibold">Adjust</th>
+                    <th className="no-print py-2 text-right font-semibold">Adjust</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
@@ -389,12 +1751,29 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                     return (
                       <tr key={p.id}>
                         <td className="py-2.5 pr-3 font-semibold text-stone-900">
-                          <div>
-                            {p.name}
-                            {isLow && <span className="ml-2 text-orange-700 font-medium">(Low Stock)</span>}
-                          </div>
-                          <div className="text-[11px] font-normal text-stone-500">
-                            {p.showInStorefront === false ? 'Hidden from Storefront' : 'Visible on Storefront'}
+                          <div className="flex items-center gap-2.5">
+                            {p.imageUrl && (
+                              <img
+                                src={p.imageUrl}
+                                alt={p.name}
+                                className="w-8 h-8 rounded-lg object-cover border border-amber-200 shrink-0"
+                              />
+                            )}
+                            <div>
+                              <div>
+                                {p.name}
+                                {p.brand && <span className="ml-1.5 text-stone-500 font-normal">({p.brand})</span>}
+                                {isLow && <span className="ml-2 text-orange-700 font-medium">(Low Stock)</span>}
+                              </div>
+                              <div className="text-[11px] font-normal text-stone-500">
+                                {p.showInStorefront === false ? 'Hidden from Storefront' : 'Visible on Storefront'}
+                                {(p.sku || p.barcode) && (
+                                  <span className="ml-2 font-mono">
+                                    · {p.sku ? `SKU: ${p.sku}` : ''}{p.sku && p.barcode ? ' / ' : ''}{p.barcode ? `EAN: ${p.barcode}` : ''}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
                         </td>
                         <td className="py-2.5 pr-3 text-stone-600">{p.category}</td>
@@ -403,7 +1782,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                         <td className="py-2.5 pr-3 text-right font-mono font-bold tabular-nums">
                           {p.availableStock} {p.unit}
                         </td>
-                        <td className="py-2.5 text-right">
+                        <td className="no-print py-2.5 text-right">
                           <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
@@ -449,7 +1828,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
         </div>
 
         {/* Stock Movements History */}
-        <div className="vv-surface-3d rounded-2xl p-6 space-y-3">
+        <div className="no-print vv-surface-3d rounded-2xl p-6 space-y-3">
           <h3 className="text-base font-bold text-stone-900">Recent Stock Movements ({snapshot.stockMovements.length})</h3>
           {snapshot.stockMovements.length === 0 ? (
             <p className="text-xs text-stone-500">No stock movements recorded yet.</p>
@@ -629,3 +2008,4 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     </div>
   );
 };
+

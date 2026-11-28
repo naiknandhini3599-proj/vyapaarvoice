@@ -1,7 +1,11 @@
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import type {
+  AiConversationRecord,
+  AiMessageRecord,
   AuditLogRecord,
   AuthorizedBusinessSummary,
+  BulkImportResult,
+  BulkProductImportRow,
   BusinessCardRecord,
   BusinessProfile,
   BusinessReminderRecord,
@@ -18,6 +22,9 @@ import type {
   SaleRecord,
   SalesReturnRecord,
   StockMovementRecord,
+  StorefrontOrderItemRecord,
+  StorefrontOrderRecord,
+  StorefrontOrderStatus,
   SupportTicketItem,
 } from '../shared/types.ts';
 import {
@@ -85,7 +92,16 @@ async function ensureProfileRow(user: User) {
   const meta = (user.user_metadata || {}) as Record<string, unknown>;
   const fullName = String(meta.full_name || meta.name || user.email?.split('@')[0] || 'Shop Owner').trim();
   const mobile = String(meta.mobile_number || '').trim();
-  const prefLang = (['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'].includes(String(meta.preferred_language))
+  const prefLang = ([
+    'en',
+    'hi',
+    'mr',
+    'gu',
+    'kn',
+    'te',
+    'ta',
+    'hinglish',
+  ].includes(String(meta.preferred_language))
     ? String(meta.preferred_language)
     : 'en') as LanguageCode;
 
@@ -184,9 +200,11 @@ export async function dbCompleteBusinessSetup(
 ): Promise<BusinessWorkspaceSnapshot> {
   const admin = requireAdmin();
   const { prefLang } = await ensureProfileRow(user);
-  const lang = input.preferredLanguage && ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta'].includes(input.preferredLanguage)
-    ? input.preferredLanguage
-    : prefLang;
+  const lang =
+    input.preferredLanguage &&
+    ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'].includes(input.preferredLanguage)
+      ? input.preferredLanguage
+      : prefLang;
 
   await admin
     .from('profiles')
@@ -415,6 +433,9 @@ export async function fetchWorkspaceSnapshot(
     id: p.id,
     businessId: p.business_id,
     name: p.name,
+    brand: typeof p.brand === 'string' ? p.brand : '',
+    sku: typeof p.sku === 'string' ? p.sku : '',
+    barcode: typeof p.barcode === 'string' ? p.barcode : '',
     aliases: Array.isArray(p.aliases) ? p.aliases : [],
     category: p.category || 'General Groceries',
     unit: p.unit || 'pcs',
@@ -581,6 +602,8 @@ export async function fetchWorkspaceSnapshot(
         categories: Array.isArray(cardRow.categories) ? cardRow.categories : [],
         isPublished: Boolean(cardRow.is_published),
         publicSlug: cardRow.public_slug || business.slug,
+        allowPickup: cardRow.allow_pickup !== false,
+        allowDelivery: cardRow.allow_delivery !== false,
       }
     : {
         businessId: bizId,
@@ -596,6 +619,8 @@ export async function fetchWorkspaceSnapshot(
         categories: [],
         isPublished: false,
         publicSlug: business.slug,
+        allowPickup: true,
+        allowDelivery: true,
       };
 
   const feedbackRequests: FeedbackRequestRecord[] = (feedbackRes.data || []).map((f) => ({
@@ -642,6 +667,80 @@ export async function fetchWorkspaceSnapshot(
     createdAt: a.created_at,
   }));
 
+  // Fetch optional extended tables gracefully (orders + AI conversations) so pre-migration schemas still load
+  const [ordersRes, orderItemsRes, convRes, msgRes] = await Promise.all([
+    admin.from('storefront_orders').select('*').eq('business_id', bizId).order('created_at', { ascending: false }).limit(150),
+    admin.from('storefront_order_items').select('*').eq('business_id', bizId).order('created_at', { ascending: true }).limit(600),
+    admin.from('ai_conversations').select('*').eq('business_id', bizId).eq('user_id', user.id).order('updated_at', { ascending: false }).limit(40),
+    admin.from('ai_messages').select('*').eq('business_id', bizId).order('created_at', { ascending: true }).limit(800),
+  ]);
+
+  const orderItemsMap = new Map<string, StorefrontOrderItemRecord[]>();
+  if (!orderItemsRes.error && Array.isArray(orderItemsRes.data)) {
+    for (const oi of orderItemsRes.data) {
+      const list = orderItemsMap.get(oi.order_id) || [];
+      list.push({
+        id: oi.id,
+        orderId: oi.order_id,
+        productId: oi.product_id,
+        productName: oi.product_name,
+        quantity: num(oi.quantity),
+        unit: oi.unit || 'pcs',
+        unitPrice: num(oi.unit_price),
+        lineTotal: num(oi.line_total),
+      });
+      orderItemsMap.set(oi.order_id, list);
+    }
+  }
+
+  const orders: StorefrontOrderRecord[] = !ordersRes.error && Array.isArray(ordersRes.data)
+    ? ordersRes.data.map((o) => ({
+        id: o.id,
+        businessId: o.business_id,
+        orderCode: o.order_code,
+        customerName: o.customer_name,
+        customerPhone: o.customer_phone,
+        customerAddress: o.customer_address || '',
+        fulfillmentType: o.fulfillment_type,
+        paymentMethod: o.payment_method,
+        notes: o.notes || '',
+        status: o.status,
+        totalAmount: num(o.total_amount),
+        saleId: o.sale_id || null,
+        items: orderItemsMap.get(o.id) || [],
+        createdAt: o.created_at,
+        updatedAt: o.updated_at,
+      }))
+    : [];
+
+  const msgMap = new Map<string, AiMessageRecord[]>();
+  if (!msgRes.error && Array.isArray(msgRes.data)) {
+    for (const m of msgRes.data) {
+      const list = msgMap.get(m.conversation_id) || [];
+      list.push({
+        id: m.id,
+        conversationId: m.conversation_id,
+        role: m.role,
+        content: m.content,
+        detectedLanguage: (m.detected_language || undefined) as LanguageCode | undefined,
+        languageMode: (m.language_mode || 'auto') as 'auto' | 'manual',
+        createdAt: m.created_at,
+      });
+      msgMap.set(m.conversation_id, list);
+    }
+  }
+
+  const conversations: AiConversationRecord[] = !convRes.error && Array.isArray(convRes.data)
+    ? convRes.data.map((c) => ({
+        id: c.id,
+        businessId: c.business_id,
+        title: c.title || 'Co-Pilot Chat',
+        messages: msgMap.get(c.id) || [],
+        createdAt: c.created_at,
+        updatedAt: c.updated_at,
+      }))
+    : [];
+
   const snap = buildSnapshotFromRaw('supabase', {
     business,
     customers,
@@ -654,6 +753,8 @@ export async function fetchWorkspaceSnapshot(
     stockMovements,
     reminders,
     businessCard,
+    orders,
+    conversations,
     feedbackRequests,
     issueReports,
     auditLogs,
@@ -1365,6 +1466,9 @@ export async function dbUpsertProduct(
   input: {
     id?: string;
     name: string;
+    brand?: string;
+    sku?: string;
+    barcode?: string;
     category?: string;
     unit?: string;
     purchasePrice?: number;
@@ -1387,7 +1491,14 @@ export async function dbUpsertProduct(
     throw new Error('Product not found.');
   }
   if (!input.id) {
-    existing = (existingList || []).find((p) => p.name.toLowerCase() === q);
+    existing =
+      (input.barcode?.trim()
+        ? (existingList || []).find((p) => String(p.barcode || '').trim() === input.barcode?.trim())
+        : undefined) ||
+      (input.sku?.trim()
+        ? (existingList || []).find((p) => String(p.sku || '').trim().toLowerCase() === input.sku?.trim().toLowerCase())
+        : undefined) ||
+      (existingList || []).find((p) => p.name.toLowerCase() === q);
   }
 
   if (existing) {
@@ -1408,6 +1519,9 @@ export async function dbUpsertProduct(
         updates.aliases = [...curAliases, cleanName.toLowerCase()];
       }
     }
+    if (input.brand !== undefined) updates.brand = input.brand.trim();
+    if (input.sku !== undefined) updates.sku = input.sku.trim();
+    if (input.barcode !== undefined) updates.barcode = input.barcode.trim();
     if (input.category?.trim()) updates.category = input.category.trim();
     if (input.unit?.trim()) updates.unit = input.unit.trim();
     if (input.purchasePrice !== undefined) updates.purchase_price = roundCurrency(input.purchasePrice);
@@ -1422,6 +1536,9 @@ export async function dbUpsertProduct(
       delete updates.description;
       delete updates.image_url;
       delete updates.show_in_storefront;
+      delete updates.brand;
+      delete updates.sku;
+      delete updates.barcode;
       ({ error } = await admin.from('products').update(updates).eq('id', existing.id));
     }
     if (error) throw new Error(error.message);
@@ -1443,6 +1560,9 @@ export async function dbUpsertProduct(
     const insertRow: Record<string, unknown> = {
       business_id: biz.id,
       name: input.name.trim(),
+      brand: input.brand?.trim() || '',
+      sku: input.sku?.trim() || '',
+      barcode: input.barcode?.trim() || '',
       aliases: [input.name.trim().toLowerCase()],
       category: input.category?.trim() || 'General Groceries',
       unit: input.unit?.trim() || 'pcs',
@@ -1464,6 +1584,9 @@ export async function dbUpsertProduct(
       delete insertRow.description;
       delete insertRow.image_url;
       delete insertRow.show_in_storefront;
+      delete insertRow.brand;
+      delete insertRow.sku;
+      delete insertRow.barcode;
       ({ data: created, error } = await admin.from('products').insert(insertRow).select('*').single());
     }
     if (error || !created) throw new Error(error?.message || 'Unable to create product.');
@@ -1695,8 +1818,15 @@ export async function dbUpsertBusinessCard(
   if (patch.websiteUrl !== undefined) payload.website_url = patch.websiteUrl;
   if (Array.isArray(patch.categories)) payload.categories = patch.categories;
   if (typeof patch.isPublished === 'boolean') payload.is_published = patch.isPublished;
+  if (typeof patch.allowPickup === 'boolean') payload.allow_pickup = patch.allowPickup;
+  if (typeof patch.allowDelivery === 'boolean') payload.allow_delivery = patch.allowDelivery;
 
-  const { error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' });
+  let { error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' });
+  if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+    delete payload.allow_pickup;
+    delete payload.allow_delivery;
+    ({ error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' }));
+  }
   if (error) throw new Error(error.message);
   return fetchWorkspaceSnapshot(user, biz.id);
 }
@@ -1908,6 +2038,8 @@ export async function dbFetchPublicStorefront(slug: string) {
       categories: Array.isArray(card.categories) ? card.categories : [],
       isPublished: true,
       publicSlug: card.public_slug,
+      allowPickup: card.allow_pickup !== false,
+      allowDelivery: card.allow_delivery !== false,
     },
     products: (prods || [])
       .filter((p) => p.show_in_storefront !== false)
@@ -1916,6 +2048,7 @@ export async function dbFetchPublicStorefront(slug: string) {
         return {
           id: p.id,
           name: p.name,
+          brand: typeof p.brand === 'string' ? p.brand : '',
           description: typeof p.description === 'string' ? p.description : '',
           imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
           category: p.category,
@@ -1926,4 +2059,888 @@ export async function dbFetchPublicStorefront(slug: string) {
         };
       }),
   };
+}
+
+export async function dbUpdateReminder(
+  user: User,
+  id: string,
+  patch: {
+    title?: string;
+    category?: 'Payment' | 'Supplier' | 'Stock' | 'General';
+    dueDate?: string;
+    dueTime?: string;
+    isCompleted?: boolean;
+  },
+  requestedBusinessId?: string
+) {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const updates: Record<string, unknown> = {};
+  if (patch.title !== undefined && patch.title.trim()) updates.title = patch.title.trim();
+  if (patch.category) updates.category = patch.category;
+  if (patch.dueDate) updates.due_date = patch.dueDate;
+  if (patch.dueTime !== undefined) updates.due_time = patch.dueTime || null;
+  if (typeof patch.isCompleted === 'boolean') updates.is_completed = patch.isCompleted;
+  if (Object.keys(updates).length > 0) {
+    const { data, error } = await admin
+      .from('business_reminders')
+      .update(updates)
+      .eq('id', id)
+      .eq('business_id', biz.id)
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) return null;
+  }
+  return fetchWorkspaceSnapshot(user, biz.id);
+}
+
+export async function dbBulkImportProducts(
+  user: User,
+  rows: BulkProductImportRow[],
+  duplicateMode: 'add_stock' | 'replace_stock' | 'skip' = 'add_stock',
+  note = 'Bulk inventory import',
+  requestedBusinessId?: string
+): Promise<{ result: BulkImportResult; snapshot: BusinessWorkspaceSnapshot }> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data: existingRows, error: loadErr } = await admin.from('products').select('*').eq('business_id', biz.id);
+  if (loadErr) throw new Error(loadErr.message);
+  const catalog = existingRows || [];
+
+  const errors: BulkImportResult['errors'] = [];
+  let importedCount = 0;
+  let updatedCount = 0;
+  let skippedCount = 0;
+
+  for (let idx = 0; idx < rows.length; idx++) {
+    const raw = rows[idx];
+    const cleanName = (raw.name || '').trim();
+    const qty = roundQty(Number(raw.quantity ?? 0));
+    const purchasePrice = roundCurrency(Number(raw.purchasePrice ?? 0));
+    const sellingPrice = roundCurrency(Number(raw.sellingPrice ?? 0));
+    if (!cleanName) {
+      errors.push({ rowIndex: idx + 1, name: '(empty)', error: 'Product name is required.' });
+      continue;
+    }
+    if (!Number.isFinite(qty) || qty < 0 || purchasePrice < 0 || sellingPrice < 0) {
+      errors.push({ rowIndex: idx + 1, name: cleanName, error: 'Quantity and prices must be non-negative.' });
+      continue;
+    }
+
+    const barcode = (raw.barcode || '').trim();
+    const sku = (raw.sku || '').trim();
+    const existing =
+      (barcode ? catalog.find((p) => String(p.barcode || '').trim() === barcode) : undefined) ||
+      (sku ? catalog.find((p) => String(p.sku || '').trim().toLowerCase() === sku.toLowerCase()) : undefined) ||
+      catalog.find((p) => String(p.name || '').trim().toLowerCase() === cleanName.toLowerCase());
+
+    if (existing) {
+      if (duplicateMode === 'skip') {
+        skippedCount += 1;
+        continue;
+      }
+      const prev = num(existing.available_stock);
+      const next = duplicateMode === 'replace_stock' ? qty : roundQty(prev + qty);
+      const updates: Record<string, unknown> = { available_stock: next };
+      if (raw.brand?.trim()) updates.brand = raw.brand.trim();
+      if (sku) updates.sku = sku;
+      if (barcode) updates.barcode = barcode;
+      if (raw.category?.trim()) updates.category = raw.category.trim();
+      if (raw.unit?.trim()) updates.unit = raw.unit.trim();
+      if (purchasePrice > 0) updates.purchase_price = purchasePrice;
+      if (sellingPrice > 0) updates.selling_price = sellingPrice;
+      if (raw.minStockLevel !== undefined && Number.isFinite(Number(raw.minStockLevel))) {
+        updates.min_stock_level = roundQty(Math.max(0, Number(raw.minStockLevel)));
+      }
+      let { error: updErr } = await admin.from('products').update(updates).eq('id', existing.id);
+      if (updErr && /column .* does not exist|schema cache/i.test(updErr.message)) {
+        delete updates.brand;
+        delete updates.sku;
+        delete updates.barcode;
+        ({ error: updErr } = await admin.from('products').update(updates).eq('id', existing.id));
+      }
+      if (updErr) {
+        errors.push({ rowIndex: idx + 1, name: cleanName, error: updErr.message });
+        continue;
+      }
+      existing.available_stock = next;
+      const delta = roundQty(next - prev);
+      if (delta !== 0) {
+        await admin.from('stock_movements').insert({
+          business_id: biz.id,
+          product_id: existing.id,
+          movement_type: delta > 0 ? 'purchase' : 'adjustment',
+          quantity_delta: delta,
+          balance_after: next,
+          note,
+          created_by: user.id,
+        });
+      }
+      updatedCount += 1;
+    } else {
+      const insertRow: Record<string, unknown> = {
+        business_id: biz.id,
+        name: cleanName,
+        brand: raw.brand?.trim() || '',
+        sku,
+        barcode,
+        aliases: [cleanName.toLowerCase()],
+        category: raw.category?.trim() || 'General Groceries',
+        unit: raw.unit?.trim() || 'pcs',
+        purchase_price: purchasePrice,
+        selling_price: sellingPrice,
+        opening_stock: qty,
+        available_stock: qty,
+        min_stock_level: roundQty(Math.max(0, Number(raw.minStockLevel ?? 5))),
+        description: raw.description?.trim() || '',
+        image_url: '',
+        show_in_storefront: raw.showInStorefront !== false,
+      };
+      let { data: created, error: insErr } = await admin.from('products').insert(insertRow).select('*').single();
+      if (insErr && /column .* does not exist|schema cache/i.test(insErr.message)) {
+        delete insertRow.brand;
+        delete insertRow.sku;
+        delete insertRow.barcode;
+        delete insertRow.description;
+        delete insertRow.image_url;
+        delete insertRow.show_in_storefront;
+        ({ data: created, error: insErr } = await admin.from('products').insert(insertRow).select('*').single());
+      }
+      if (insErr || !created) {
+        errors.push({ rowIndex: idx + 1, name: cleanName, error: insErr?.message || 'Insert failed' });
+        continue;
+      }
+      catalog.push(created);
+      await admin.from('stock_movements').insert({
+        business_id: biz.id,
+        product_id: created.id,
+        movement_type: 'purchase',
+        quantity_delta: qty,
+        balance_after: qty,
+        note,
+        created_by: user.id,
+      });
+      importedCount += 1;
+    }
+  }
+
+  await logAudit(biz.id, user.id, 'product', null, 'products.bulk_imported', null, {
+    importedCount,
+    updatedCount,
+    skippedCount,
+    errorCount: errors.length,
+  });
+
+  const snapshot = await fetchWorkspaceSnapshot(user, biz.id);
+  return {
+    result: { importedCount, updatedCount, skippedCount, errors },
+    snapshot,
+  };
+}
+
+export async function dbFindProductByBarcode(
+  user: User,
+  code: string,
+  requestedBusinessId?: string
+): Promise<ProductRecord | null> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const clean = code.trim();
+  if (!clean) return null;
+  const { data } = await admin.from('products').select('*').eq('business_id', biz.id);
+  const lower = clean.toLowerCase();
+  const hit = (data || []).find(
+    (p) => String(p.barcode || '').trim().toLowerCase() === lower || String(p.sku || '').trim().toLowerCase() === lower
+  );
+  if (!hit) return null;
+  return {
+    id: hit.id,
+    businessId: hit.business_id,
+    name: hit.name,
+    brand: hit.brand || '',
+    sku: hit.sku || '',
+    barcode: hit.barcode || '',
+    aliases: Array.isArray(hit.aliases) ? hit.aliases : [],
+    category: hit.category || 'General Groceries',
+    unit: hit.unit || 'pcs',
+    purchasePrice: num(hit.purchase_price),
+    sellingPrice: num(hit.selling_price),
+    openingStock: num(hit.opening_stock),
+    availableStock: num(hit.available_stock),
+    minStockLevel: num(hit.min_stock_level),
+    isActive: hit.is_active !== false,
+    description: hit.description || '',
+    imageUrl: hit.image_url || '',
+    showInStorefront: hit.show_in_storefront !== false,
+    updatedAt: hit.updated_at,
+  };
+}
+
+// AI Co-Pilot Persistent Conversations
+export async function dbListConversations(
+  user: User,
+  requestedBusinessId?: string
+): Promise<AiConversationRecord[]> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data: convs, error } = await admin
+    .from('ai_conversations')
+    .select('*')
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .order('updated_at', { ascending: false })
+    .limit(50);
+  if (error) {
+    if (/schema cache|does not exist/i.test(error.message)) return [];
+    throw new Error(error.message);
+  }
+  const { data: msgs } = await admin
+    .from('ai_messages')
+    .select('*')
+    .eq('business_id', biz.id)
+    .order('created_at', { ascending: true })
+    .limit(1000);
+  const msgMap = new Map<string, AiMessageRecord[]>();
+  for (const m of msgs || []) {
+    const arr = msgMap.get(m.conversation_id) || [];
+    arr.push({
+      id: m.id,
+      conversationId: m.conversation_id,
+      role: m.role,
+      content: m.content,
+      detectedLanguage: (m.detected_language || undefined) as LanguageCode | undefined,
+      languageMode: (m.language_mode || 'auto') as 'auto' | 'manual',
+      createdAt: m.created_at,
+    });
+    msgMap.set(m.conversation_id, arr);
+  }
+  return (convs || []).map((c) => ({
+    id: c.id,
+    businessId: c.business_id,
+    title: c.title || 'Co-Pilot Chat',
+    messages: msgMap.get(c.id) || [],
+    createdAt: c.created_at,
+    updatedAt: c.updated_at,
+  }));
+}
+
+export async function dbCreateConversation(
+  user: User,
+  title = 'New Co-Pilot Chat',
+  requestedBusinessId?: string
+): Promise<AiConversationRecord> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data, error } = await admin
+    .from('ai_conversations')
+    .insert({
+      business_id: biz.id,
+      user_id: user.id,
+      title: title.trim() || 'New Co-Pilot Chat',
+    })
+    .select('*')
+    .single();
+  if (error || !data) throw new Error(error?.message || 'Unable to create conversation.');
+  return {
+    id: data.id,
+    businessId: data.business_id,
+    title: data.title,
+    messages: [],
+    createdAt: data.created_at,
+    updatedAt: data.updated_at,
+  };
+}
+
+export async function dbAppendConversationTurn(
+  user: User,
+  conversationId: string | undefined,
+  userMessage: string,
+  assistantMessage: string,
+  detectedLanguage: LanguageCode,
+  languageMode: 'auto' | 'manual',
+  requestedBusinessId?: string
+): Promise<AiConversationRecord> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  let convId = conversationId;
+  let convRow: { id: string; title: string } | null = null;
+  if (convId) {
+    const { data } = await admin
+      .from('ai_conversations')
+      .select('id, title')
+      .eq('id', convId)
+      .eq('business_id', biz.id)
+      .eq('user_id', user.id)
+      .maybeSingle();
+    convRow = data;
+  }
+  if (!convRow) {
+    const { data: created, error } = await admin
+      .from('ai_conversations')
+      .insert({
+        business_id: biz.id,
+        user_id: user.id,
+        title: userMessage.trim().slice(0, 48) || 'Co-Pilot Chat',
+      })
+      .select('id, title')
+      .single();
+    if (error || !created) throw new Error(error?.message || 'Failed to save conversation.');
+    convRow = created;
+    convId = created.id;
+  } else if (convRow.title === 'New Co-Pilot Chat') {
+    await admin
+      .from('ai_conversations')
+      .update({ title: userMessage.trim().slice(0, 48) || 'Co-Pilot Chat' })
+      .eq('id', convRow.id);
+  }
+
+  const now = new Date();
+  await admin.from('ai_messages').insert([
+    {
+      conversation_id: convId,
+      business_id: biz.id,
+      role: 'user',
+      content: userMessage,
+      detected_language: detectedLanguage,
+      language_mode: languageMode,
+      created_at: now.toISOString(),
+    },
+    {
+      conversation_id: convId,
+      business_id: biz.id,
+      role: 'assistant',
+      content: assistantMessage,
+      detected_language: detectedLanguage,
+      language_mode: languageMode,
+      created_at: new Date(now.getTime() + 10).toISOString(),
+    },
+  ]);
+
+  await admin.from('ai_conversations').update({ updated_at: new Date().toISOString() }).eq('id', convId);
+  const all = await dbListConversations(user, biz.id);
+  return (
+    all.find((c) => c.id === convId) || {
+      id: convId!,
+      businessId: biz.id,
+      title: userMessage.slice(0, 48),
+      messages: [],
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    }
+  );
+}
+
+export async function dbRenameConversation(
+  user: User,
+  id: string,
+  title: string,
+  requestedBusinessId?: string
+): Promise<AiConversationRecord | null> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data, error } = await admin
+    .from('ai_conversations')
+    .update({ title: title.trim() || 'Co-Pilot Chat' })
+    .eq('id', id)
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .select('id')
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  const all = await dbListConversations(user, biz.id);
+  return all.find((c) => c.id === id) || null;
+}
+
+export async function dbDeleteConversation(
+  user: User,
+  id: string,
+  requestedBusinessId?: string
+): Promise<boolean> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data, error } = await admin
+    .from('ai_conversations')
+    .delete()
+    .eq('id', id)
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .select('id');
+  if (error) throw new Error(error.message);
+  return Boolean(data && data.length > 0);
+}
+
+export async function dbClearAllConversations(user: User, requestedBusinessId?: string) {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { error } = await admin
+    .from('ai_conversations')
+    .delete()
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id);
+  if (error) throw new Error(error.message);
+}
+
+// Public Storefront Orders (Supabase)
+export async function dbCreatePublicStorefrontOrder(
+  slug: string,
+  input: {
+    customerName: string;
+    customerPhone: string;
+    customerAddress?: string;
+    fulfillmentType: 'pickup' | 'delivery';
+    paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
+    notes?: string;
+    idempotencyKey?: string;
+    items: Array<{ productId: string; quantity: number }>;
+  }
+): Promise<StorefrontOrderRecord | null> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return null;
+
+  const { data: card } = await admin
+    .from('business_cards')
+    .select('*')
+    .eq('public_slug', slug)
+    .eq('is_published', true)
+    .maybeSingle();
+  if (!card) return null;
+
+  const bizId = card.business_id as string;
+  if (input.idempotencyKey) {
+    const { data: dup } = await admin
+      .from('storefront_orders')
+      .select('*')
+      .eq('business_id', bizId)
+      .eq('idempotency_key', input.idempotencyKey)
+      .maybeSingle();
+    if (dup) {
+      const { data: dupItems } = await admin.from('storefront_order_items').select('*').eq('order_id', dup.id);
+      return {
+        id: dup.id,
+        businessId: dup.business_id,
+        orderCode: dup.order_code,
+        customerName: dup.customer_name,
+        customerPhone: dup.customer_phone,
+        customerAddress: dup.customer_address || '',
+        fulfillmentType: dup.fulfillment_type,
+        paymentMethod: dup.payment_method,
+        notes: dup.notes || '',
+        status: dup.status,
+        totalAmount: num(dup.total_amount),
+        saleId: dup.sale_id || null,
+        items: (dupItems || []).map((oi) => ({
+          id: oi.id,
+          orderId: oi.order_id,
+          productId: oi.product_id,
+          productName: oi.product_name,
+          quantity: num(oi.quantity),
+          unit: oi.unit,
+          unitPrice: num(oi.unit_price),
+          lineTotal: num(oi.line_total),
+        })),
+        createdAt: dup.created_at,
+        updatedAt: dup.updated_at,
+      };
+    }
+  }
+
+  if (input.fulfillmentType === 'pickup' && card.allow_pickup === false) {
+    throw new Error('Store pickup is disabled for this shop.');
+  }
+  if (input.fulfillmentType === 'delivery' && card.allow_delivery === false) {
+    throw new Error('Home delivery is disabled for this shop.');
+  }
+  if (input.fulfillmentType === 'delivery' && !input.customerAddress?.trim()) {
+    throw new Error('Delivery address is required for home delivery.');
+  }
+
+  const { data: prods } = await admin.from('products').select('*').eq('business_id', bizId).eq('is_active', true);
+  const catalog = prods || [];
+
+  const prepared: Array<{
+    product: typeof catalog[number];
+    quantity: number;
+    unitPrice: number;
+    lineTotal: number;
+  }> = [];
+  let totalAmount = 0;
+
+  for (const item of input.items) {
+    const qty = roundQty(Number(item.quantity));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new Error('All cart quantities must be positive.');
+    }
+    const prod = catalog.find((p) => p.id === item.productId && p.show_in_storefront !== false);
+    if (!prod) {
+      throw new Error('One or more products are unavailable in this storefront.');
+    }
+    if (num(prod.available_stock) < qty) {
+      throw new Error(`Insufficient stock for ${prod.name}. Only ${num(prod.available_stock)} ${prod.unit} available.`);
+    }
+    const unitPrice = roundCurrency(num(prod.selling_price));
+    const lineTotal = roundCurrency(unitPrice * qty);
+    totalAmount = roundCurrency(totalAmount + lineTotal);
+    prepared.push({ product: prod, quantity: qty, unitPrice, lineTotal });
+  }
+
+  if (prepared.length === 0) {
+    throw new Error('Cart cannot be empty.');
+  }
+
+  const orderCode = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+  const { data: orderRow, error: orderErr } = await admin
+    .from('storefront_orders')
+    .insert({
+      business_id: bizId,
+      order_code: orderCode,
+      customer_name: input.customerName.trim(),
+      customer_phone: input.customerPhone.trim(),
+      customer_address: input.customerAddress?.trim() || '',
+      fulfillment_type: input.fulfillmentType,
+      payment_method: input.paymentMethod,
+      notes: input.notes?.trim() || '',
+      status: 'pending',
+      total_amount: totalAmount,
+      idempotency_key: input.idempotencyKey || null,
+    })
+    .select('*')
+    .single();
+  if (orderErr || !orderRow) throw new Error(orderErr?.message || 'Unable to place online order.');
+
+  const itemInserts = prepared.map((p) => ({
+    order_id: orderRow.id,
+    business_id: bizId,
+    product_id: p.product.id,
+    product_name: p.product.name,
+    quantity: p.quantity,
+    unit: p.product.unit || 'pcs',
+    unit_price: p.unitPrice,
+    line_total: p.lineTotal,
+  }));
+  const { data: insertedItems, error: itemsErr } = await admin
+    .from('storefront_order_items')
+    .insert(itemInserts)
+    .select('*');
+  if (itemsErr) {
+    await admin.from('storefront_orders').delete().eq('id', orderRow.id);
+    throw new Error(itemsErr.message);
+  }
+
+  for (const p of prepared) {
+    const next = Math.max(0, roundQty(num(p.product.available_stock) - p.quantity));
+    await admin.from('products').update({ available_stock: next }).eq('id', p.product.id);
+    await admin.from('stock_movements').insert({
+      business_id: bizId,
+      product_id: p.product.id,
+      movement_type: 'sale',
+      quantity_delta: -p.quantity,
+      balance_after: next,
+      reference_type: 'storefront_order',
+      reference_id: orderRow.id,
+      note: `Online Order ${orderCode} (${input.customerName.trim()})`,
+    });
+  }
+
+  await admin.from('business_reminders').insert({
+    business_id: bizId,
+    title: `New online order ${orderCode} (₹${totalAmount.toLocaleString('en-IN')}) from ${input.customerName.trim()}`,
+    category: 'General',
+    due_date: new Date().toISOString().slice(0, 10),
+    due_time: new Date().toISOString().slice(11, 16),
+    source: 'manual',
+  });
+
+  return {
+    id: orderRow.id,
+    businessId: orderRow.business_id,
+    orderCode: orderRow.order_code,
+    customerName: orderRow.customer_name,
+    customerPhone: orderRow.customer_phone,
+    customerAddress: orderRow.customer_address || '',
+    fulfillmentType: orderRow.fulfillment_type,
+    paymentMethod: orderRow.payment_method,
+    notes: orderRow.notes || '',
+    status: orderRow.status,
+    totalAmount: num(orderRow.total_amount),
+    saleId: orderRow.sale_id || null,
+    items: (insertedItems || []).map((oi) => ({
+      id: oi.id,
+      orderId: oi.order_id,
+      productId: oi.product_id,
+      productName: oi.product_name,
+      quantity: num(oi.quantity),
+      unit: oi.unit,
+      unitPrice: num(oi.unit_price),
+      lineTotal: num(oi.line_total),
+    })),
+    createdAt: orderRow.created_at,
+    updatedAt: orderRow.updated_at,
+  };
+}
+
+export async function dbFetchPublicStorefrontOrderStatus(slug: string, orderCode: string, phone: string) {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return null;
+  const cleanCode = orderCode.trim().toUpperCase();
+  const phoneDigits = phone.replace(/\D/g, '');
+  if (!cleanCode || phoneDigits.length < 4) return null;
+
+  const { data: card } = await admin
+    .from('business_cards')
+    .select('business_id, contact_number')
+    .eq('public_slug', slug)
+    .eq('is_published', true)
+    .maybeSingle();
+  if (!card) return null;
+
+  const { data: order } = await admin
+    .from('storefront_orders')
+    .select('*')
+    .eq('business_id', card.business_id)
+    .eq('order_code', cleanCode)
+    .maybeSingle();
+  if (!order) return null;
+
+  const storedDigits = String(order.customer_phone || '').replace(/\D/g, '');
+  const matched =
+    storedDigits === phoneDigits ||
+    (phoneDigits.length >= 4 && storedDigits.endsWith(phoneDigits.slice(-4)));
+  if (!matched) return null;
+
+  const [{ data: biz }, { data: items }] = await Promise.all([
+    admin.from('businesses').select('name, phone').eq('id', card.business_id).maybeSingle(),
+    admin.from('storefront_order_items').select('*').eq('order_id', order.id),
+  ]);
+
+  return {
+    orderCode: order.order_code,
+    status: order.status,
+    fulfillmentType: order.fulfillment_type,
+    paymentMethod: order.payment_method,
+    totalAmount: num(order.total_amount),
+    items: (items || []).map((i) => ({
+      productName: i.product_name,
+      quantity: num(i.quantity),
+      unit: i.unit,
+      unitPrice: num(i.unit_price),
+      lineTotal: num(i.line_total),
+    })),
+    createdAt: order.created_at,
+    updatedAt: order.updated_at,
+    shopName: biz?.name || 'VyapaarVoice Store',
+    shopPhone: card.contact_number || biz?.phone || '',
+  };
+}
+
+export async function dbUpdateOrderStatus(
+  user: User,
+  orderId: string,
+  status: StorefrontOrderStatus,
+  requestedBusinessId?: string
+) {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data: order } = await admin
+    .from('storefront_orders')
+    .select('*')
+    .eq('id', orderId)
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  if (!order) return null;
+  if (order.status === status) return fetchWorkspaceSnapshot(user, biz.id);
+  if (order.status === 'cancelled' || order.status === 'rejected' || order.status === 'completed') {
+    throw new Error(`Order ${order.order_code} is already finalized (${order.status}).`);
+  }
+
+  const { data: orderItems } = await admin.from('storefront_order_items').select('*').eq('order_id', order.id);
+  let linkedSaleId: string | null = order.sale_id || null;
+
+  if (status === 'rejected' || status === 'cancelled') {
+    for (const oi of orderItems || []) {
+      if (oi.product_id) {
+        const { data: prod } = await admin
+          .from('products')
+          .select('available_stock')
+          .eq('id', oi.product_id)
+          .maybeSingle();
+        if (prod) {
+          const next = roundQty(num(prod.available_stock) + num(oi.quantity));
+          await admin.from('products').update({ available_stock: next }).eq('id', oi.product_id);
+          await admin.from('stock_movements').insert({
+            business_id: biz.id,
+            product_id: oi.product_id,
+            movement_type: 'adjustment',
+            quantity_delta: num(oi.quantity),
+            balance_after: next,
+            reference_type: 'storefront_order_restored',
+            reference_id: order.id,
+            note: `Restored stock from ${status} order ${order.order_code}`,
+            created_by: user.id,
+          });
+        }
+      }
+    }
+  } else if (status === 'completed' && !order.sale_id) {
+    const customerId = await dbFindOrCreateCustomer(biz.id, order.customer_name, order.customer_phone || '');
+    const invoiceNumber = `VV-ORD-${String(order.order_code).replace(/^ORD-/, '')}`;
+    const total = num(order.total_amount);
+    const { data: saleRow, error: saleErr } = await admin
+      .from('sales')
+      .insert({
+        business_id: biz.id,
+        customer_id: customerId,
+        invoice_number: invoiceNumber,
+        sale_date: new Date().toISOString().slice(0, 10),
+        gross_amount: total,
+        discount_amount: 0,
+        tax_amount: 0,
+        net_amount: total,
+        paid_amount: total,
+        payment_mode: 'Cash',
+        status: 'completed',
+        source: 'manual',
+        notes: `Online Storefront Order ${order.order_code}`,
+        created_by: user.id,
+      })
+      .select('*')
+      .single();
+    if (saleErr || !saleRow) throw new Error(saleErr?.message || 'Unable to record order sale.');
+    linkedSaleId = saleRow.id;
+
+    const { data: prodRows } = await admin.from('products').select('id, purchase_price').eq('business_id', biz.id);
+    const costMap = new Map((prodRows || []).map((p) => [p.id as string, num(p.purchase_price)]));
+    await admin.from('sale_items').insert(
+      (orderItems || []).map((oi) => ({
+        business_id: biz.id,
+        sale_id: saleRow.id,
+        product_id: oi.product_id,
+        product_name: oi.product_name,
+        quantity: num(oi.quantity),
+        returned_quantity: 0,
+        unit: oi.unit || 'pcs',
+        unit_price: num(oi.unit_price),
+        cost_price_snapshot: oi.product_id ? costMap.get(oi.product_id) || 0 : 0,
+        discount_amount: 0,
+        line_total: num(oi.line_total),
+      }))
+    );
+    await admin.from('payments').insert({
+      business_id: biz.id,
+      customer_id: customerId,
+      sale_id: saleRow.id,
+      payment_direction: 'incoming',
+      amount: total,
+      payment_mode: 'Cash',
+      payment_date: new Date().toISOString().slice(0, 10),
+      reference_number: order.order_code,
+      note: `Settlement for Online Order ${order.order_code}`,
+      source: 'manual',
+      created_by: user.id,
+    });
+  }
+
+  await admin
+    .from('storefront_orders')
+    .update({ status, sale_id: linkedSaleId })
+    .eq('id', order.id)
+    .eq('business_id', biz.id);
+
+  await logAudit(biz.id, user.id, 'storefront_order', order.id, `order.${status}`, null, {
+    orderCode: order.order_code,
+    status,
+  });
+  return fetchWorkspaceSnapshot(user, biz.id);
+}
+
+// Web Push Subscriptions (Supabase)
+export async function dbSavePushSubscription(
+  user: User,
+  sub: { endpoint: string; p256dh: string; auth: string; userAgent?: string },
+  requestedBusinessId?: string
+) {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { error } = await admin.from('push_subscriptions').upsert(
+    {
+      business_id: biz.id,
+      user_id: user.id,
+      endpoint: sub.endpoint,
+      p256dh: sub.p256dh,
+      auth: sub.auth,
+      user_agent: (sub.userAgent || '').slice(0, 250),
+    },
+    { onConflict: 'endpoint' }
+  );
+  if (error && !/schema cache|does not exist/i.test(error.message)) {
+    throw new Error(error.message);
+  }
+  return biz.id;
+}
+
+export async function dbRemovePushSubscription(endpoint: string) {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return;
+  await admin.from('push_subscriptions').delete().eq('endpoint', endpoint);
+}
+
+export async function dbListPushSubscriptionsForBusiness(businessId: string) {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return [];
+  const { data, error } = await admin
+    .from('push_subscriptions')
+    .select('endpoint, p256dh, auth')
+    .eq('business_id', businessId);
+  if (error || !data) return [];
+  return data;
+}
+
+export async function dbListDuePushJobs() {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return [];
+  const { data: subs, error } = await admin
+    .from('push_subscriptions')
+    .select('business_id, endpoint, p256dh, auth');
+  if (error || !subs || subs.length === 0) return [];
+
+  const subsByBiz = new Map<string, Array<{ endpoint: string; p256dh: string; auth: string }>>();
+  for (const s of subs) {
+    const arr = subsByBiz.get(s.business_id) || [];
+    arr.push({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth });
+    subsByBiz.set(s.business_id, arr);
+  }
+  const bizIds = [...subsByBiz.keys()];
+  const [{ data: bizRows }, { data: remRows }] = await Promise.all([
+    admin.from('businesses').select('id, name').in('id', bizIds),
+    admin.from('business_reminders').select('*').in('business_id', bizIds).eq('is_completed', false),
+  ]);
+  const nameMap = new Map((bizRows || []).map((b) => [b.id as string, b.name as string]));
+  const remMap = new Map<string, BusinessReminderRecord[]>();
+  for (const r of remRows || []) {
+    const arr = remMap.get(r.business_id) || [];
+    arr.push({
+      id: r.id,
+      businessId: r.business_id,
+      title: r.title,
+      category: r.category,
+      dueDate: r.due_date,
+      dueTime: r.due_time || undefined,
+      customerId: r.customer_id,
+      isCompleted: Boolean(r.is_completed),
+      source: r.source,
+      createdAt: r.created_at,
+    });
+    remMap.set(r.business_id, arr);
+  }
+
+  return bizIds.map((businessId) => ({
+    businessId,
+    businessName: nameMap.get(businessId) || 'VyapaarVoice',
+    reminders: remMap.get(businessId) || [],
+    subscriptions: subsByBiz.get(businessId) || [],
+    onExpired: async (endpoint: string) => {
+      await dbRemovePushSubscription(endpoint);
+    },
+  }));
 }

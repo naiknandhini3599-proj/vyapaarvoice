@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AccountingIssue,
+  AiConversationRecord,
+  AiMessageRecord,
+  BulkImportResult,
+  BulkProductImportRow,
   BusinessCardRecord,
   BusinessProfile,
   BusinessReminderRecord,
@@ -11,6 +15,7 @@ import type {
   ExpenseRecord,
   FeedbackRequestRecord,
   IssueReportRecord,
+  LanguageCode,
   PaymentMode,
   PaymentRecord,
   ProductRecord,
@@ -18,6 +23,9 @@ import type {
   SaleRecord,
   SalesReturnRecord,
   StockMovementRecord,
+  StorefrontOrderItemRecord,
+  StorefrontOrderRecord,
+  StorefrontOrderStatus,
   SupportTicketItem,
   AuditLogRecord,
 } from '../shared/types.ts';
@@ -65,6 +73,8 @@ interface DemoRawState {
   stockMovements: StockMovementRecord[];
   reminders: BusinessReminderRecord[];
   businessCard: BusinessCardRecord;
+  orders?: StorefrontOrderRecord[];
+  conversations?: AiConversationRecord[];
   feedbackRequests: FeedbackRequestRecord[];
   issueReports: IssueReportRecord[];
   auditLogs: AuditLogRecord[];
@@ -649,7 +659,11 @@ const demoState: DemoRawState = {
     categories: ['Grains & Staples', 'Oils & Ghee', 'Dairy & Beverages', 'Home Delivery'],
     isPublished: true,
     publicSlug: 'sharma-kirana-pune',
+    allowPickup: true,
+    allowDelivery: true,
   },
+  orders: [],
+  conversations: [],
   feedbackRequests: [],
   issueReports: [],
   auditLogs: [
@@ -695,6 +709,8 @@ function hydrateDemoStateFromDisk() {
     if (Array.isArray(parsed.stockMovements)) demoState.stockMovements = parsed.stockMovements;
     if (Array.isArray(parsed.reminders)) demoState.reminders = parsed.reminders;
     if (parsed.businessCard) demoState.businessCard = parsed.businessCard;
+    if (Array.isArray(parsed.orders)) demoState.orders = parsed.orders;
+    if (Array.isArray(parsed.conversations)) demoState.conversations = parsed.conversations;
     if (Array.isArray(parsed.feedbackRequests)) demoState.feedbackRequests = parsed.feedbackRequests;
     if (Array.isArray(parsed.issueReports)) demoState.issueReports = parsed.issueReports;
     if (Array.isArray(parsed.auditLogs)) demoState.auditLogs = parsed.auditLogs;
@@ -742,6 +758,8 @@ export function restoreDemoUndoSnapshot(token: string): boolean {
   demoState.stockMovements = snap.stockMovements;
   demoState.reminders = snap.reminders;
   demoState.businessCard = snap.businessCard;
+  demoState.orders = snap.orders || [];
+  demoState.conversations = snap.conversations || [];
   demoState.feedbackRequests = snap.feedbackRequests;
   demoState.issueReports = snap.issueReports;
   demoState.auditLogs = snap.auditLogs;
@@ -826,6 +844,8 @@ function buildSnapshotFromRaw(mode: 'supabase' | 'demo', raw: DemoRawState): Bus
     stockMovements: raw.stockMovements,
     reminders: raw.reminders,
     businessCard: raw.businessCard,
+    orders: raw.orders || [],
+    conversations: raw.conversations || [],
     feedbackRequests: raw.feedbackRequests,
     issueReports: raw.issueReports,
     auditLogs: raw.auditLogs,
@@ -867,12 +887,17 @@ export function getDemoPublicStorefront(slug: string) {
       logoUrl: demoState.business.logoUrl || '',
       slug: demoState.business.slug,
     },
-    card: demoState.businessCard,
+    card: {
+      ...demoState.businessCard,
+      allowPickup: demoState.businessCard.allowPickup !== false,
+      allowDelivery: demoState.businessCard.allowDelivery !== false,
+    },
     products: demoState.products
       .filter((p) => p.isActive && p.showInStorefront !== false)
       .map((p) => ({
         id: p.id,
         name: p.name,
+        brand: p.brand || '',
         description: p.description || '',
         imageUrl: p.imageUrl || '',
         category: p.category,
@@ -1565,6 +1590,9 @@ export function demoRecordPayment(input: {
 export function demoUpsertProduct(input: {
   id?: string;
   name: string;
+  brand?: string;
+  sku?: string;
+  barcode?: string;
   category?: string;
   unit?: string;
   purchasePrice?: number;
@@ -1584,7 +1612,14 @@ export function demoUpsertProduct(input: {
       throw new Error('Product not found.');
     }
   } else {
-    existing = demoFindProduct(input.name);
+    existing =
+      (input.barcode?.trim()
+        ? demoState.products.find((p) => (p.barcode || '').trim() === input.barcode?.trim())
+        : undefined) ||
+      (input.sku?.trim()
+        ? demoState.products.find((p) => (p.sku || '').trim().toLowerCase() === input.sku?.trim().toLowerCase())
+        : undefined) ||
+      demoFindProduct(input.name);
   }
 
   if (existing) {
@@ -1603,6 +1638,9 @@ export function demoUpsertProduct(input: {
         existing.aliases = [...existing.aliases, cleanName.toLowerCase()];
       }
     }
+    if (input.brand !== undefined) existing.brand = input.brand.trim();
+    if (input.sku !== undefined) existing.sku = input.sku.trim();
+    if (input.barcode !== undefined) existing.barcode = input.barcode.trim();
     if (input.category?.trim()) existing.category = input.category.trim();
     if (input.unit?.trim()) existing.unit = input.unit.trim();
     if (input.purchasePrice !== undefined) existing.purchasePrice = roundCurrency(input.purchasePrice);
@@ -1636,6 +1674,9 @@ export function demoUpsertProduct(input: {
     id: makeId('prod'),
     businessId: DEMO_BIZ_ID,
     name: input.name.trim(),
+    brand: input.brand?.trim() || '',
+    sku: input.sku?.trim() || '',
+    barcode: input.barcode?.trim() || '',
     aliases: [input.name.trim().toLowerCase()],
     category: input.category?.trim() || 'General Groceries',
     unit: input.unit?.trim() || 'pcs',
@@ -1939,4 +1980,526 @@ export function demoUpdateSupportTicket(
   if (patch.internalNote !== undefined) iss.internalNote = patch.internalNote;
   persistDemoStateToDisk();
   return demoListAllSupportTickets().find((t) => t.kind === 'issue' && t.id === id) || null;
+}
+
+export function demoUpdateReminder(
+  id: string,
+  patch: {
+    title?: string;
+    category?: 'Payment' | 'Supplier' | 'Stock' | 'General';
+    dueDate?: string;
+    dueTime?: string;
+    isCompleted?: boolean;
+  }
+) {
+  const rem = demoState.reminders.find((r) => r.id === id);
+  if (!rem) return null;
+  if (patch.title !== undefined && patch.title.trim()) rem.title = patch.title.trim();
+  if (patch.category) rem.category = patch.category;
+  if (patch.dueDate) rem.dueDate = patch.dueDate;
+  if (patch.dueTime !== undefined) rem.dueTime = patch.dueTime || undefined;
+  if (typeof patch.isCompleted === 'boolean') rem.isCompleted = patch.isCompleted;
+  persistDemoStateToDisk();
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoBulkImportProducts(
+  rows: BulkProductImportRow[],
+  duplicateMode: 'add_stock' | 'replace_stock' | 'skip' = 'add_stock',
+  note = 'Bulk inventory import'
+): { result: BulkImportResult; snapshot: BusinessWorkspaceSnapshot } {
+  const errors: BulkImportResult['errors'] = [];
+  let importedCount = 0;
+  let updatedCount = 0;
+  let skippedCount = 0;
+  const now = new Date().toISOString();
+
+  rows.forEach((raw, idx) => {
+    const cleanName = (raw.name || '').trim();
+    const qty = roundQty(Number(raw.quantity ?? 0));
+    const purchasePrice = roundCurrency(Number(raw.purchasePrice ?? 0));
+    const sellingPrice = roundCurrency(Number(raw.sellingPrice ?? 0));
+    if (!cleanName) {
+      errors.push({ rowIndex: idx + 1, name: '(empty)', error: 'Product name is required.' });
+      return;
+    }
+    if (!Number.isFinite(qty) || qty < 0) {
+      errors.push({ rowIndex: idx + 1, name: cleanName, error: 'Quantity cannot be negative.' });
+      return;
+    }
+    if (purchasePrice < 0 || sellingPrice < 0) {
+      errors.push({ rowIndex: idx + 1, name: cleanName, error: 'Prices cannot be negative.' });
+      return;
+    }
+
+    const barcode = (raw.barcode || '').trim();
+    const sku = (raw.sku || '').trim();
+    const existing =
+      (barcode ? demoState.products.find((p) => (p.barcode || '').trim() === barcode) : undefined) ||
+      (sku ? demoState.products.find((p) => (p.sku || '').trim().toLowerCase() === sku.toLowerCase()) : undefined) ||
+      demoState.products.find((p) => p.name.trim().toLowerCase() === cleanName.toLowerCase());
+
+    if (existing) {
+      if (duplicateMode === 'skip') {
+        skippedCount += 1;
+        return;
+      }
+      const prev = existing.availableStock;
+      const next = duplicateMode === 'replace_stock' ? qty : roundQty(prev + qty);
+      existing.availableStock = next;
+      if (raw.brand?.trim()) existing.brand = raw.brand.trim();
+      if (sku) existing.sku = sku;
+      if (barcode) existing.barcode = barcode;
+      if (raw.category?.trim()) existing.category = raw.category.trim();
+      if (raw.unit?.trim()) existing.unit = raw.unit.trim();
+      if (purchasePrice > 0) existing.purchasePrice = purchasePrice;
+      if (sellingPrice > 0) existing.sellingPrice = sellingPrice;
+      if (raw.minStockLevel !== undefined && Number.isFinite(Number(raw.minStockLevel))) {
+        existing.minStockLevel = roundQty(Math.max(0, Number(raw.minStockLevel)));
+      }
+      existing.updatedAt = now;
+      const delta = roundQty(next - prev);
+      if (delta !== 0) {
+        demoState.stockMovements.unshift({
+          id: makeId('sm'),
+          businessId: DEMO_BIZ_ID,
+          productId: existing.id,
+          productName: existing.name,
+          movementType: delta > 0 ? 'purchase' : 'adjustment',
+          quantityDelta: delta,
+          balanceAfter: next,
+          note,
+          createdAt: now,
+        });
+      }
+      updatedCount += 1;
+      return;
+    }
+
+    const created: ProductRecord = {
+      id: makeId('prod'),
+      businessId: DEMO_BIZ_ID,
+      name: cleanName,
+      brand: raw.brand?.trim() || '',
+      sku,
+      barcode,
+      aliases: [cleanName.toLowerCase()],
+      category: raw.category?.trim() || 'General Groceries',
+      unit: raw.unit?.trim() || 'pcs',
+      purchasePrice,
+      sellingPrice,
+      openingStock: qty,
+      availableStock: qty,
+      minStockLevel: roundQty(Math.max(0, Number(raw.minStockLevel ?? 5))),
+      isActive: true,
+      description: raw.description?.trim() || '',
+      imageUrl: '',
+      showInStorefront: raw.showInStorefront !== false,
+      updatedAt: now,
+    };
+    demoState.products.unshift(created);
+    demoState.stockMovements.unshift({
+      id: makeId('sm'),
+      businessId: DEMO_BIZ_ID,
+      productId: created.id,
+      productName: created.name,
+      movementType: 'purchase',
+      quantityDelta: qty,
+      balanceAfter: qty,
+      note,
+      createdAt: now,
+    });
+    importedCount += 1;
+  });
+
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: 'product',
+    entityId: null,
+    action: 'products.bulk_imported',
+    afterData: { importedCount, updatedCount, skippedCount, errorCount: errors.length },
+    createdAt: now,
+  });
+
+  persistDemoStateToDisk();
+  return {
+    result: { importedCount, updatedCount, skippedCount, errors },
+    snapshot: getDemoWorkspaceSnapshot(),
+  };
+}
+
+export function demoFindProductByBarcode(code: string): ProductRecord | undefined {
+  const clean = code.trim().toLowerCase();
+  if (!clean) return undefined;
+  return demoState.products.find(
+    (p) => (p.barcode || '').trim().toLowerCase() === clean || (p.sku || '').trim().toLowerCase() === clean
+  );
+}
+
+// AI Co-Pilot Conversation History
+export function demoListConversations(): AiConversationRecord[] {
+  if (!demoState.conversations) demoState.conversations = [];
+  return [...demoState.conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export function demoCreateConversation(title = 'New Co-Pilot Chat'): AiConversationRecord {
+  if (!demoState.conversations) demoState.conversations = [];
+  const now = new Date().toISOString();
+  const conv: AiConversationRecord = {
+    id: makeId('conv'),
+    businessId: DEMO_BIZ_ID,
+    title: title.trim() || 'New Co-Pilot Chat',
+    messages: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  demoState.conversations.unshift(conv);
+  persistDemoStateToDisk();
+  return conv;
+}
+
+export function demoAppendConversationTurn(
+  conversationId: string,
+  userMessage: string,
+  assistantMessage: string,
+  detectedLanguage: LanguageCode,
+  languageMode: 'auto' | 'manual'
+): AiConversationRecord {
+  if (!demoState.conversations) demoState.conversations = [];
+  let conv = demoState.conversations.find((c) => c.id === conversationId);
+  const now = new Date().toISOString();
+  if (!conv) {
+    conv = {
+      id: conversationId || makeId('conv'),
+      businessId: DEMO_BIZ_ID,
+      title: userMessage.trim().slice(0, 48) || 'Co-Pilot Chat',
+      messages: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    demoState.conversations.unshift(conv);
+  } else if (conv.messages.length === 0 && conv.title === 'New Co-Pilot Chat') {
+    conv.title = userMessage.trim().slice(0, 48) || 'Co-Pilot Chat';
+  }
+  const uMsg: AiMessageRecord = {
+    id: makeId('msg'),
+    conversationId: conv.id,
+    role: 'user',
+    content: userMessage,
+    detectedLanguage,
+    languageMode,
+    createdAt: now,
+  };
+  const aMsg: AiMessageRecord = {
+    id: makeId('msg'),
+    conversationId: conv.id,
+    role: 'assistant',
+    content: assistantMessage,
+    detectedLanguage,
+    languageMode,
+    createdAt: new Date(Date.now() + 1).toISOString(),
+  };
+  conv.messages.push(uMsg, aMsg);
+  conv.updatedAt = aMsg.createdAt;
+  persistDemoStateToDisk();
+  return conv;
+}
+
+export function demoRenameConversation(id: string, title: string): AiConversationRecord | null {
+  if (!demoState.conversations) return null;
+  const conv = demoState.conversations.find((c) => c.id === id);
+  if (!conv) return null;
+  conv.title = title.trim() || conv.title;
+  conv.updatedAt = new Date().toISOString();
+  persistDemoStateToDisk();
+  return conv;
+}
+
+export function demoDeleteConversation(id: string): boolean {
+  if (!demoState.conversations) return false;
+  const idx = demoState.conversations.findIndex((c) => c.id === id);
+  if (idx === -1) return false;
+  demoState.conversations.splice(idx, 1);
+  persistDemoStateToDisk();
+  return true;
+}
+
+export function demoClearAllConversations() {
+  demoState.conversations = [];
+  persistDemoStateToDisk();
+}
+
+// Public Storefront Orders (Demo Mode)
+export function demoCreatePublicStorefrontOrder(
+  slug: string,
+  input: {
+    customerName: string;
+    customerPhone: string;
+    customerAddress?: string;
+    fulfillmentType: 'pickup' | 'delivery';
+    paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
+    notes?: string;
+    idempotencyKey?: string;
+    items: Array<{ productId: string; quantity: number }>;
+  }
+): StorefrontOrderRecord | null {
+  if (!demoState.businessCard.isPublished) return null;
+  if (demoState.businessCard.publicSlug !== slug && demoState.business.slug !== slug) return null;
+  if (!demoState.orders) demoState.orders = [];
+
+  if (input.idempotencyKey) {
+    const dup = demoState.orders.find((o) => o.notes?.includes(`[idemp:${input.idempotencyKey}]`));
+    if (dup) return dup;
+  }
+
+  if (input.fulfillmentType === 'pickup' && demoState.businessCard.allowPickup === false) {
+    throw new Error('Store pickup is currently disabled for this shop.');
+  }
+  if (input.fulfillmentType === 'delivery' && demoState.businessCard.allowDelivery === false) {
+    throw new Error('Home delivery is currently disabled for this shop.');
+  }
+  if (input.fulfillmentType === 'delivery' && !input.customerAddress?.trim()) {
+    throw new Error('Delivery address is required for home delivery orders.');
+  }
+
+  const orderId = makeId('ord');
+  const orderCode = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+  const now = new Date().toISOString();
+  const orderItems: StorefrontOrderItemRecord[] = [];
+  let totalAmount = 0;
+
+  for (const item of input.items) {
+    const qty = roundQty(Number(item.quantity));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new Error('All cart item quantities must be positive.');
+    }
+    const prod = demoState.products.find((p) => p.id === item.productId && p.isActive && p.showInStorefront !== false);
+    if (!prod) {
+      throw new Error('One or more items in your cart are no longer available in this storefront.');
+    }
+    if (prod.availableStock < qty) {
+      throw new Error(`Insufficient stock for ${prod.name}. Only ${prod.availableStock} ${prod.unit} available.`);
+    }
+    const lineTotal = roundCurrency(prod.sellingPrice * qty);
+    totalAmount = roundCurrency(totalAmount + lineTotal);
+    orderItems.push({
+      id: makeId('oi'),
+      orderId,
+      productId: prod.id,
+      productName: prod.name,
+      quantity: qty,
+      unit: prod.unit,
+      unitPrice: prod.sellingPrice,
+      lineTotal,
+    });
+  }
+
+  if (orderItems.length === 0) {
+    throw new Error('Your cart is empty.');
+  }
+
+  // Reserve stock atomically after validation passes
+  for (const oi of orderItems) {
+    const prod = demoState.products.find((p) => p.id === oi.productId);
+    if (prod) {
+      const next = Math.max(0, roundQty(prod.availableStock - oi.quantity));
+      prod.availableStock = next;
+      prod.updatedAt = now;
+      demoState.stockMovements.unshift({
+        id: makeId('sm'),
+        businessId: DEMO_BIZ_ID,
+        productId: prod.id,
+        productName: prod.name,
+        movementType: 'sale',
+        quantityDelta: -oi.quantity,
+        balanceAfter: next,
+        referenceType: 'storefront_order',
+        referenceId: orderId,
+        note: `Online Order ${orderCode} (${input.customerName.trim()})`,
+        createdAt: now,
+      });
+    }
+  }
+
+  const order: StorefrontOrderRecord = {
+    id: orderId,
+    businessId: DEMO_BIZ_ID,
+    orderCode,
+    customerName: input.customerName.trim(),
+    customerPhone: input.customerPhone.trim(),
+    customerAddress: input.customerAddress?.trim() || '',
+    fulfillmentType: input.fulfillmentType,
+    paymentMethod: input.paymentMethod,
+    notes: input.notes?.trim() || '',
+    status: 'pending',
+    totalAmount,
+    saleId: null,
+    items: orderItems,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  demoState.orders.unshift(order);
+  demoState.reminders.unshift({
+    id: makeId('rem'),
+    businessId: DEMO_BIZ_ID,
+    title: `New online order ${orderCode} (₹${totalAmount.toLocaleString('en-IN')}) from ${order.customerName}`,
+    category: 'General',
+    dueDate: now.slice(0, 10),
+    dueTime: now.slice(11, 16),
+    isCompleted: false,
+    source: 'manual',
+    createdAt: now,
+  });
+
+  persistDemoStateToDisk();
+  return order;
+}
+
+export function demoFetchPublicStorefrontOrderStatus(slug: string, orderCode: string, phone: string) {
+  if (!demoState.businessCard.isPublished) return null;
+  if (demoState.businessCard.publicSlug !== slug && demoState.business.slug !== slug) return null;
+  const cleanCode = orderCode.trim().toUpperCase();
+  const phoneDigits = phone.replace(/\D/g, '');
+  if (!cleanCode || phoneDigits.length < 4) return null;
+
+  const order = (demoState.orders || []).find((o) => {
+    if (o.orderCode.toUpperCase() !== cleanCode) return false;
+    const storedDigits = o.customerPhone.replace(/\D/g, '');
+    return (
+      storedDigits === phoneDigits ||
+      (phoneDigits.length >= 4 && storedDigits.endsWith(phoneDigits.slice(-4)))
+    );
+  });
+  if (!order) return null;
+
+  return {
+    orderCode: order.orderCode,
+    status: order.status,
+    fulfillmentType: order.fulfillmentType,
+    paymentMethod: order.paymentMethod,
+    totalAmount: order.totalAmount,
+    items: order.items.map((i) => ({
+      productName: i.productName,
+      quantity: i.quantity,
+      unit: i.unit,
+      unitPrice: i.unitPrice,
+      lineTotal: i.lineTotal,
+    })),
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+    shopName: demoState.business.name,
+    shopPhone: demoState.businessCard.contactNumber || demoState.business.phone,
+  };
+}
+
+export function demoUpdateOrderStatus(orderId: string, status: StorefrontOrderStatus): BusinessWorkspaceSnapshot | null {
+  if (!demoState.orders) demoState.orders = [];
+  const order = demoState.orders.find((o) => o.id === orderId);
+  if (!order) return null;
+  if (order.status === status) return getDemoWorkspaceSnapshot();
+  if (order.status === 'cancelled' || order.status === 'rejected' || order.status === 'completed') {
+    throw new Error(`Order ${order.orderCode} is already finalized (${order.status}).`);
+  }
+
+  const now = new Date().toISOString();
+  order.status = status;
+  order.updatedAt = now;
+
+  if (status === 'rejected' || status === 'cancelled') {
+    for (const oi of order.items) {
+      if (oi.productId) {
+        const prod = demoState.products.find((p) => p.id === oi.productId);
+        if (prod) {
+          prod.availableStock = roundQty(prod.availableStock + oi.quantity);
+          prod.updatedAt = now;
+          demoState.stockMovements.unshift({
+            id: makeId('sm'),
+            businessId: DEMO_BIZ_ID,
+            productId: prod.id,
+            productName: prod.name,
+            movementType: 'adjustment',
+            quantityDelta: oi.quantity,
+            balanceAfter: prod.availableStock,
+            referenceType: 'storefront_order_restored',
+            referenceId: order.id,
+            note: `Restored stock from ${status} order ${order.orderCode}`,
+            createdAt: now,
+          });
+        }
+      }
+    }
+  } else if (status === 'completed' && !order.saleId) {
+    // Convert completed storefront order to a verified Sale & Cash/Counter Payment WITHOUT double-deducting stock
+    const cust = demoFindOrCreateCustomer(order.customerName, order.customerPhone);
+    const saleId = makeId('sale');
+    const invoiceNumber = `VV-ORD-${order.orderCode.replace(/^ORD-/, '')}`;
+    const saleItems: SaleItemRecord[] = order.items.map((oi) => {
+      const prod = demoState.products.find((p) => p.id === oi.productId);
+      return {
+        id: makeId('si'),
+        saleId,
+        productId: oi.productId || null,
+        productName: oi.productName,
+        quantity: oi.quantity,
+        returnedQuantity: 0,
+        unit: oi.unit,
+        unitPrice: oi.unitPrice,
+        costPriceSnapshot: prod?.purchasePrice || 0,
+        discountAmount: 0,
+        lineTotal: oi.lineTotal,
+      };
+    });
+    const sale: SaleRecord = {
+      id: saleId,
+      businessId: DEMO_BIZ_ID,
+      customerId: cust.id,
+      customerName: cust.name,
+      invoiceNumber,
+      saleDate: now.slice(0, 10),
+      grossAmount: order.totalAmount,
+      discountAmount: 0,
+      taxAmount: 0,
+      netAmount: order.totalAmount,
+      paidAmount: order.totalAmount,
+      paymentMode: 'Cash',
+      status: 'completed',
+      source: 'manual',
+      notes: `Online Storefront Order ${order.orderCode} (${order.paymentMethod.replace(/_/g, ' ')})`,
+      items: saleItems,
+      createdAt: now,
+    };
+    demoState.sales.unshift(sale);
+    demoState.payments.unshift({
+      id: makeId('pay'),
+      businessId: DEMO_BIZ_ID,
+      customerId: cust.id,
+      customerName: cust.name,
+      saleId,
+      invoiceNumber,
+      paymentDirection: 'incoming',
+      amount: order.totalAmount,
+      paymentMode: 'Cash',
+      paymentDate: now.slice(0, 10),
+      referenceNumber: order.orderCode,
+      note: `Settlement for Online Order ${order.orderCode}`,
+      source: 'manual',
+      createdAt: now,
+    });
+    order.saleId = saleId;
+  }
+
+  demoState.auditLogs.unshift({
+    id: makeId('aud'),
+    businessId: DEMO_BIZ_ID,
+    entityType: 'storefront_order',
+    entityId: order.id,
+    action: `order.${status}`,
+    afterData: { orderCode: order.orderCode, status },
+    createdAt: now,
+  });
+
+  persistDemoStateToDisk();
+  return getDemoWorkspaceSnapshot();
 }

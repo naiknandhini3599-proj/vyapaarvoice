@@ -1,6 +1,7 @@
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { VitePWA } from "vite-plugin-pwa";
 
 function preventApiHtmlFallback(): Plugin {
   return {
@@ -26,11 +27,84 @@ function preventApiHtmlFallback(): Plugin {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), tailwindcss(), preventApiHtmlFallback()],
-  server: {
-    host: "0.0.0.0",
-    port: 3000,
-    allowedHosts: true,
-  },
+function normalizeBasePath(raw?: string): string {
+  const trimmed = (raw || "/").trim();
+  if (!trimmed || trimmed === "/") return "/";
+  const withLead = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return withLead.endsWith("/") ? withLead : `${withLead}/`;
+}
+
+const appBase = normalizeBasePath(process.env.VITE_BASE_PATH || process.env.BASE_PATH);
+const enableDevPwa = process.env.VITE_PWA_DEV === "true";
+
+export default defineConfig(({ command }) => {
+  const isBuild = command === "build";
+  return {
+    base: appBase,
+    define: {
+      __VV_IS_PROD_BUILD__: JSON.stringify(isBuild),
+    },
+    plugins: [
+      react(),
+      tailwindcss(),
+      preventApiHtmlFallback(),
+      VitePWA({
+        mode: isBuild ? "production" : "development",
+        base: appBase,
+        scope: appBase,
+        strategies: "injectManifest",
+        srcDir: "src",
+        filename: "sw.ts",
+        registerType: "autoUpdate",
+        injectRegister: false,
+        includeAssets: ["apple-touch-icon.png", "pwa-192x192.png", "pwa-512x512.png", "pwa-maskable-512x512.png"],
+        manifest: {
+          id: appBase,
+          name: "VyapaarVoice — Voice Business Co-Pilot",
+          short_name: "VyapaarVoice",
+          description:
+            "Multilingual voice-first ledger, udhaar, inventory, GST billing, and storefront platform for Indian businesses.",
+          theme_color: "#EA580C",
+          background_color: "#FDF6E7",
+          display: "standalone",
+          start_url: appBase,
+          scope: appBase,
+          icons: [
+            {
+              src: `${appBase}pwa-192x192.png`,
+              sizes: "192x192",
+              type: "image/png",
+              purpose: "any",
+            },
+            {
+              src: `${appBase}pwa-512x512.png`,
+              sizes: "512x512",
+              type: "image/png",
+              purpose: "any",
+            },
+            {
+              src: `${appBase}pwa-maskable-512x512.png`,
+              sizes: "512x512",
+              type: "image/png",
+              purpose: "maskable",
+            },
+          ],
+        },
+        injectManifest: {
+          globPatterns: ["**/*.{js,css,html,ico,png,svg,woff,woff2}"],
+          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+        },
+        devOptions: {
+          enabled: enableDevPwa,
+          type: "module",
+        },
+      }),
+    ],
+    server: {
+      host: "0.0.0.0",
+      port: 3000,
+      allowedHosts: true,
+    },
+  };
 });
+

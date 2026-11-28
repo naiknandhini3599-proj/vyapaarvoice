@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Check, Copy, CreditCard, Loader2, MessageCircle, Pencil, Plus, Search, UserCheck, Users, X } from 'lucide-react';
+import { Check, Copy, CreditCard, Download, Loader2, MessageCircle, Pencil, Plus, Printer, Search, UserCheck, Users, X } from 'lucide-react';
 import type { BusinessWorkspaceSnapshot, CustomerRecord, LanguageCode } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
-import { apiFetchJson } from '../../lib/api.ts';
+import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
+import { downloadCustomerLedgerPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
 
 interface CustomersUdhaarViewProps {
   mode: 'customers' | 'udhaar';
@@ -27,6 +28,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copiedReminderId, setCopiedReminderId] = useState<string | null>(null);
 
   // Add/Edit Customer form
@@ -77,22 +79,34 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
   const handleAddCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setStatusMsg(null);
     if (!custName.trim()) return;
     setBusy(true);
     try {
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>('/api/customers', {
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify({
+        url: '/api/customers',
+        body: {
           id: editingCustId || undefined,
           name: custName.trim(),
           phone: custPhone.trim(),
           address: custAddress.trim(),
           notes: custNotes.trim(),
-        }),
+        },
+        label: `${editingCustId ? 'Update' : 'Add'} customer: ${custName.trim()}`,
+        apiHeaders,
+        onSnapshotUpdate,
       });
-      if (!json.snapshot) throw new Error(json.error || 'Failed to save customer.');
-      onSnapshotUpdate(json.snapshot);
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to save customer.');
+      }
+      if (queuedOffline) {
+        setStatusMsg('Saved offline — customer update queued and will sync when connected.');
+      }
       handleCancelEditCustomer();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save customer.');
@@ -104,6 +118,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
   const handleRecordUdhaarOrPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setStatusMsg(null);
     const chosenCust = snapshot.customers.find((c) => c.id === txCustomerId);
     const finalName = chosenCust?.name || txCustomerName.trim();
     if (!finalName || Number(txAmount) <= 0) {
@@ -132,13 +147,24 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
               note: txNote.trim() || 'Udhaar repayment received',
             };
 
-      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>(endpoint, {
+      const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
+        snapshot?: BusinessWorkspaceSnapshot;
+        error?: string;
+      }>({
+        snapshot,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...apiHeaders },
-        body: JSON.stringify(body),
+        url: endpoint,
+        body,
+        label: `${txAction === 'credit' ? 'Udhaar given' : 'Payment received'}: ${finalName} (₹${Number(txAmount)})`,
+        apiHeaders,
+        onSnapshotUpdate,
       });
-      if (!json.snapshot) throw new Error(json.error || 'Failed to record entry.');
-      onSnapshotUpdate(json.snapshot);
+      if (!queuedOffline && !response?.snapshot) {
+        throw new Error(response?.error || 'Failed to record entry.');
+      }
+      if (queuedOffline) {
+        setStatusMsg('Saved offline — ledger entry queued and will sync when connected.');
+      }
       setTxAmount('');
       setTxNote('');
     } catch (err) {
@@ -179,15 +205,43 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
     setTimeout(() => setCopiedReminderId(null), 2000);
   };
 
+  const selectedCustomerHistory = selectedCustomer
+    ? [
+        ...snapshot.creditTransactions
+          .filter((ct) => ct.customerId === selectedCustomer.id)
+          .map((ct) => ({
+            id: ct.id,
+            date: ct.transactionDate,
+            kind: ct.entryType === 'credit_given' ? 'Credit Given' : 'Credit Adjustment',
+            note: ct.note,
+            amount: ct.amount,
+            isCredit: ct.entryType === 'credit_given',
+          })),
+        ...snapshot.payments
+          .filter((p) => p.customerId === selectedCustomer.id && p.paymentDirection === 'incoming')
+          .map((p) => ({
+            id: p.id,
+            date: p.paymentDate,
+            kind: `Payment (${p.paymentMode})`,
+            note: p.note,
+            amount: p.amount,
+            isCredit: false,
+          })),
+      ].sort((a, b) => b.date.localeCompare(a.date))
+    : [];
+
   return (
     <div className="space-y-6">
       {error && (
         <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
       )}
+      {statusMsg && (
+        <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+      )}
 
       {/* Top Forms: Customer Directory vs Udhaar/Payment */}
       {mode === 'customers' ? (
-        <form onSubmit={handleAddCustomer} className="vv-surface-3d rounded-2xl p-6 space-y-4">
+        <form onSubmit={handleAddCustomer} className="no-print vv-surface-3d rounded-2xl p-6 space-y-4">
           <div className="flex items-center justify-between gap-2 border-b border-amber-200/60 pb-3">
             <div className="flex items-center gap-2">
               <Users className="w-5 h-5 text-orange-600" />
@@ -249,7 +303,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
           </div>
         </form>
       ) : (
-        <form onSubmit={handleRecordUdhaarOrPayment} className="vv-surface-3d rounded-2xl p-6 space-y-4">
+        <form onSubmit={handleRecordUdhaarOrPayment} className="no-print vv-surface-3d rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-3">
             <div className="flex items-center gap-2">
               <CreditCard className="w-5 h-5 text-orange-600" />
@@ -417,20 +471,23 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
           )}
         </div>
 
-        <div className="lg:col-span-7 vv-surface-3d rounded-2xl p-6 space-y-5">
+        <div
+          id="vv-customer-ledger-print"
+          className="lg:col-span-7 vv-surface-3d vv-print-white rounded-2xl p-6 space-y-5"
+        >
           {!selectedCustomer ? (
             <div className="py-16 text-center text-sm text-stone-500">{t.empty.noCredit}</div>
           ) : (
             <>
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-amber-200/60 pb-4">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-lg font-bold text-stone-900">{selectedCustomer.name}</h3>
                     {mode === 'customers' && (
                       <button
                         type="button"
                         onClick={() => handleStartEditCustomer(selectedCustomer)}
-                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-100 hover:bg-amber-200 text-amber-950 rounded-lg"
+                        className="no-print inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-100 hover:bg-amber-200 text-amber-950 rounded-lg"
                       >
                         <Pencil className="w-3 h-3" />
                         <span>Edit</span>
@@ -440,11 +497,38 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
                   <div className="text-xs text-stone-500 mt-0.5">
                     {selectedCustomer.phone || 'No phone'} · {selectedCustomer.address || 'No address'}
                   </div>
+                  <div className="text-[11px] text-stone-400 mt-0.5">{snapshot.business.name} · Customer Ledger</div>
                 </div>
-                <div className="text-right">
-                  <div className="text-xs text-stone-500">Outstanding Credit</div>
-                  <div className="text-2xl font-bold font-mono text-orange-700 tabular-nums">
-                    ₹{selectedCustomer.outstandingBalance.toLocaleString('en-IN')}
+                <div className="flex flex-col items-end gap-2">
+                  <div className="text-right">
+                    <div className="text-xs text-stone-500">Outstanding Credit</div>
+                    <div className="text-2xl font-bold font-mono text-orange-700 tabular-nums">
+                      ₹{selectedCustomer.outstandingBalance.toLocaleString('en-IN')}
+                    </div>
+                  </div>
+                  <div className="no-print flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => printTargetOnly('vv-customer-ledger-print')}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70"
+                    >
+                      <Printer className="w-3.5 h-3.5 text-orange-600" />
+                      <span>Print Ledger</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadCustomerLedgerPdf(
+                          snapshot.business,
+                          selectedCustomer,
+                          selectedCustomerHistory
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Save PDF</span>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -471,7 +555,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
               </div>
 
               {selectedCustomer.outstandingBalance > 0 && (
-                <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2.5">
+                <div className="no-print p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2.5">
                   <div className="flex items-center justify-between text-xs font-semibold text-stone-800">
                     <span className="flex items-center gap-1.5">
                       <MessageCircle className="w-4 h-4 text-orange-600" />
@@ -503,33 +587,13 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
               <div className="space-y-2">
                 <h4 className="text-xs font-bold text-stone-700 flex items-center gap-1.5">
                   <UserCheck className="w-4 h-4 text-orange-600" />
-                  <span>Credit &amp; Payment History</span>
+                  <span>Credit &amp; Payment History ({selectedCustomerHistory.length})</span>
                 </h4>
                 <div className="space-y-2 max-h-64 overflow-y-auto">
-                  {[
-                    ...snapshot.creditTransactions
-                      .filter((ct) => ct.customerId === selectedCustomer.id)
-                      .map((ct) => ({
-                        id: ct.id,
-                        date: ct.transactionDate,
-                        kind: ct.entryType === 'credit_given' ? 'Credit Given' : 'Credit Adjustment',
-                        note: ct.note,
-                        amount: ct.amount,
-                        isCredit: ct.entryType === 'credit_given',
-                      })),
-                    ...snapshot.payments
-                      .filter((p) => p.customerId === selectedCustomer.id && p.paymentDirection === 'incoming')
-                      .map((p) => ({
-                        id: p.id,
-                        date: p.paymentDate,
-                        kind: `Payment (${p.paymentMode})`,
-                        note: p.note,
-                        amount: p.amount,
-                        isCredit: false,
-                      })),
-                  ]
-                    .sort((a, b) => b.date.localeCompare(a.date))
-                    .map((row) => (
+                  {selectedCustomerHistory.length === 0 ? (
+                    <p className="text-xs text-stone-500 py-4">No credit or payment history for this customer yet.</p>
+                  ) : (
+                    selectedCustomerHistory.map((row) => (
                       <div
                         key={row.id}
                         className="flex items-center justify-between text-xs p-3 bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
@@ -548,7 +612,8 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
                           {row.isCredit ? '+' : '-'}₹{row.amount.toLocaleString('en-IN')}
                         </div>
                       </div>
-                    ))}
+                    ))
+                  )}
                 </div>
               </div>
             </>

@@ -2,7 +2,10 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   Globe,
@@ -11,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { AuthUserProfile, LanguageCode, SystemDiagnostics } from '../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from '../i18n/translations.ts';
+import { getOAuthCallbackUrl, getStandaloneGoogleLaunchUrl, isEmbeddedFrame, mapAuthError } from '../lib/authHelpers.ts';
 import { getSupabaseBrowserClient, isSupabaseClientConfigured } from '../lib/supabase.ts';
 import { VyapaarLogo } from './VyapaarLogo.tsx';
 
@@ -29,56 +33,6 @@ interface AuthScreenProps {
 type AuthView = 'login' | 'register' | 'forgot' | 'recovery';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function mapAuthError(err: unknown, context: 'login' | 'register' | 'oauth' | 'forgot' | 'recovery'): string {
-  const raw = err instanceof Error ? err.message : String(err || 'Authentication request failed.');
-  const errName = err instanceof Error ? err.name.toLowerCase() : '';
-  const lower = raw.toLowerCase();
-
-  if (lower.includes('invalid login credentials')) {
-    return 'Incorrect email or password. Please check your credentials and try again.';
-  }
-  if (lower.includes('email not confirmed')) {
-    return 'Please verify your email address using the confirmation link sent to your inbox before signing in.';
-  }
-  if (lower.includes('user already registered') || lower.includes('already been registered')) {
-    return 'An account with this email already exists. Please sign in or use Forgot Password.';
-  }
-  if (lower.includes('password should be at least')) {
-    return 'Password must be at least 6 characters long.';
-  }
-  if (lower.includes('unable to validate email') || lower.includes('invalid email')) {
-    return 'Please enter a valid email address.';
-  }
-  if (lower.includes('provider is not enabled') || lower.includes('unsupported provider')) {
-    return 'Google Sign-In is not enabled in Supabase Authentication → Providers → Google yet.';
-  }
-  if (lower.includes('redirect_uri') || lower.includes('redirect url')) {
-    return 'Google OAuth redirect URL is not allowlisted. Verify Supabase Redirect URLs and Google Cloud Authorized Redirect URIs.';
-  }
-  if (lower.includes('pkce') || lower.includes('code verifier')) {
-    return 'Sign-in verification expired before returning to the app. Please try Continue with Google again.';
-  }
-  if (lower.includes('access_denied') || lower.includes('cancelled') || lower.includes('canceled')) {
-    return 'Google Sign-In was cancelled before completion. You can try again anytime.';
-  }
-  if (lower.includes('rate limit') || lower.includes('too many requests')) {
-    return 'Too many attempts. Please wait a minute and try again.';
-  }
-  if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('network')) {
-    return 'Network error while contacting the authentication server. Check your internet connection and try again.';
-  }
-  if (
-    context === 'oauth' &&
-    (errName === 'securityerror' ||
-      lower.includes('securityerror') ||
-      lower.includes('permission to navigate') ||
-      lower.includes('x-frame-options'))
-  ) {
-    return 'Google Sign-In cannot run inside an embedded frame because Google blocks framing and browsers restrict top-window navigation. Open VyapaarVoice directly in a standalone browser tab to sign in with Google.';
-  }
-  return raw;
-}
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   language,
@@ -110,6 +64,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [needsEmailConfirmFor, setNeedsEmailConfirmFor] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [standalonePromptUrl, setStandalonePromptUrl] = useState<string | null>(null);
+  const [standalonePopupBlocked, setStandalonePopupBlocked] = useState(false);
+  const [copiedStandaloneLink, setCopiedStandaloneLink] = useState(false);
 
   const t = TRANSLATIONS[language];
   const supabaseReady = isSupabaseClientConfigured();
@@ -131,27 +88,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         setBusy(false);
       }
     };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setBusy(false);
+      }
+    };
     window.addEventListener('pageshow', handlePageShow);
-    return () => window.removeEventListener('pageshow', handlePageShow);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pageshow', handlePageShow);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, []);
 
   const switchView = (next: AuthView) => {
     setView(next);
     setErrorMsg(null);
     setInfoMsg(null);
+    setStandalonePromptUrl(null);
+    setStandalonePopupBlocked(false);
     setNeedsEmailConfirmFor(null);
     onClearExternalBanner?.();
   };
 
-  const getCallbackUrl = (extraQuery = '') => {
-    if (typeof window === 'undefined') return undefined;
-    return `${window.location.origin}/auth/callback${extraQuery}`;
-  };
+  const getCallbackUrl = (extraQuery = '') => getOAuthCallbackUrl(extraQuery);
 
   const handleGoogleSignIn = async () => {
     if (busy) return;
     setErrorMsg(null);
     setInfoMsg(null);
+    setStandalonePromptUrl(null);
+    setStandalonePopupBlocked(false);
     setNeedsEmailConfirmFor(null);
     onClearExternalBanner?.();
 
@@ -166,43 +133,45 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
-    const redirectTo = getCallbackUrl();
-    const isFramed = (() => {
-      if (typeof window === 'undefined') return false;
-      try {
-        return window.self !== window.top;
-      } catch {
-        return true;
-      }
-    })();
-
-    setBusy(true);
-    try {
-      if (isFramed) {
-        // Validate the Supabase OAuth endpoint without navigating the embedded preview frame
-        // (Google blocks rendering inside iframes via X-Frame-Options and browsers disallow cross-origin top navigation).
-        const { data, error } = await supabase.auth.signInWithOAuth({
-          provider: 'google',
-          options: {
-            redirectTo,
-            queryParams: {
-              prompt: 'select_account',
-            },
-            skipBrowserRedirect: true,
-          },
-        });
-        if (error) throw error;
-        if (!data?.url) {
-          throw new Error('Authentication redirect URL could not be generated.');
-        }
-        setErrorMsg(
-          'Google Sign-In cannot complete inside an embedded frame because Google blocks sign-in inside frames. Open VyapaarVoice directly in a standalone browser tab to sign in with Google, or sign in with Email & Password here.'
-        );
-        setBusy(false);
+    const framed = isEmbeddedFrame();
+    if (framed) {
+      // Inside an embedded preview iframe, Google blocks OAuth framing and partitioned storage isolates PKCE verifiers.
+      // Open the deployed application URL in a standalone browser tab where Google OAuth starts and completes natively.
+      const standaloneUrl = getStandaloneGoogleLaunchUrl(view === 'register' ? 'register' : 'login');
+      if (!standaloneUrl) {
+        setErrorMsg('Could not resolve standalone application URL.');
         return;
       }
+      setStandalonePromptUrl(standaloneUrl);
+      let opened: Window | null = null;
+      try {
+        opened = window.open(standaloneUrl, '_blank');
+        if (opened) {
+          try {
+            opened.opener = null;
+          } catch {
+            // Cross-window opener clearing best-effort
+          }
+        }
+      } catch {
+        opened = null;
+      }
 
-      const { error } = await supabase.auth.signInWithOAuth({
+      if (opened && !opened.closed) {
+        setStandalonePopupBlocked(false);
+        setInfoMsg(
+          'VyapaarVoice opened in a new standalone browser tab to complete Google Sign-In securely. Finish signing in there and continue in that tab.'
+        );
+      } else {
+        setStandalonePopupBlocked(true);
+      }
+      return;
+    }
+
+    const redirectTo = getCallbackUrl();
+    setBusy(true);
+    try {
+      const { data, error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
           redirectTo,
@@ -212,6 +181,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         },
       });
       if (error) throw error;
+      if (!data?.url) {
+        throw new Error('Google Sign-In redirect URL could not be created. Please try again.');
+      }
     } catch (err) {
       setErrorMsg(mapAuthError(err, 'oauth'));
       setBusy(false);
@@ -656,6 +628,48 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       {resendingVerification ? 'Sending verification email...' : 'Resend verification email'}
                     </button>
                   )}
+                </div>
+              )}
+
+              {standalonePromptUrl && (
+                <div className="mb-4 p-3.5 vv-surface-butter border border-amber-400/80 rounded-xl space-y-2.5 text-xs text-[#3B2313]">
+                  <div className="font-semibold text-[#9A3412]">
+                    {standalonePopupBlocked
+                      ? 'Embedded preview blocked automatic tab opening'
+                      : 'Complete Google Sign-In in the standalone tab'}
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[#4A321F]">
+                    {standalonePopupBlocked
+                      ? 'Google blocks sign-in inside embedded frames and this preview restricted window.open. Open VyapaarVoice directly using the button or link below to start Google Sign-In in a full browser tab.'
+                      : 'If the standalone browser tab did not appear, use the direct link below to launch Google Sign-In.'}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={standalonePromptUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl hover:brightness-105"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open Standalone Tab &amp; Sign In</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(standalonePromptUrl);
+                          setCopiedStandaloneLink(true);
+                          window.setTimeout(() => setCopiedStandaloneLink(false), 2200);
+                        } catch {
+                          setErrorMsg(`Copy this URL into Chrome: ${standalonePromptUrl}`);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#3B2313] rounded-xl hover:bg-amber-50"
+                    >
+                      {copiedStandaloneLink ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedStandaloneLink ? 'Link Copied' : 'Copy Link'}</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
