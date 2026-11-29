@@ -9,6 +9,8 @@ import {
   Mic,
   Package,
   Plus,
+  QrCode,
+  ShoppingBag,
   Sparkles,
   TrendingUp,
   Users,
@@ -40,6 +42,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const activeSales = snapshot.sales.filter((s) => s.status !== 'cancelled');
   const activeExpenses = snapshot.expenses.filter((e) => e.status === 'active');
   const pendingReminders = snapshot.reminders.filter((r) => !r.isCompleted);
+  const allOrders = snapshot.orders || [];
+  const pendingOrders = allOrders.filter((o) => o.status === 'pending');
+  const activeStoreProducts = snapshot.products.filter(
+    (p) => p.isActive !== false && p.showInStorefront !== false && p.availableStock > 0
+  );
 
   // Build 7-day daily chart from real records
   const dailyData = Array.from({ length: 7 }, (_, idx) => {
@@ -144,6 +151,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ) : (
             <div className="text-sm text-stone-800 whitespace-pre-wrap leading-relaxed">{briefing}</div>
           )}
+        </div>
+      )}
+
+      {/* Pending Online Orders Strip */}
+      {pendingOrders.length > 0 && (
+        <div className="vv-surface-apricot border border-orange-400/80 rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-[#291D14]">
+            <ShoppingBag className="w-4 h-4 text-orange-600 shrink-0" />
+            <span>
+              <strong className="text-[#9A3412]">{pendingOrders.length} New Online Order{pendingOrders.length > 1 ? 's' : ''}</strong>{' '}
+              waiting for confirmation ({pendingOrders[0].orderCode} · ₹
+              {pendingOrders[0].totalAmount.toLocaleString('en-IN')}).
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('orders')}
+            className="px-3.5 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap shrink-0"
+          >
+            Review Online Orders
+          </button>
         </div>
       )}
 
@@ -352,7 +380,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate('orders')}
+              className="text-left vv-surface-3d rounded-2xl p-4 space-y-1"
+            >
+              <div className="text-xs text-stone-500 flex items-center gap-1.5">
+                <ShoppingBag className="w-3.5 h-3.5 text-orange-600" />
+                <span>Online Orders</span>
+              </div>
+              <div className="text-lg font-bold font-mono text-stone-900 tabular-nums">
+                {pendingOrders.length > 0 ? `${pendingOrders.length} Due` : allOrders.length}
+              </div>
+            </button>
             <button
               type="button"
               onClick={() => onNavigate('error_detector')}
@@ -373,11 +414,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               <div className="text-xs text-stone-500 flex items-center gap-1.5">
                 <Bell className="w-3.5 h-3.5 text-amber-600" />
-                <span>Reminders Due</span>
+                <span>Reminders</span>
               </div>
               <div className="text-lg font-bold font-mono text-stone-900 tabular-nums">
                 {pendingReminders.length}
               </div>
+            </button>
+          </div>
+
+          <div className="vv-surface-3d rounded-2xl p-4 flex items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-bold text-stone-900 flex items-center gap-1.5">
+                <QrCode className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                <span>QR Digital Card &amp; Mini Store</span>
+              </div>
+              <div className="text-[11px] text-stone-500 truncate">
+                {snapshot.businessCard?.isTemporarilyUnavailable
+                  ? 'Store orders paused'
+                  : snapshot.businessCard?.isPublished
+                    ? `Live · ${activeStoreProducts.length} product(s) orderable`
+                    : 'Unpublished draft'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('business_card')}
+              className="px-3 py-1.5 text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200 whitespace-nowrap shrink-0"
+            >
+              Open Card
             </button>
           </div>
         </div>

@@ -56,6 +56,7 @@ export interface DbRepository {
   dbRecordPayment: typeof pgDb.dbRecordPayment;
   dbUpsertProduct: typeof pgDb.dbUpsertProduct;
   dbAdjustStock: typeof pgDb.dbAdjustStock;
+  dbSetProductActive: typeof pgDb.dbSetProductActive;
   dbDeleteProduct: typeof pgDb.dbDeleteProduct;
   dbApplyAccountingFix: typeof pgDb.dbApplyAccountingFix;
   dbCreateReminder: typeof pgDb.dbCreateReminder;

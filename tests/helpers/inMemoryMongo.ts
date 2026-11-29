@@ -275,7 +275,10 @@ export class InMemoryMongoHarness {
     try {
       return await fn({ db: this.getDb() });
     } catch (err) {
-      this.store = snapshot;
+      this.store.clear();
+      for (const [k, v] of snapshot.entries()) {
+        this.store.set(k, v);
+      }
       throw err;
     }
   }

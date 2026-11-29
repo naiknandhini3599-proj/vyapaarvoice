@@ -1,47 +1,5 @@
 let runtimeAppUrl = '';
 
-// Temporarily disabled per product configuration while preserving Google OAuth helpers & Supabase settings.
-export const GOOGLE_SIGN_IN_ENABLED = false;
-
-const INTENDED_DEST_STORAGE_KEY = 'vv_post_login_dest';
-
-export interface IntendedDestination {
-  module?: string;
-  reminderId?: string;
-}
-
-export function saveIntendedDestination(dest: IntendedDestination): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (!dest.module && !dest.reminderId) return;
-    window.sessionStorage.setItem(INTENDED_DEST_STORAGE_KEY, JSON.stringify(dest));
-  } catch {
-    // Ignore storage restriction
-  }
-}
-
-export function consumeIntendedDestination(): IntendedDestination | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.sessionStorage.getItem(INTENDED_DEST_STORAGE_KEY);
-    if (!raw) return null;
-    window.sessionStorage.removeItem(INTENDED_DEST_STORAGE_KEY);
-    const parsed = JSON.parse(raw) as IntendedDestination;
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-export function clearIntendedDestination(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.removeItem(INTENDED_DEST_STORAGE_KEY);
-  } catch {
-    // Ignore storage restriction
-  }
-}
-
 export function sanitizeOriginUrl(raw?: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim().replace(/^['"]|['"]$/g, '');
@@ -140,6 +98,12 @@ export function getOAuthCallbackUrl(extraQuery = ''): string | undefined {
   return `${origin}${getAppPathPrefix()}/auth/callback${extraQuery}`;
 }
 
+export function getEmailVerificationRedirectUrl(): string | undefined {
+  const origin = getCanonicalAppOrigin();
+  if (!origin) return undefined;
+  return `${origin}${getAppPathPrefix()}/auth/callback`;
+}
+
 export function getPasswordResetRedirectUrl(): string | undefined {
   const origin = getCanonicalAppOrigin();
   if (!origin) return undefined;
@@ -221,7 +185,7 @@ export function buildAppRoutePath(
 
 export function mapAuthError(
   err: unknown,
-  context: 'login' | 'register' | 'oauth' | 'forgot' | 'recovery' = 'login'
+  context: 'login' | 'register' | 'oauth' | 'forgot' | 'recovery' | 'verify' = 'login'
 ): string {
   const raw = err instanceof Error ? err.message : String(err || 'Authentication request failed.');
   const errName = err instanceof Error ? err.name.toLowerCase() : '';
@@ -238,7 +202,7 @@ export function mapAuthError(
     lower.includes('token has expired') ||
     lower.includes('expired or invalid')
   ) {
-    return 'This password reset link has expired or has already been used. Please request a new one.';
+    return 'This verification or password reset link has expired or has already been used. Please request a new one.';
   }
   if (
     lower.includes('refresh_token_not_found') ||
@@ -252,9 +216,9 @@ export function mapAuthError(
     return 'Incorrect email or password. Please check your credentials and try again.';
   }
   if (lower.includes('email not confirmed')) {
-    return 'This account is marked unconfirmed in Supabase Auth. Disable "Confirm email" in Supabase Authentication → Providers → Email for new sign-ups, or confirm existing users in Supabase Authentication → Users.';
+    return 'Please verify your email address using the confirmation link sent to your inbox before signing in.';
   }
-  if (context === 'register' && (lower.includes('user already registered') || lower.includes('already been registered'))) {
+  if (lower.includes('user already registered') || lower.includes('already been registered')) {
     return 'An account with this email already exists. Please sign in or reset your password.';
   }
   if (lower.includes('password should be at least') || errCode === 'weak_password') {
@@ -303,11 +267,17 @@ export function mapAuthError(
     if (context === 'recovery') {
       return 'This password reset link could not be verified in this browser session. Please request a new reset link below.';
     }
+    if (context === 'verify') {
+      return 'Your email verification link was opened in a different browser or tab. If your email is verified, please sign in below with your email and password.';
+    }
     return 'Google Sign-In could not find the browser PKCE verification state (code verifier), likely because the tab, storage, or site address changed during sign-in. Please click Continue with Google again in one tab.';
   }
   if (lower.includes('pkce') || lower.includes('bad_oauth_callback') || lower.includes('invalid_grant')) {
     if (context === 'recovery') {
       return 'This password reset link could not be verified in this browser session. Please request a new reset link below.';
+    }
+    if (context === 'verify') {
+      return 'Your email verification link expired or was opened in a different browser. If your email is verified, please sign in below with your email and password.';
     }
     return 'Google Sign-In authorization expired or was already used before returning to VyapaarVoice. Please try Continue with Google again.';
   }
@@ -350,52 +320,3 @@ export function mapAuthError(
   }
   return raw;
 }
-
-export function isTransientAuthNetworkError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: string; status?: number; message?: string; code?: string };
-  const name = (e.name || '').toLowerCase();
-  const msg = (e.message || '').toLowerCase();
-  if (name === 'authretryablefetcherror') return true;
-  if (typeof e.status === 'number' && (e.status === 0 || e.status >= 500 || e.status === 429)) return true;
-  if (
-    msg.includes('failed to fetch') ||
-    msg.includes('networkerror') ||
-    msg.includes('network error') ||
-    msg.includes('load failed') ||
-    msg.includes('timeout') ||
-    msg.includes('aborted') ||
-    msg.includes('upstream') ||
-    msg.includes('offline')
-  ) {
-    return true;
-  }
-  return false;
-}
-
-export function isTerminalRefreshTokenError(err: unknown): boolean {
-  if (!err) return false;
-  if (isTransientAuthNetworkError(err)) return false;
-  const e = err as { code?: string; message?: string; status?: number };
-  const code = (e.code || '').toLowerCase();
-  const msg = (e.message || '').toLowerCase();
-  if (
-    code === 'refresh_token_not_found' ||
-    code === 'invalid_grant' ||
-    code === 'session_not_found' ||
-    code === 'user_not_found' ||
-    code === 'user_banned' ||
-    msg.includes('refresh_token_not_found') ||
-    msg.includes('refresh token not found') ||
-    msg.includes('invalid refresh token') ||
-    msg.includes('already used') ||
-    msg.includes('invalid_grant') ||
-    msg.includes('session_not_found') ||
-    msg.includes('user_not_found') ||
-    msg.includes('auth session missing')
-  ) {
-    return true;
-  }
-  return typeof e.status === 'number' && (e.status === 400 || e.status === 401 || e.status === 403 || e.status === 404);
-}
-

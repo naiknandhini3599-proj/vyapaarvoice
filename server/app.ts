@@ -1,6 +1,7 @@
 import express, { type Request, type Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { User } from '@supabase/supabase-js';
@@ -16,13 +17,12 @@ import type {
   VoiceActionResult,
 } from '../shared/types.ts';
 import {
+  getSupabaseAdminClient,
   getSystemDiagnostics,
   isViteHmrDisabled,
-  registerSupabaseUserWithoutEmail,
   resolveAuthenticatedUser,
   resolveCanonicalAppUrl,
   WorkspaceServiceError,
-  type DirectRegisterInput,
 } from './supabase.ts';
 import {
   createDemoUndoSnapshot,
@@ -52,6 +52,7 @@ import {
   demoRecordPayment,
   demoRecordSalesReturn,
   demoRenameConversation,
+  demoSetProductActive,
   demoToggleReminder,
   demoUpdateBusiness,
   demoUpdateOrderStatus,
@@ -97,6 +98,7 @@ import {
   dbRemovePushSubscription,
   dbRenameConversation,
   dbSavePushSubscription,
+  dbSetProductActive,
   dbToggleReminder,
   dbUpdateBusiness,
   dbUpdateOrderStatus,
@@ -155,6 +157,7 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
   dbRecordPayment: (...args) => dbRecordPayment(...args),
   dbUpsertProduct: (...args) => dbUpsertProduct(...args),
   dbAdjustStock: (...args) => dbAdjustStock(...args),
+  dbSetProductActive: (...args) => dbSetProductActive(...args),
   dbDeleteProduct: (...args) => dbDeleteProduct(...args),
   dbApplyAccountingFix: (...args) => dbApplyAccountingFix(...args),
   dbCreateReminder: (...args) => dbCreateReminder(...args),
@@ -187,7 +190,6 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
 export interface CreateAppOptions {
   db?: Partial<DbRepository>;
   resolveAuth?: typeof resolveAuthenticatedUser;
-  registerUser?: (input: DirectRegisterInput) => Promise<{ id: string; email: string }>;
   getDiagnostics?: () => Promise<SystemDiagnostics>;
   isDbConfigured?: () => boolean;
   mountApi404?: boolean;
@@ -214,7 +216,6 @@ export function createApp(options: CreateAppOptions = {}) {
     ...(options.db || {}),
   };
   const resolveAuthFn = options.resolveAuth ?? resolveAuthenticatedUser;
-  const registerUserFn = options.registerUser ?? ((input: DirectRegisterInput) => registerSupabaseUserWithoutEmail(input));
   const getDiagnosticsFn = options.getDiagnostics ?? (() => getSystemDiagnostics());
   const isDbConfiguredFn = options.isDbConfigured ?? (() => isActiveDatabaseConfigured());
   const rootDir = options.rootDir ?? DEFAULT_ROOT_DIR;
@@ -264,6 +265,33 @@ export function createApp(options: CreateAppOptions = {}) {
     next();
   });
 
+  const UPLOAD_BASE_DIR = path.resolve(process.env.DATA_DIR?.trim() || os.tmpdir(), 'vv-uploads');
+  const ALLOWED_IMAGE_MIME: Record<string, string> = {
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+  };
+  const publicRateBuckets = new Map<string, number[]>();
+
+  function checkPublicRateLimit(key: string, maxPerMin: number): boolean {
+    const now = Date.now();
+    const cutoff = now - 60_000;
+    const prev = (publicRateBuckets.get(key) || []).filter((ts) => ts > cutoff);
+    if (prev.length >= maxPerMin) {
+      publicRateBuckets.set(key, prev);
+      return false;
+    }
+    prev.push(now);
+    publicRateBuckets.set(key, prev);
+    if (publicRateBuckets.size > 500) {
+      for (const [k, list] of publicRateBuckets.entries()) {
+        if (!list.some((ts) => ts > cutoff)) publicRateBuckets.delete(k);
+      }
+    }
+    return true;
+  }
+
   function sanitizeOptionalUrl(raw?: string): string | undefined {
     if (!raw) return undefined;
     const trimmed = raw.trim();
@@ -285,6 +313,14 @@ export function createApp(options: CreateAppOptions = {}) {
       return undefined;
     }
     return undefined;
+  }
+
+  function sanitizeAdditionalImages(raw?: unknown): string[] | undefined {
+    if (!Array.isArray(raw)) return undefined;
+    return raw
+      .map((item) => (typeof item === 'string' ? sanitizeOptionalUrl(item) : undefined))
+      .filter((x): x is string => Boolean(x))
+      .slice(0, 5);
   }
 
   function getConfiguredAdminEmails(): Set<string> {
@@ -487,7 +523,6 @@ export function createApp(options: CreateAppOptions = {}) {
       supabaseAnonKey,
       supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
       googleAuthEnabled: diagnostics.googleAuthEnabled,
-      emailConfirmationRequired: diagnostics.emailConfirmationRequired,
       geminiConfigured: diagnostics.geminiConfigured,
       adminSupportConfigured: Boolean(diagnostics.adminSupportConfigured),
       activeDatabaseBackend: diagnostics.activeDatabaseBackend,
@@ -496,76 +531,207 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  // Direct account registration via Supabase Admin Auth API (no confirmation emails or SMTP rate limits)
-  app.post('/api/auth/register', async (req, res) => {
-    try {
-      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-      const ownerName = typeof body.ownerName === 'string' ? body.ownerName.trim() : '';
-      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-      const password = typeof body.password === 'string' ? body.password : '';
-      const mobileNumber = typeof body.mobileNumber === 'string' ? body.mobileNumber.trim() : '';
-      const businessName = typeof body.businessName === 'string' ? body.businessName.trim() : '';
-      const businessType = typeof body.businessType === 'string' ? body.businessType.trim() : '';
-      const businessLocation = typeof body.businessLocation === 'string' ? body.businessLocation.trim() : '';
-      const preferredLanguageRaw = typeof body.preferredLanguage === 'string' ? body.preferredLanguage.trim() : 'en';
-      const preferredLanguage: LanguageCode = VALID_LANGS.includes(preferredLanguageRaw as LanguageCode)
-        ? (preferredLanguageRaw as LanguageCode)
-        : 'en';
-
-      if (ownerName.length < 2 || ownerName.length > 120) {
-        res.status(400).json({ code: 'INVALID_NAME', error: 'Please enter your full name.' });
-        return;
-      }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
-        res.status(400).json({ code: 'INVALID_EMAIL', error: 'Please enter a valid email address.' });
-        return;
-      }
-      if (password.length < 6 || password.length > 128) {
-        res.status(400).json({
-          code: 'WEAK_PASSWORD',
-          error: 'Password must be between 6 and 128 characters long.',
-        });
-        return;
-      }
-      if (mobileNumber && mobileNumber.replace(/\D/g, '').length < 10) {
-        res.status(400).json({ code: 'INVALID_MOBILE', error: 'Please enter a valid 10-digit mobile number.' });
-        return;
-      }
-
-      const created = await registerUserFn({
-        email,
-        password,
-        fullName: ownerName,
-        mobileNumber,
-        businessName,
-        businessType,
-        businessLocation,
-        preferredLanguage,
-      });
-
-      res.status(201).json({
-        success: true,
-        user: {
-          id: created.id,
-          email: created.email,
-        },
-      });
-    } catch (err) {
-      sendRouteError(res, err, 400, 'Unable to create account.');
-    }
-  });
-
   app.get('/api/setup/schema-sql', (_req, res) => {
     try {
-      const sqlPath = path.join(rootDir, 'supabase', 'migrations', '001_initial_schema.sql');
-      const sql = fs.readFileSync(sqlPath, 'utf8');
+      const sql1Path = path.join(rootDir, 'supabase', 'migrations', '001_initial_schema.sql');
+      const sql2Path = path.join(rootDir, 'supabase', 'migrations', '002_storefront_orders_storage.sql');
+      let sql = fs.readFileSync(sql1Path, 'utf8');
+      if (fs.existsSync(sql2Path)) {
+        sql += `\n\n-- ======================================================\n-- Migration 002: Storefront Orders & Storage\n-- ======================================================\n\n${fs.readFileSync(sql2Path, 'utf8')}`;
+      }
       res.json({ sql });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to read SQL migration file.' });
     }
   });
 
-  // Public Mini Storefront / Digital Business Card endpoint (published data only)
+  // Image Upload / Local Fallback Serving / Asset Delete (Strict JPEG/PNG/WebP, 2MB max)
+  app.post('/api/storage/upload', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const body = req.body as {
+        kind?: 'product' | 'logo';
+        mimeType?: string;
+        fileBase64?: string;
+        fileName?: string;
+      };
+      const kind = body.kind === 'logo' ? 'logo' : 'product';
+      const rawMime = String(body.mimeType || '').trim().toLowerCase();
+      const rawB64 = String(body.fileBase64 || '').trim();
+      const dataUrlMatch = /^data:([^;]+);base64,(.+)$/i.exec(rawB64);
+      const mimeType = rawMime || (dataUrlMatch ? dataUrlMatch[1].toLowerCase() : '');
+      const base64Payload = dataUrlMatch ? dataUrlMatch[2] : rawB64;
+
+      const ext = ALLOWED_IMAGE_MIME[mimeType];
+      if (!ext) {
+        res.status(400).json({
+          code: 'INVALID_IMAGE_TYPE',
+          error: 'Only JPEG, PNG, and WebP images are supported (SVG uploads are rejected for security).',
+        });
+        return;
+      }
+      if (!base64Payload) {
+        res.status(400).json({ error: 'Image file data is required.' });
+        return;
+      }
+      const buffer = Buffer.from(base64Payload, 'base64');
+      if (buffer.length === 0) {
+        res.status(400).json({ error: 'Uploaded image file is empty.' });
+        return;
+      }
+      if (buffer.length > 2 * 1024 * 1024) {
+        res.status(413).json({
+          code: 'IMAGE_TOO_LARGE',
+          error: 'Image size must be 2 MB or less.',
+        });
+        return;
+      }
+
+      const bizId =
+        ctx.mode === 'demo'
+          ? 'demo-business-001'
+          : (await db.ensureUserBusiness(ctx.user, ctx.businessId)).business.id;
+      const safeBizId = bizId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'business';
+      const generatedName = `${crypto.randomUUID()}.${ext}`;
+
+      if (ctx.mode === 'supabase') {
+        const admin = getSupabaseAdminClient();
+        if (admin) {
+          const bucket = kind === 'logo' ? 'business-logos' : 'product-images';
+          const objectPath = `${safeBizId}/${generatedName}`;
+          try {
+            const { error: upErr } = await admin.storage.from(bucket).upload(objectPath, buffer, {
+              contentType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+              upsert: false,
+            });
+            if (upErr && /bucket not found/i.test(upErr.message)) {
+              await admin.storage.createBucket(bucket, {
+                public: true,
+                fileSizeLimit: 2 * 1024 * 1024,
+                allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+              });
+              const retry = await admin.storage.from(bucket).upload(objectPath, buffer, {
+                contentType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+                upsert: false,
+              });
+              if (!retry.error) {
+                const { data: pub } = admin.storage.from(bucket).getPublicUrl(objectPath);
+                res.status(201).json({ url: pub.publicUrl, path: `${bucket}/${objectPath}`, storage: 'supabase' });
+                return;
+              }
+            } else if (!upErr) {
+              const { data: pub } = admin.storage.from(bucket).getPublicUrl(objectPath);
+              res.status(201).json({ url: pub.publicUrl, path: `${bucket}/${objectPath}`, storage: 'supabase' });
+              return;
+            }
+          } catch {
+            // Fall through to local confined storage fallback when Supabase Storage is unreachable
+          }
+        }
+      }
+
+      const bizDir = path.resolve(UPLOAD_BASE_DIR, safeBizId);
+      if (!bizDir.startsWith(UPLOAD_BASE_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload directory.' });
+        return;
+      }
+      fs.mkdirSync(bizDir, { recursive: true });
+      const targetPath = path.resolve(bizDir, generatedName);
+      if (!targetPath.startsWith(bizDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload file path.' });
+        return;
+      }
+      fs.writeFileSync(targetPath, buffer);
+      res.status(201).json({
+        url: `/api/storage/file/${safeBizId}/${generatedName}`,
+        path: `${safeBizId}/${generatedName}`,
+        storage: 'local',
+      });
+    } catch (err) {
+      sendRouteError(res, err, 400, 'Failed to upload image.');
+    }
+  });
+
+  app.get('/api/storage/file/:bizId/:fileName', (req, res) => {
+    const bizId = String(req.params.bizId || '').trim();
+    const fileName = String(req.params.fileName || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(bizId) || !/^[a-f0-9-]{8,64}\.(jpg|png|webp)$/.test(fileName)) {
+      res.status(400).json({ error: 'Invalid asset path.' });
+      return;
+    }
+    const baseDir = path.resolve(UPLOAD_BASE_DIR);
+    const resolved = path.resolve(baseDir, bizId, fileName);
+    if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Asset not found.' });
+      return;
+    }
+    const ext = path.extname(fileName).toLowerCase();
+    const contentType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(resolved);
+  });
+
+  app.delete('/api/storage/asset', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const body = req.body as { path?: string; url?: string };
+      const rawRef = String(body.path || body.url || '').trim();
+      if (!rawRef) {
+        res.status(400).json({ error: 'Asset path or URL is required.' });
+        return;
+      }
+
+      const bizId =
+        ctx.mode === 'demo'
+          ? 'demo-business-001'
+          : (await db.ensureUserBusiness(ctx.user, ctx.businessId)).business.id;
+      const safeBizId = bizId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'business';
+
+      // Handle local /api/storage/file/:bizId/:fileName or :bizId/:fileName
+      const localMatch = /(?:^\/api\/storage\/file\/|^)([A-Za-z0-9_-]{1,64})\/([a-f0-9-]{8,64}\.(?:jpg|png|webp))$/.exec(
+        rawRef
+      );
+      if (localMatch) {
+        const [, refBizId, fileName] = localMatch;
+        if (refBizId !== safeBizId) {
+          res.status(403).json({ code: 'FORBIDDEN_ASSET_DELETE', error: 'You cannot delete another business asset.' });
+          return;
+        }
+        const resolved = path.resolve(UPLOAD_BASE_DIR, refBizId, fileName);
+        if (resolved.startsWith(UPLOAD_BASE_DIR + path.sep) && fs.existsSync(resolved)) {
+          fs.unlinkSync(resolved);
+        }
+        res.json({ deleted: true });
+        return;
+      }
+
+      // Handle Supabase storage ref (<bucket>/<bizId>/<file>) or public URL
+      const supaMatch = /(product-images|business-logos)\/([^/]+)\/([a-f0-9-]{8,64}\.(?:jpg|png|webp))/.exec(rawRef);
+      if (supaMatch) {
+        const [, bucket, refBizId, fileName] = supaMatch;
+        if (refBizId !== safeBizId) {
+          res.status(403).json({ code: 'FORBIDDEN_ASSET_DELETE', error: 'You cannot delete another business asset.' });
+          return;
+        }
+        const admin = getSupabaseAdminClient();
+        if (admin) {
+          await admin.storage.from(bucket).remove([`${refBizId}/${fileName}`]);
+        }
+        res.json({ deleted: true });
+        return;
+      }
+
+      res.status(400).json({ error: 'Unrecognized asset reference.' });
+    } catch (err) {
+      sendRouteError(res, err, 400, 'Failed to delete asset.');
+    }
+  });
+
+  // Public Mini Storefront / Digital Business Card endpoint (published or 503 temporarily unavailable)
   app.get('/api/public/store/:slug', async (req, res) => {
     try {
       const slug = String(req.params.slug || '').trim();
@@ -575,15 +741,36 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const dbStore = await db.dbFetchPublicStorefront(slug);
       if (dbStore) {
+        if ('unavailable' in dbStore && dbStore.unavailable) {
+          res.status(503).json({
+            code: 'STORE_UNAVAILABLE',
+            unavailable: true,
+            business: dbStore.business,
+            error: 'This shop is temporarily unavailable for online orders.',
+          });
+          return;
+        }
         res.json(dbStore);
         return;
       }
       const demoStore = getDemoPublicStorefront(slug);
       if (demoStore) {
+        if ('unavailable' in demoStore && demoStore.unavailable) {
+          res.status(503).json({
+            code: 'STORE_UNAVAILABLE',
+            unavailable: true,
+            business: demoStore.business,
+            error: 'This shop is temporarily unavailable for online orders.',
+          });
+          return;
+        }
         res.json(demoStore);
         return;
       }
-      res.status(404).json({ error: 'Published storefront not found for this link.' });
+      res.status(404).json({
+        code: 'STORE_NOT_FOUND',
+        error: 'Published storefront not found for this link.',
+      });
     } catch (err) {
       sendRouteError(res, err, 500, 'Unable to load public storefront.');
     }
@@ -592,6 +779,14 @@ export function createApp(options: CreateAppOptions = {}) {
   // Public Storefront Order Placement (Server-side authoritative prices + stock validation)
   app.post('/api/public/store/:slug/orders', async (req, res) => {
     try {
+      const clientKey = `order:${req.ip || 'unknown'}`;
+      if (!checkPublicRateLimit(clientKey, 30)) {
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          error: 'Too many order requests. Please wait a minute and try again.',
+        });
+        return;
+      }
       const slug = String(req.params.slug || '').trim();
       if (!slug) {
         res.status(400).json({ error: 'Store slug is required.' });
@@ -600,22 +795,36 @@ export function createApp(options: CreateAppOptions = {}) {
       const body = req.body as {
         customerName?: string;
         customerPhone?: string;
+        customerEmail?: string;
         customerAddress?: string;
+        landmark?: string;
         fulfillmentType?: 'pickup' | 'delivery';
-        paymentMethod?: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
+        paymentMethod?: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery' | 'online';
         notes?: string;
         idempotencyKey?: string;
         items?: Array<{ productId: string; quantity: number }>;
       };
       const customerName = String(body.customerName || '').trim();
       const customerPhone = String(body.customerPhone || '').trim();
+      const customerEmail = String(body.customerEmail || '').trim();
       const phoneDigits = customerPhone.replace(/\D/g, '');
       if (customerName.length < 2) {
         res.status(400).json({ error: 'Please enter your full name.' });
         return;
       }
-      if (phoneDigits.length < 6) {
-        res.status(400).json({ error: 'Please enter a valid mobile number (at least 6 digits).' });
+      if (phoneDigits.length < 6 || phoneDigits.length > 15) {
+        res.status(400).json({ error: 'Please enter a valid mobile number (6 to 15 digits).' });
+        return;
+      }
+      if (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (body.paymentMethod === 'online') {
+        res.status(400).json({
+          code: 'ONLINE_PAYMENT_UNAVAILABLE',
+          error: 'Online payment gateway is not configured for this store. Please choose Cash on Delivery or Pay at Store.',
+        });
         return;
       }
       if (!Array.isArray(body.items) || body.items.length === 0) {
@@ -634,7 +843,9 @@ export function createApp(options: CreateAppOptions = {}) {
       const payload = {
         customerName,
         customerPhone,
+        customerEmail,
         customerAddress: String(body.customerAddress || '').trim(),
+        landmark: String(body.landmark || '').trim(),
         fulfillmentType,
         paymentMethod,
         notes: String(body.notes || '').trim(),
@@ -652,33 +863,46 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(201).json({ order: demoOrder });
         return;
       }
-      res.status(404).json({ error: 'Published storefront not found for this link.' });
+      res.status(404).json({ code: 'STORE_NOT_FOUND', error: 'Published storefront not found for this link.' });
     } catch (err) {
+      if (err instanceof Error && /currently unavailable/i.test(err.message)) {
+        res.status(503).json({ code: 'STORE_UNAVAILABLE', error: err.message });
+        return;
+      }
       sendRouteError(res, err, 400, 'Unable to place online order.');
     }
   });
 
-  // Public Storefront Isolated Order Status Tracking (Order Code + Phone Verification only)
+  // Public Storefront Isolated Order Status Tracking (Order Code + Token or Phone Verification)
   app.get('/api/public/store/:slug/orders/:orderCode', async (req, res) => {
     try {
+      const clientKey = `track:${req.ip || 'unknown'}`;
+      if (!checkPublicRateLimit(clientKey, 60)) {
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          error: 'Too many tracking requests. Please wait a minute and try again.',
+        });
+        return;
+      }
       const slug = String(req.params.slug || '').trim();
       const orderCode = String(req.params.orderCode || '').trim();
       const phone = String(req.query.phone || '').trim();
-      if (!slug || !orderCode || phone.replace(/\D/g, '').length < 4) {
-        res.status(400).json({ error: 'Provide order code and at least 4 digits of your phone number.' });
+      const token = String(req.query.token || '').trim();
+      if (!slug || !orderCode || (!token && phone.replace(/\D/g, '').length < 4)) {
+        res.status(400).json({ error: 'Provide order code and either your tracking token or at least 4 digits of your phone number.' });
         return;
       }
-      const dbStatus = await db.dbFetchPublicStorefrontOrderStatus(slug, orderCode, phone);
+      const dbStatus = await db.dbFetchPublicStorefrontOrderStatus(slug, orderCode, phone, token);
       if (dbStatus) {
         res.json({ order: dbStatus });
         return;
       }
-      const demoStatus = demoFetchPublicStorefrontOrderStatus(slug, orderCode, phone);
+      const demoStatus = demoFetchPublicStorefrontOrderStatus(slug, orderCode, phone, token);
       if (demoStatus) {
         res.json({ order: demoStatus });
         return;
       }
-      res.status(404).json({ error: 'No matching order found for that order code and phone number.' });
+      res.status(404).json({ error: 'No matching order found for that order code and verification details.' });
     } catch (err) {
       sendRouteError(res, err, 500, 'Unable to track order.');
     }
@@ -1017,11 +1241,15 @@ export function createApp(options: CreateAppOptions = {}) {
         unit,
         purchasePrice,
         sellingPrice,
+        originalPrice,
         availableStock,
         minStockLevel,
         description,
         imageUrl,
+        additionalImages,
         showInStorefront,
+        availableForOrdering,
+        isActive,
         mode,
       } = req.body as {
         id?: string;
@@ -1033,11 +1261,15 @@ export function createApp(options: CreateAppOptions = {}) {
         unit?: string;
         purchasePrice?: number;
         sellingPrice?: number;
+        originalPrice?: number;
         availableStock: number;
         minStockLevel?: number;
         description?: string;
         imageUrl?: string;
+        additionalImages?: string[];
         showInStorefront?: boolean;
+        availableForOrdering?: boolean;
+        isActive?: boolean;
         mode?: 'set' | 'add' | 'subtract';
       };
       if (!name?.trim() || availableStock === undefined || Number(availableStock) < 0) {
@@ -1054,11 +1286,15 @@ export function createApp(options: CreateAppOptions = {}) {
         unit,
         purchasePrice: purchasePrice !== undefined ? Number(purchasePrice) : undefined,
         sellingPrice: sellingPrice !== undefined ? Number(sellingPrice) : undefined,
+        originalPrice: originalPrice !== undefined ? Number(originalPrice) : undefined,
         availableStock: Number(availableStock),
         minStockLevel: minStockLevel !== undefined ? Number(minStockLevel) : undefined,
         description: description?.trim() || undefined,
-        imageUrl: sanitizeOptionalUrl(imageUrl),
+        imageUrl: imageUrl !== undefined ? sanitizeOptionalUrl(imageUrl) ?? '' : undefined,
+        additionalImages: sanitizeAdditionalImages(additionalImages),
         showInStorefront: typeof showInStorefront === 'boolean' ? showInStorefront : undefined,
+        availableForOrdering: typeof availableForOrdering === 'boolean' ? availableForOrdering : undefined,
+        isActive: typeof isActive === 'boolean' ? isActive : undefined,
         mode,
       };
       const snapshot =
@@ -1201,6 +1437,25 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to adjust stock.');
+    }
+  });
+
+  app.patch('/api/products/:id/active', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const isActive = Boolean((req.body as { isActive?: boolean }).isActive);
+      const snapshot =
+        ctx.mode === 'demo'
+          ? demoSetProductActive(req.params.id, isActive)
+          : await db.dbSetProductActive(ctx.user, req.params.id, isActive, ctx.businessId);
+      if (!snapshot) {
+        res.status(404).json({ error: 'Product not found.' });
+        return;
+      }
+      res.json({ snapshot });
+    } catch (err) {
+      sendRouteError(res, err, 400, 'Failed to update product availability status.');
     }
   });
 
@@ -1358,19 +1613,22 @@ export function createApp(options: CreateAppOptions = {}) {
         'accepted',
         'preparing',
         'ready',
+        'out_for_delivery',
         'completed',
         'rejected',
         'cancelled',
       ];
-      const status = String((req.body as { status?: string }).status || '').trim() as StorefrontOrderStatus;
+      const body = req.body as { status?: string; note?: string };
+      const status = String(body.status || '').trim() as StorefrontOrderStatus;
+      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : undefined;
       if (!VALID_STATUSES.includes(status)) {
         res.status(400).json({ error: 'Valid order status is required.' });
         return;
       }
       const snapshot =
         ctx.mode === 'demo'
-          ? demoUpdateOrderStatus(req.params.id, status)
-          : await db.dbUpdateOrderStatus(ctx.user, req.params.id, status, ctx.businessId);
+          ? demoUpdateOrderStatus(req.params.id, status, note)
+          : await db.dbUpdateOrderStatus(ctx.user, req.params.id, status, ctx.businessId, note);
       if (!snapshot) {
         res.status(404).json({ error: 'Order not found.' });
         return;

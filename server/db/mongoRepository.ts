@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { User } from '@supabase/supabase-js';
 import type { ClientSession, Db, Document, Filter, FindOptions, Sort, UpdateFilter } from 'mongodb';
 import type {
@@ -20,6 +20,8 @@ import type {
   LanguageCode,
   PaymentRecord,
   ProductRecord,
+  PublicStorefrontPayload,
+  PublicStorefrontUnavailablePayload,
   SaleItemRecord,
   SaleRecord,
   SalesReturnRecord,
@@ -27,6 +29,7 @@ import type {
   StorefrontOrderItemRecord,
   StorefrontOrderRecord,
   StorefrontOrderStatus,
+  StorefrontOrderStatusHistoryEntry,
   SupportTicketItem,
 } from '../../shared/types.ts';
 import {
@@ -194,10 +197,10 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     const now = nowIso();
 
     const profilesCol = col(db, MONGO_COLLECTIONS.profiles);
-    await profilesCol.updateOne(
-      { supabaseUserId },
-      {
-        $setOnInsert: {
+    const existing = await profilesCol.findOne({ supabaseUserId }, sessionOpts(session));
+    if (!existing) {
+      await profilesCol.insertOne(
+        {
           id: supabaseUserId,
           supabaseUserId,
           fullName,
@@ -208,9 +211,9 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           createdAt: now,
           updatedAt: now,
         },
-      },
-      { upsert: true, ...(sessionOpts(session) || {}) }
-    );
+        sessionOpts(session)
+      );
+    }
 
     return { fullName, mobile, prefLang, meta };
   }
@@ -243,6 +246,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         location: params.businessLocation.trim(),
         address: '',
         phone: params.mobileNumber.trim(),
+        whatsappNumber: params.mobileNumber.trim(),
         logoUrl: '',
         currency: 'INR',
         preferredLanguage: params.preferredLanguage,
@@ -279,9 +283,14 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         openingHours: '9:00 AM - 9:00 PM',
         address: params.businessLocation.trim(),
         contactNumber: params.mobileNumber.trim(),
+        whatsappNumber: params.mobileNumber.trim(),
+        shopkeeperName: params.ownerName.trim(),
+        logoUrl: '',
         websiteUrl: '',
         categories: [],
         isPublished: false,
+        isTemporarilyUnavailable: false,
+        deliveryFee: 0,
         publicSlug: slug,
         allowPickup: true,
         allowDelivery: true,
@@ -412,6 +421,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         location: String(bizRow.location || ''),
         address: String(bizRow.address || ''),
         phone: String(bizRow.phone || ''),
+        whatsappNumber: String(bizRow.whatsappNumber || bizRow.phone || ''),
         preferredLanguage: (bizRow.preferredLanguage || prefLang) as LanguageCode,
         currency: String(bizRow.currency || 'INR'),
         gstRegistered: Boolean(bizRow.gstRegistered),
@@ -466,7 +476,12 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       .find({ businessId: bizId }, sessionOpts(session))
       .toArray();
     const q = clean.toLowerCase();
-    const match = existingList.find((c) => String(c.name || '').trim().toLowerCase() === q);
+    const phoneDigits = phone.replace(/\D/g, '');
+    const match =
+      (phoneDigits.length >= 6
+        ? existingList.find((c) => String(c.phone || '').replace(/\D/g, '') === phoneDigits)
+        : undefined) ||
+      existingList.find((c) => String(c.name || '').trim().toLowerCase() === q);
     if (match) return String(match.id);
 
     const id = newId();
@@ -617,13 +632,18 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       unit: String(p.unit || 'pcs'),
       purchasePrice: num(p.purchasePrice),
       sellingPrice: num(p.sellingPrice),
+      originalPrice: p.originalPrice !== undefined && p.originalPrice !== null ? num(p.originalPrice) : undefined,
       openingStock: num(p.openingStock),
       availableStock: num(p.availableStock),
       minStockLevel: num(p.minStockLevel),
       isActive: p.isActive !== false,
       description: typeof p.description === 'string' ? p.description : '',
       imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
+      additionalImages: Array.isArray(p.additionalImages)
+        ? p.additionalImages.filter((x): x is string => typeof x === 'string')
+        : [],
       showInStorefront: p.showInStorefront !== false,
+      availableForOrdering: p.availableForOrdering !== false,
       updatedAt: String(p.updatedAt),
     }));
 
@@ -791,9 +811,14 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           openingHours: String(cardRow.openingHours || '9:00 AM - 9:00 PM'),
           address: String(cardRow.address || business.address || business.location),
           contactNumber: String(cardRow.contactNumber || business.phone),
+          whatsappNumber: String(cardRow.whatsappNumber || business.whatsappNumber || ''),
+          shopkeeperName: String(cardRow.shopkeeperName || business.ownerName || ''),
+          logoUrl: String(cardRow.logoUrl || business.logoUrl || ''),
           websiteUrl: String(cardRow.websiteUrl || ''),
           categories: Array.isArray(cardRow.categories) ? cardRow.categories.map(String) : [],
           isPublished: Boolean(cardRow.isPublished),
+          isTemporarilyUnavailable: Boolean(cardRow.isTemporarilyUnavailable),
+          deliveryFee: num(cardRow.deliveryFee, 0),
           publicSlug: String(cardRow.publicSlug || business.slug),
           allowPickup: cardRow.allowPickup !== false,
           allowDelivery: cardRow.allowDelivery !== false,
@@ -808,9 +833,14 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           openingHours: '9:00 AM - 9:00 PM',
           address: business.address || business.location,
           contactNumber: business.phone,
+          whatsappNumber: business.whatsappNumber || '',
+          shopkeeperName: business.ownerName || '',
+          logoUrl: business.logoUrl || '',
           websiteUrl: '',
           categories: [],
           isPublished: false,
+          isTemporarilyUnavailable: false,
+          deliveryFee: 0,
           publicSlug: business.slug,
           allowPickup: true,
           allowDelivery: true,
@@ -873,6 +903,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         orderId: oid,
         productId: oi.productId ? String(oi.productId) : null,
         productName: String(oi.productName),
+        imageUrl: typeof oi.imageUrl === 'string' ? oi.imageUrl : '',
         quantity: num(oi.quantity),
         unit: String(oi.unit || 'pcs'),
         unitPrice: num(oi.unitPrice),
@@ -887,13 +918,23 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       orderCode: String(o.orderCode),
       customerName: String(o.customerName),
       customerPhone: String(o.customerPhone),
+      customerEmail: String(o.customerEmail || ''),
       customerAddress: String(o.customerAddress || ''),
+      landmark: String(o.landmark || ''),
       fulfillmentType: o.fulfillmentType as StorefrontOrderRecord['fulfillmentType'],
       paymentMethod: o.paymentMethod as StorefrontOrderRecord['paymentMethod'],
+      paymentStatus: (o.paymentStatus || 'unpaid') as StorefrontOrderRecord['paymentStatus'],
       notes: String(o.notes || ''),
       status: o.status as StorefrontOrderRecord['status'],
+      subtotalAmount:
+        o.subtotalAmount !== undefined && o.subtotalAmount !== null
+          ? num(o.subtotalAmount)
+          : num(o.totalAmount),
+      deliveryFee: num(o.deliveryFee, 0),
       totalAmount: num(o.totalAmount),
       saleId: o.saleId ? String(o.saleId) : null,
+      trackingToken: String(o.trackingToken || ''),
+      statusHistory: Array.isArray(o.statusHistory) ? (o.statusHistory as StorefrontOrderStatusHistoryEntry[]) : [],
       items: orderItemsMap.get(String(o.id)) || [],
       createdAt: String(o.createdAt),
       updatedAt: String(o.updatedAt),
@@ -1057,6 +1098,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         if (patch.location !== undefined) updates.location = patch.location.trim();
         if (patch.address !== undefined) updates.address = patch.address.trim();
         if (patch.phone !== undefined) updates.phone = patch.phone.trim();
+        if (patch.whatsappNumber !== undefined) updates.whatsappNumber = patch.whatsappNumber.trim();
         if (patch.preferredLanguage) updates.preferredLanguage = patch.preferredLanguage;
         if (typeof patch.gstRegistered === 'boolean') updates.gstRegistered = patch.gstRegistered;
         if (patch.gstin !== undefined) updates.gstin = patch.gstin.trim();
@@ -1916,11 +1958,15 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         unit?: string;
         purchasePrice?: number;
         sellingPrice?: number;
+        originalPrice?: number;
         availableStock: number;
         minStockLevel?: number;
         description?: string;
         imageUrl?: string;
+        additionalImages?: string[];
         showInStorefront?: boolean;
+        availableForOrdering?: boolean;
+        isActive?: boolean;
         mode?: 'set' | 'add' | 'subtract';
       },
       requestedBusinessId?: string
@@ -1975,10 +2021,18 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           if (input.unit?.trim()) updates.unit = input.unit.trim();
           if (input.purchasePrice !== undefined) updates.purchasePrice = roundCurrency(input.purchasePrice);
           if (input.sellingPrice !== undefined) updates.sellingPrice = roundCurrency(input.sellingPrice);
+          if (input.originalPrice !== undefined) updates.originalPrice = roundCurrency(input.originalPrice);
           if (input.minStockLevel !== undefined) updates.minStockLevel = roundQty(input.minStockLevel);
           if (input.description !== undefined) updates.description = input.description.trim();
           if (input.imageUrl !== undefined) updates.imageUrl = input.imageUrl.trim();
+          if (Array.isArray(input.additionalImages)) {
+            updates.additionalImages = input.additionalImages.filter(Boolean).slice(0, 5);
+          }
           if (typeof input.showInStorefront === 'boolean') updates.showInStorefront = input.showInStorefront;
+          if (typeof input.availableForOrdering === 'boolean') {
+            updates.availableForOrdering = input.availableForOrdering;
+          }
+          if (typeof input.isActive === 'boolean') updates.isActive = input.isActive;
 
           await col(db, MONGO_COLLECTIONS.products).updateOne(
             { id: String(existing.id), businessId: biz.id },
@@ -2022,13 +2076,18 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               unit: input.unit?.trim() || 'pcs',
               purchasePrice: roundCurrency(input.purchasePrice ?? 0),
               sellingPrice: roundCurrency(input.sellingPrice ?? 0),
+              originalPrice: input.originalPrice !== undefined ? roundCurrency(input.originalPrice) : null,
               openingStock: stock,
               availableStock: stock,
               minStockLevel: roundQty(input.minStockLevel ?? 5),
-              isActive: true,
+              isActive: input.isActive !== false,
               description: input.description?.trim() || '',
               imageUrl: input.imageUrl?.trim() || '',
+              additionalImages: Array.isArray(input.additionalImages)
+                ? input.additionalImages.filter(Boolean).slice(0, 5)
+                : [],
               showInStorefront: input.showInStorefront !== false,
+              availableForOrdering: input.availableForOrdering !== false,
               createdAt: now,
               updatedAt: now,
             },
@@ -2097,6 +2156,26 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
 
         return buildSnapshotFromDb(db, user, biz.id, session);
       });
+    },
+
+    async dbSetProductActive(
+      user: User,
+      productId: string,
+      isActive: boolean,
+      requestedBusinessId?: string
+    ) {
+      const safeProdId = assertPlainString(productId, 'productId');
+      const db = await deps.getDb();
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const res = await col(db, MONGO_COLLECTIONS.products).updateOne(
+        { id: safeProdId, businessId: biz.id },
+        { $set: { isActive: Boolean(isActive), updatedAt: nowIso() } }
+      );
+      if (res.matchedCount === 0) return null;
+      await logAudit(db, biz.id, user.id, 'product', safeProdId, isActive ? 'product.restored' : 'product.archived', null, {
+        isActive: Boolean(isActive),
+      });
+      return buildSnapshotFromDb(db, user, biz.id);
     },
 
     async dbDeleteProduct(user: User, productId: string, requestedBusinessId?: string) {
@@ -2321,14 +2400,14 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     async dbUpsertBusinessCard(user: User, patch: Partial<BusinessCardRecord>, requestedBusinessId?: string) {
       const db = await deps.getDb();
       const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
-      const slug = (patch.publicSlug || biz.slug)
+      const existing = await col(db, MONGO_COLLECTIONS.business_cards).findOne({ businessId: biz.id });
+      const slug = (patch.publicSlug || String(existing?.publicSlug || '') || biz.slug)
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, '-')
         .replace(/^-|-$/g, '');
       const now = nowIso();
-      const existing = await col(db, MONGO_COLLECTIONS.business_cards).findOne({ businessId: biz.id });
       const payload: Record<string, unknown> = {
-        publicSlug: slug || biz.slug,
+        publicSlug: slug || String(existing?.publicSlug || biz.slug),
         updatedAt: now,
       };
       if (patch.templateId) payload.templateId = patch.templateId;
@@ -2339,9 +2418,18 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       if (patch.openingHours !== undefined) payload.openingHours = patch.openingHours;
       if (patch.address !== undefined) payload.address = patch.address;
       if (patch.contactNumber !== undefined) payload.contactNumber = patch.contactNumber;
+      if (patch.whatsappNumber !== undefined) payload.whatsappNumber = patch.whatsappNumber;
+      if (patch.shopkeeperName !== undefined) payload.shopkeeperName = patch.shopkeeperName;
+      if (patch.logoUrl !== undefined) payload.logoUrl = patch.logoUrl;
       if (patch.websiteUrl !== undefined) payload.websiteUrl = patch.websiteUrl;
       if (Array.isArray(patch.categories)) payload.categories = patch.categories;
       if (typeof patch.isPublished === 'boolean') payload.isPublished = patch.isPublished;
+      if (typeof patch.isTemporarilyUnavailable === 'boolean') {
+        payload.isTemporarilyUnavailable = patch.isTemporarilyUnavailable;
+      }
+      if (patch.deliveryFee !== undefined && Number.isFinite(Number(patch.deliveryFee))) {
+        payload.deliveryFee = Math.max(0, roundCurrency(Number(patch.deliveryFee)));
+      }
       if (typeof patch.allowPickup === 'boolean') payload.allowPickup = patch.allowPickup;
       if (typeof patch.allowDelivery === 'boolean') payload.allowDelivery = patch.allowDelivery;
 
@@ -2359,14 +2447,28 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           openingHours: '9:00 AM - 9:00 PM',
           address: biz.address || biz.location,
           contactNumber: biz.phone,
+          whatsappNumber: biz.whatsappNumber || '',
+          shopkeeperName: biz.ownerName || '',
+          logoUrl: biz.logoUrl || '',
           websiteUrl: '',
           categories: [],
           isPublished: false,
+          isTemporarilyUnavailable: false,
+          deliveryFee: 0,
           allowPickup: true,
           allowDelivery: true,
           createdAt: now,
           ...payload,
         });
+      }
+
+      const bizSync: Record<string, unknown> = {};
+      if (patch.logoUrl !== undefined) bizSync.logoUrl = patch.logoUrl;
+      if (patch.shopkeeperName !== undefined && patch.shopkeeperName.trim()) bizSync.ownerName = patch.shopkeeperName.trim();
+      if (patch.whatsappNumber !== undefined) bizSync.whatsappNumber = patch.whatsappNumber.trim();
+      if (Object.keys(bizSync).length > 0) {
+        bizSync.updatedAt = now;
+        await col(db, MONGO_COLLECTIONS.businesses).updateOne({ id: biz.id }, { $set: bizSync });
       }
 
       return buildSnapshotFromDb(db, user, biz.id);
@@ -2516,17 +2618,33 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       return all.find((t) => t.kind === kind && t.id === safeId) || null;
     },
 
-    async dbFetchPublicStorefront(slug: string) {
+    async dbFetchPublicStorefront(
+      slug: string
+    ): Promise<PublicStorefrontPayload | PublicStorefrontUnavailablePayload | null> {
       const safeSlug = assertPlainString(slug, 'slug');
       const db = await deps.getDb();
       const card = await col(db, MONGO_COLLECTIONS.business_cards).findOne({
         publicSlug: safeSlug,
-        isPublished: true,
       });
       if (!card) return null;
 
       const biz = await col(db, MONGO_COLLECTIONS.businesses).findOne({ id: String(card.businessId) });
       if (!biz) return null;
+
+      if (card.isPublished !== true || card.isTemporarilyUnavailable === true) {
+        return {
+          unavailable: true,
+          business: {
+            name: String(biz.name),
+            ownerName: String(card.shopkeeperName || biz.ownerName || ''),
+            phone: String(card.contactNumber || biz.phone || ''),
+            whatsappNumber: String(card.whatsappNumber || biz.whatsappNumber || ''),
+            logoUrl: String(card.logoUrl || biz.logoUrl || ''),
+            openingHours: String(card.openingHours || ''),
+            address: String(card.address || biz.address || biz.location || ''),
+          },
+        };
+      }
 
       const prods = await col(db, MONGO_COLLECTIONS.products)
         .find({ businessId: String(biz.id), isActive: true })
@@ -2535,17 +2653,18 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       return {
         business: {
           name: String(biz.name),
-          ownerName: String(biz.ownerName || ''),
+          ownerName: String(card.shopkeeperName || biz.ownerName || ''),
           businessType: String(biz.businessType || ''),
           location: String(biz.location || ''),
-          phone: String(biz.phone || ''),
-          address: String(biz.address || ''),
-          logoUrl: String(biz.logoUrl || ''),
+          phone: String(card.contactNumber || biz.phone || ''),
+          whatsappNumber: String(card.whatsappNumber || biz.whatsappNumber || ''),
+          address: String(card.address || biz.address || biz.location || ''),
+          logoUrl: String(card.logoUrl || biz.logoUrl || ''),
           slug: String(biz.slug || safeSlug),
         },
         card: {
           businessId: String(card.businessId),
-          templateId: String(card.templateId || 'golden-3d'),
+          templateId: String(card.templateId || 'golden-3d') as BusinessCardRecord['templateId'],
           primaryColor: String(card.primaryColor || '#EA580C'),
           accentColor: String(card.accentColor || '#F59E0B'),
           tagline: String(card.tagline || ''),
@@ -2553,13 +2672,19 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           openingHours: String(card.openingHours || ''),
           address: String(card.address || biz.address || biz.location || ''),
           contactNumber: String(card.contactNumber || biz.phone || ''),
+          whatsappNumber: String(card.whatsappNumber || biz.whatsappNumber || ''),
+          shopkeeperName: String(card.shopkeeperName || biz.ownerName || ''),
+          logoUrl: String(card.logoUrl || biz.logoUrl || ''),
           websiteUrl: String(card.websiteUrl || ''),
           categories: Array.isArray(card.categories) ? card.categories.map(String) : [],
           isPublished: true,
+          isTemporarilyUnavailable: false,
+          deliveryFee: num(card.deliveryFee, 0),
           publicSlug: String(card.publicSlug),
           allowPickup: card.allowPickup !== false,
           allowDelivery: card.allowDelivery !== false,
         },
+        onlinePaymentConfigured: false,
         products: prods
           .filter((p) => p.showInStorefront !== false)
           .map((p) => {
@@ -2570,11 +2695,17 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               brand: typeof p.brand === 'string' ? p.brand : '',
               description: typeof p.description === 'string' ? p.description : '',
               imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
+              additionalImages: Array.isArray(p.additionalImages)
+                ? p.additionalImages.filter((x): x is string => typeof x === 'string')
+                : [],
               category: String(p.category || 'General Groceries'),
               unit: String(p.unit || 'pcs'),
               sellingPrice: num(p.sellingPrice),
+              originalPrice:
+                p.originalPrice !== undefined && p.originalPrice !== null ? num(p.originalPrice) : undefined,
               availableStock: stock,
               inStock: stock > 0,
+              availableForOrdering: p.availableForOrdering !== false,
             };
           }),
       };
@@ -2990,7 +3121,9 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       input: {
         customerName: string;
         customerPhone: string;
+        customerEmail?: string;
         customerAddress?: string;
+        landmark?: string;
         fulfillmentType: 'pickup' | 'delivery';
         paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
         notes?: string;
@@ -3003,10 +3136,13 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
 
       return deps.withTransaction(async ({ db, session }) => {
         const card = await col(db, MONGO_COLLECTIONS.business_cards).findOne(
-          { publicSlug: safeSlug, isPublished: true },
+          { publicSlug: safeSlug },
           sessionOpts(session)
         );
         if (!card) return null;
+        if (card.isPublished !== true || card.isTemporarilyUnavailable === true) {
+          throw new Error('This store is currently unavailable for online orders.');
+        }
         const bizId = String(card.businessId);
 
         if (safeIdemKey) {
@@ -3024,18 +3160,31 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               orderCode: String(dup.orderCode),
               customerName: String(dup.customerName),
               customerPhone: String(dup.customerPhone),
+              customerEmail: String(dup.customerEmail || ''),
               customerAddress: String(dup.customerAddress || ''),
+              landmark: String(dup.landmark || ''),
               fulfillmentType: dup.fulfillmentType as StorefrontOrderRecord['fulfillmentType'],
               paymentMethod: dup.paymentMethod as StorefrontOrderRecord['paymentMethod'],
+              paymentStatus: (dup.paymentStatus || 'unpaid') as StorefrontOrderRecord['paymentStatus'],
               notes: String(dup.notes || ''),
               status: dup.status as StorefrontOrderRecord['status'],
+              subtotalAmount:
+                dup.subtotalAmount !== undefined && dup.subtotalAmount !== null
+                  ? num(dup.subtotalAmount)
+                  : num(dup.totalAmount),
+              deliveryFee: num(dup.deliveryFee, 0),
               totalAmount: num(dup.totalAmount),
               saleId: dup.saleId ? String(dup.saleId) : null,
+              trackingToken: String(dup.trackingToken || ''),
+              statusHistory: Array.isArray(dup.statusHistory)
+                ? (dup.statusHistory as StorefrontOrderStatusHistoryEntry[])
+                : [],
               items: dupItems.map((oi) => ({
                 id: String(oi.id),
                 orderId: String(oi.orderId),
                 productId: oi.productId ? String(oi.productId) : null,
                 productName: String(oi.productName),
+                imageUrl: typeof oi.imageUrl === 'string' ? oi.imageUrl : '',
                 quantity: num(oi.quantity),
                 unit: String(oi.unit),
                 unitPrice: num(oi.unitPrice),
@@ -3068,7 +3217,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           lineTotal: number;
           nextStock: number;
         }> = [];
-        let totalAmount = 0;
+        let subtotalAmount = 0;
 
         for (const item of input.items) {
           const pid = assertPlainString(item.productId, 'productId');
@@ -3083,6 +3232,9 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           );
           if (!prod) {
             throw new Error('One or more products are unavailable in this storefront.');
+          }
+          if (prod.availableForOrdering === false) {
+            throw new Error(`${String(prod.name)} is currently not available for online ordering.`);
           }
 
           const available = num(prod.availableStock);
@@ -3111,26 +3263,40 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
 
           const unitPrice = roundCurrency(num(prod.sellingPrice));
           const lineTotal = roundCurrency(unitPrice * qty);
-          totalAmount = roundCurrency(totalAmount + lineTotal);
+          subtotalAmount = roundCurrency(subtotalAmount + lineTotal);
           prepared.push({ product: prod, quantity: qty, unitPrice, lineTotal, nextStock });
         }
 
+        const deliveryFee =
+          input.fulfillmentType === 'delivery' ? Math.max(0, roundCurrency(num(card.deliveryFee, 0))) : 0;
+        const totalAmount = roundCurrency(subtotalAmount + deliveryFee);
         const orderCode = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+        const trackingToken = randomBytes(16).toString('hex');
         const orderId = newId();
         const now = nowIso();
+        const initialHistory: StorefrontOrderStatusHistoryEntry[] = [
+          { status: 'pending', note: 'Order placed via Mini Store', changedAt: now, actor: 'customer' },
+        ];
         const orderDoc = {
           id: orderId,
           businessId: bizId,
           orderCode,
           customerName: input.customerName.trim(),
           customerPhone: input.customerPhone.trim(),
+          customerEmail: input.customerEmail?.trim() || '',
           customerAddress: input.customerAddress?.trim() || '',
+          landmark: input.landmark?.trim() || '',
           fulfillmentType: input.fulfillmentType,
           paymentMethod: input.paymentMethod,
+          paymentStatus: 'unpaid' as const,
           notes: input.notes?.trim() || '',
           status: 'pending' as StorefrontOrderStatus,
+          subtotalAmount,
+          deliveryFee,
           totalAmount,
           saleId: null,
+          trackingToken,
+          statusHistory: initialHistory,
           idempotencyKey: safeIdemKey || null,
           createdAt: now,
           updatedAt: now,
@@ -3143,6 +3309,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           businessId: bizId,
           productId: String(p.product.id),
           productName: String(p.product.name),
+          imageUrl: typeof p.product.imageUrl === 'string' ? p.product.imageUrl : '',
           quantity: p.quantity,
           unit: String(p.product.unit || 'pcs'),
           unitPrice: p.unitPrice,
@@ -3194,18 +3361,26 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           orderCode: orderDoc.orderCode,
           customerName: orderDoc.customerName,
           customerPhone: orderDoc.customerPhone,
+          customerEmail: orderDoc.customerEmail,
           customerAddress: orderDoc.customerAddress,
+          landmark: orderDoc.landmark,
           fulfillmentType: orderDoc.fulfillmentType,
           paymentMethod: orderDoc.paymentMethod,
+          paymentStatus: orderDoc.paymentStatus,
           notes: orderDoc.notes,
           status: orderDoc.status,
+          subtotalAmount: orderDoc.subtotalAmount,
+          deliveryFee: orderDoc.deliveryFee,
           totalAmount: orderDoc.totalAmount,
           saleId: null,
+          trackingToken: orderDoc.trackingToken,
+          statusHistory: orderDoc.statusHistory,
           items: itemDocs.map((oi) => ({
             id: oi.id,
             orderId: oi.orderId,
             productId: oi.productId,
             productName: oi.productName,
+            imageUrl: oi.imageUrl,
             quantity: oi.quantity,
             unit: oi.unit,
             unitPrice: oi.unitPrice,
@@ -3217,11 +3392,17 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       });
     },
 
-    async dbFetchPublicStorefrontOrderStatus(slug: string, orderCode: string, phone: string) {
+    async dbFetchPublicStorefrontOrderStatus(
+      slug: string,
+      orderCode: string,
+      phone?: string,
+      token?: string
+    ) {
       const safeSlug = assertPlainString(slug, 'slug');
       const cleanCode = assertPlainString(orderCode, 'orderCode').toUpperCase();
-      const phoneDigits = phone.replace(/\D/g, '');
-      if (phoneDigits.length < 4) return null;
+      const phoneDigits = String(phone || '').replace(/\D/g, '');
+      const cleanToken = String(token || '').trim();
+      if (!cleanToken && phoneDigits.length < 4) return null;
 
       const db = await deps.getDb();
       const card = await col(db, MONGO_COLLECTIONS.business_cards).findOne({
@@ -3236,10 +3417,17 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       });
       if (!order) return null;
 
-      const storedDigits = String(order.customerPhone || '').replace(/\D/g, '');
-      const matched =
-        storedDigits === phoneDigits ||
-        (phoneDigits.length >= 4 && storedDigits.endsWith(phoneDigits.slice(-4)));
+      let matched = false;
+      if (cleanToken && order.trackingToken) {
+        const a = createHash('sha256').update(cleanToken, 'utf8').digest();
+        const b = createHash('sha256').update(String(order.trackingToken), 'utf8').digest();
+        matched = timingSafeEqual(a, b);
+      } else if (phoneDigits.length >= 4) {
+        const storedDigits = String(order.customerPhone || '').replace(/\D/g, '');
+        matched =
+          storedDigits === phoneDigits ||
+          (phoneDigits.length >= 4 && storedDigits.endsWith(phoneDigits.slice(-4)));
+      }
       if (!matched) return null;
 
       const [biz, items] = await Promise.all([
@@ -3254,9 +3442,19 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         status: order.status as StorefrontOrderStatus,
         fulfillmentType: order.fulfillmentType as StorefrontOrderRecord['fulfillmentType'],
         paymentMethod: order.paymentMethod as StorefrontOrderRecord['paymentMethod'],
+        paymentStatus: String(order.paymentStatus || 'unpaid'),
+        subtotalAmount:
+          order.subtotalAmount !== undefined && order.subtotalAmount !== null
+            ? num(order.subtotalAmount)
+            : num(order.totalAmount),
+        deliveryFee: num(order.deliveryFee, 0),
         totalAmount: num(order.totalAmount),
+        customerAddress: String(order.customerAddress || ''),
+        landmark: String(order.landmark || ''),
+        statusHistory: Array.isArray(order.statusHistory) ? order.statusHistory : [],
         items: items.map((i) => ({
           productName: String(i.productName),
+          imageUrl: typeof i.imageUrl === 'string' ? i.imageUrl : '',
           quantity: num(i.quantity),
           unit: String(i.unit),
           unitPrice: num(i.unitPrice),
@@ -3266,6 +3464,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         updatedAt: String(order.updatedAt),
         shopName: String(biz?.name || 'VyapaarVoice Store'),
         shopPhone: String(card.contactNumber || biz?.phone || ''),
+        shopWhatsapp: String(card.whatsappNumber || biz?.whatsappNumber || ''),
       };
     },
 
@@ -3273,9 +3472,20 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       user: User,
       orderId: string,
       status: StorefrontOrderStatus,
-      requestedBusinessId?: string
+      requestedBusinessId?: string,
+      note?: string
     ) {
       const safeOrderId = assertPlainString(orderId, 'orderId');
+      const ALLOWED_TRANSITIONS: Record<StorefrontOrderStatus, StorefrontOrderStatus[]> = {
+        pending: ['accepted', 'preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
+        accepted: ['preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
+        preparing: ['ready', 'out_for_delivery', 'completed', 'cancelled'],
+        ready: ['out_for_delivery', 'completed', 'cancelled'],
+        out_for_delivery: ['completed', 'cancelled'],
+        completed: [],
+        rejected: [],
+        cancelled: [],
+      };
       return deps.withTransaction(async ({ db, session }) => {
         const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId, session);
         const supabaseUserId = assertPlainString(user.id, 'user id');
@@ -3286,14 +3496,23 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         );
         if (!order) return null;
         if (order.status === status) return buildSnapshotFromDb(db, user, biz.id, session);
-        if (order.status === 'cancelled' || order.status === 'rejected' || order.status === 'completed') {
+        const currentStatus = order.status as StorefrontOrderStatus;
+        if (currentStatus === 'cancelled' || currentStatus === 'rejected' || currentStatus === 'completed') {
           throw new Error(`Order ${String(order.orderCode)} is already finalized (${String(order.status)}).`);
+        }
+        const allowedNext = ALLOWED_TRANSITIONS[currentStatus] || [];
+        if (!allowedNext.includes(status)) {
+          throw new Error(`Cannot transition order ${String(order.orderCode)} from ${currentStatus} to ${status}.`);
+        }
+        if (status === 'out_for_delivery' && order.fulfillmentType !== 'delivery') {
+          throw new Error(`Order ${String(order.orderCode)} is a pickup order and cannot be marked out for delivery.`);
         }
 
         const orderItems = await col(db, MONGO_COLLECTIONS.storefront_order_items)
           .find({ orderId: safeOrderId, businessId: biz.id }, sessionOpts(session))
           .toArray();
         let linkedSaleId: string | null = order.saleId ? String(order.saleId) : null;
+        let paymentStatus = String(order.paymentStatus || 'unpaid');
 
         if (status === 'rejected' || status === 'cancelled') {
           for (const oi of orderItems) {
@@ -3330,6 +3549,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
             }
           }
         } else if (status === 'completed' && !order.saleId) {
+          paymentStatus = 'paid';
           const customerId = await findOrCreateCustomer(
             db,
             biz.id,
@@ -3414,9 +3634,27 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           );
         }
 
+        const now = nowIso();
+        const prevHistory = Array.isArray(order.statusHistory)
+          ? (order.statusHistory as StorefrontOrderStatusHistoryEntry[])
+          : [];
+        const cleanNote = note?.trim() || undefined;
+        const nextHistory: StorefrontOrderStatusHistoryEntry[] = [
+          ...prevHistory,
+          { status, ...(cleanNote ? { note: cleanNote } : {}), changedAt: now, actor: 'shopkeeper' },
+        ];
+
         await col(db, MONGO_COLLECTIONS.storefront_orders).updateOne(
           { id: safeOrderId, businessId: biz.id },
-          { $set: { status, saleId: linkedSaleId, updatedAt: nowIso() } },
+          {
+            $set: {
+              status,
+              saleId: linkedSaleId,
+              paymentStatus,
+              statusHistory: nextHistory,
+              updatedAt: now,
+            },
+          },
           sessionOpts(session)
         );
 
@@ -3428,7 +3666,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           safeOrderId,
           `order.${status}`,
           null,
-          { orderCode: order.orderCode, status },
+          { orderCode: order.orderCode, status, note: cleanNote },
           session
         );
         return buildSnapshotFromDb(db, user, biz.id, session);
@@ -3557,6 +3795,7 @@ export const dbRecordCredit = defaultRepo.dbRecordCredit.bind(defaultRepo);
 export const dbRecordPayment = defaultRepo.dbRecordPayment.bind(defaultRepo);
 export const dbUpsertProduct = defaultRepo.dbUpsertProduct.bind(defaultRepo);
 export const dbAdjustStock = defaultRepo.dbAdjustStock.bind(defaultRepo);
+export const dbSetProductActive = defaultRepo.dbSetProductActive.bind(defaultRepo);
 export const dbDeleteProduct = defaultRepo.dbDeleteProduct.bind(defaultRepo);
 export const dbApplyAccountingFix = defaultRepo.dbApplyAccountingFix.bind(defaultRepo);
 export const dbCreateReminder = defaultRepo.dbCreateReminder.bind(defaultRepo);

@@ -1,15 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardList,
   Clock,
   Download,
   Loader2,
   MapPin,
+  MessageCircle,
+  Package,
   PackageCheck,
   Phone,
   Printer,
   RefreshCw,
+  Search,
   ShoppingBag,
   Truck,
   XCircle,
@@ -30,15 +35,38 @@ interface OrdersViewProps {
   onSnapshotUpdate: (snap: BusinessWorkspaceSnapshot) => void;
 }
 
-const STATUS_STYLE: Record<StorefrontOrderStatus, string> = {
-  pending: 'bg-amber-100 text-amber-950 border-amber-300',
-  accepted: 'bg-orange-100 text-orange-950 border-orange-300',
-  preparing: 'bg-yellow-100 text-yellow-950 border-yellow-300',
-  ready: 'bg-emerald-100 text-emerald-900 border-emerald-300',
-  completed: 'bg-emerald-600 text-white border-emerald-700',
-  rejected: 'bg-red-100 text-red-800 border-red-300',
-  cancelled: 'bg-stone-200 text-stone-700 border-stone-300',
+const STATUS_META: Record<
+  StorefrontOrderStatus,
+  { label: string; textClass: string; Icon: React.ComponentType<{ className?: string }> }
+> = {
+  pending: { label: 'Pending Confirmation', textClass: 'text-amber-800', Icon: Clock },
+  accepted: { label: 'Accepted', textClass: 'text-orange-700', Icon: CheckCircle2 },
+  preparing: { label: 'Preparing / Packing', textClass: 'text-amber-900', Icon: Package },
+  ready: { label: 'Ready', textClass: 'text-emerald-700', Icon: PackageCheck },
+  out_for_delivery: { label: 'Out for Delivery', textClass: 'text-orange-800', Icon: Truck },
+  completed: { label: 'Completed', textClass: 'text-emerald-800', Icon: CheckCircle2 },
+  rejected: { label: 'Rejected', textClass: 'text-red-700', Icon: XCircle },
+  cancelled: { label: 'Cancelled', textClass: 'text-stone-600', Icon: XCircle },
 };
+
+function normalizeWaPhone(phone?: string): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return `91${digits}`;
+  return digits;
+}
+
+function isSafeImgUrl(url?: string): boolean {
+  if (!url) return false;
+  if (url.startsWith('/')) return true;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 export const OrdersView: React.FC<OrdersViewProps> = ({
   snapshot,
@@ -46,33 +74,45 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   apiHeaders,
   onSnapshotUpdate,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'pending' | 'active' | 'completed' | 'closed'>('all');
+  const [filter, setFilter] = useState<'all' | 'pending' | 'active' | 'out_for_delivery' | 'completed' | 'closed'>('all');
+  const [searchTerm, setSearchTerm] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [noteByOrderId, setNoteByOrderId] = useState<Record<string, string>>({});
+  const [expandedHistory, setExpandedHistory] = useState<Record<string, boolean>>({});
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   const orders = snapshot.orders || [];
-
-  const filteredOrders = useMemo(() => {
-    return orders.filter((o) => {
-      if (filter === 'pending') return o.status === 'pending';
-      if (filter === 'active') return ['accepted', 'preparing', 'ready'].includes(o.status);
-      if (filter === 'completed') return o.status === 'completed';
-      if (filter === 'closed') return ['rejected', 'cancelled'].includes(o.status);
-      return true;
-    });
-  }, [orders, filter]);
 
   const counts = useMemo(() => {
     return {
       all: orders.length,
       pending: orders.filter((o) => o.status === 'pending').length,
       active: orders.filter((o) => ['accepted', 'preparing', 'ready'].includes(o.status)).length,
+      out_for_delivery: orders.filter((o) => o.status === 'out_for_delivery').length,
       completed: orders.filter((o) => o.status === 'completed').length,
       closed: orders.filter((o) => ['rejected', 'cancelled'].includes(o.status)).length,
     };
   }, [orders]);
+
+  const filteredOrders = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return orders.filter((o) => {
+      if (filter === 'pending' && o.status !== 'pending') return false;
+      if (filter === 'active' && !['accepted', 'preparing', 'ready'].includes(o.status)) return false;
+      if (filter === 'out_for_delivery' && o.status !== 'out_for_delivery') return false;
+      if (filter === 'completed' && o.status !== 'completed') return false;
+      if (filter === 'closed' && !['rejected', 'cancelled'].includes(o.status)) return false;
+      if (!q) return true;
+      return (
+        o.orderCode.toLowerCase().includes(q) ||
+        o.customerName.toLowerCase().includes(q) ||
+        o.customerPhone.toLowerCase().includes(q)
+      );
+    });
+  }, [orders, filter, searchTerm]);
 
   const handleRefreshOrders = async () => {
     setRefreshing(true);
@@ -95,25 +135,31 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setBusyId(order.id);
     setError(null);
     setStatusMsg(null);
+    const note = (noteByOrderId[order.id] || '').trim() || undefined;
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>(
         `/api/orders/${order.id}/status`,
         {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json', ...apiHeaders },
-          body: JSON.stringify({ status: nextStatus }),
+          body: JSON.stringify({ status: nextStatus, note }),
         }
       );
       if (!json.snapshot) throw new Error('Order update did not return updated workspace.');
       onSnapshotUpdate(json.snapshot);
+      setNoteByOrderId((prev) => {
+        const copy = { ...prev };
+        delete copy[order.id];
+        return copy;
+      });
       if (nextStatus === 'completed') {
         setStatusMsg(
-          `Order ${order.orderCode} completed! Sale invoice and Cash payment logged automatically without double-deducting inventory.`
+          `Order ${order.orderCode} completed! Sale invoice and payment recorded automatically without double-deducting inventory.`
         );
       } else if (nextStatus === 'rejected' || nextStatus === 'cancelled') {
         setStatusMsg(`Order ${order.orderCode} marked ${nextStatus}. Reserved stock has been restored.`);
       } else {
-        setStatusMsg(`Order ${order.orderCode} updated to ${nextStatus}.`);
+        setStatusMsg(`Order ${order.orderCode} updated to ${STATUS_META[nextStatus].label}.`);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update order status.');
@@ -133,7 +179,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         </div>
       )}
 
-      <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
+      <div className="vv-surface-3d rounded-2xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-4">
           <div className="flex items-center gap-2.5">
             <ClipboardList className="w-5 h-5 text-orange-600" />
@@ -148,40 +194,56 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             type="button"
             disabled={refreshing}
             onClick={() => void handleRefreshOrders()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl hover:bg-amber-100/70"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 text-orange-600 ${refreshing ? 'animate-spin' : ''}`} />
             <span>Refresh Queue</span>
           </button>
         </div>
 
-        <div className="flex flex-wrap gap-2 text-xs">
-          {[
-            { key: 'all', label: `All (${counts.all})` },
-            { key: 'pending', label: `Pending (${counts.pending})` },
-            { key: 'active', label: `In Progress (${counts.active})` },
-            { key: 'completed', label: `Completed (${counts.completed})` },
-            { key: 'closed', label: `Rejected / Cancelled (${counts.closed})` },
-          ].map((tab) => (
-            <button
-              key={tab.key}
-              type="button"
-              onClick={() => setFilter(tab.key as typeof filter)}
-              className={`px-3.5 py-1.5 min-h-[36px] rounded-xl font-semibold border transition-colors ${
-                filter === tab.key
-                  ? 'vv-amber-glow text-white border-transparent'
-                  : 'bg-[#FFFDF5] border-amber-300/80 text-[#4A321F] hover:bg-amber-100/70'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-2 text-xs">
+            {(
+              [
+                { key: 'all', label: `All (${counts.all})` },
+                { key: 'pending', label: `Pending (${counts.pending})` },
+                { key: 'active', label: `In Progress (${counts.active})` },
+                { key: 'out_for_delivery', label: `Out for Delivery (${counts.out_for_delivery})` },
+                { key: 'completed', label: `Completed (${counts.completed})` },
+                { key: 'closed', label: `Rejected / Cancelled (${counts.closed})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setFilter(tab.key)}
+                className={`px-3.5 py-2 min-h-[38px] rounded-xl font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                  filter === tab.key
+                    ? 'vv-amber-glow text-white border-transparent'
+                    : 'bg-[#FFFDF5] border-amber-300/80 text-[#4A321F] hover:bg-amber-100/70'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full md:w-64 shrink-0">
+            <Search className="w-3.5 h-3.5 text-[#8A6743] absolute left-3 top-3" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Search code, customer, phone..."
+              className="w-full pl-8 pr-3 py-2 min-h-[38px] text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+            />
+          </div>
         </div>
 
         {filteredOrders.length === 0 ? (
           <div className="py-12 text-center space-y-2 border border-dashed border-amber-300 rounded-2xl vv-surface-butter">
             <ShoppingBag className="w-8 h-8 text-orange-600 mx-auto" />
-            <p className="text-sm font-semibold text-[#291D14]">No orders in this filter</p>
+            <p className="text-sm font-semibold text-[#291D14]">No orders match this filter</p>
             <p className="text-xs text-[#6E4E37]">
               Share your Digital Business Card QR code so customers can place pickup or delivery orders directly from your catalogue.
             </p>
@@ -190,6 +252,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           <div className="space-y-4">
             {filteredOrders.map((order) => {
               const isBusy = busyId === order.id;
+              const statusMeta = STATUS_META[order.status] || STATUS_META.pending;
+              const StatusIcon = statusMeta.Icon;
+              const waDigits = normalizeWaPhone(order.customerPhone);
+              const historyOpen = Boolean(expandedHistory[order.id]);
+
               return (
                 <div
                   key={order.id}
@@ -197,51 +264,76 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   className="vv-print-white p-5 bg-[#FFFDF5] border border-amber-300/85 rounded-2xl space-y-4"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3 border-b border-amber-200/70 pb-3">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-bold text-sm text-[#291D14]">{order.orderCode}</span>
-                        <span
-                          className={`px-2.5 py-0.5 text-[11px] font-bold uppercase rounded-full border ${
-                            STATUS_STYLE[order.status]
-                          }`}
-                        >
-                          {order.status}
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="font-mono font-bold text-base text-[#291D14]">{order.orderCode}</span>
+                        <span className={`inline-flex items-center gap-1 text-xs font-bold ${statusMeta.textClass}`}>
+                          <StatusIcon className="w-3.5 h-3.5" />
+                          <span>{statusMeta.label}</span>
                         </span>
-                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#7C2D12] bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg">
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#7C2D12]">
                           {order.fulfillmentType === 'delivery' ? (
-                            <Truck className="w-3 h-3" />
+                            <Truck className="w-3.5 h-3.5" />
                           ) : (
-                            <ShoppingBag className="w-3 h-3" />
+                            <ShoppingBag className="w-3.5 h-3.5" />
                           )}
                           <span>{order.fulfillmentType === 'delivery' ? 'Home Delivery' : 'Store Pickup'}</span>
                         </span>
                       </div>
-                      <div className="text-xs text-[#4A321F] flex flex-wrap items-center gap-3">
+
+                      <div className="text-xs text-[#4A321F] flex flex-wrap items-center gap-x-4 gap-y-1">
                         <span className="font-semibold text-[#291D14]">{order.customerName}</span>
-                        <span className="inline-flex items-center gap-1">
-                          <Phone className="w-3 h-3 text-orange-600" />
-                          {order.customerPhone}
-                        </span>
+                        <a
+                          href={`tel:${order.customerPhone}`}
+                          className="inline-flex items-center gap-1 text-orange-700 font-semibold hover:underline"
+                        >
+                          <Phone className="w-3 h-3" />
+                          <span>{order.customerPhone}</span>
+                        </a>
+                        {waDigits && (
+                          <a
+                            href={`https://wa.me/${waDigits}?text=${encodeURIComponent(
+                              `Hello ${order.customerName}, update on your order ${order.orderCode} from ${snapshot.business.name}: ${statusMeta.label}.`
+                            )}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="no-print inline-flex items-center gap-1 text-emerald-700 font-semibold hover:underline"
+                          >
+                            <MessageCircle className="w-3 h-3" />
+                            <span>WhatsApp</span>
+                          </a>
+                        )}
+                        {order.customerEmail && <span className="text-[#6E4E37]">{order.customerEmail}</span>}
                         <span className="inline-flex items-center gap-1 text-[#6E4E37]">
                           <Clock className="w-3 h-3" />
-                          {new Date(order.createdAt).toLocaleString('en-IN')}
+                          <span>{new Date(order.createdAt).toLocaleString('en-IN')}</span>
                         </span>
                       </div>
-                      {order.customerAddress && (
-                        <div className="text-xs text-[#5C4328] inline-flex items-start gap-1">
+
+                      {(order.customerAddress || order.landmark) && (
+                        <div className="text-xs text-[#5C4328] flex items-start gap-1.5">
                           <MapPin className="w-3.5 h-3.5 text-orange-600 shrink-0 mt-0.5" />
-                          <span>{order.customerAddress}</span>
+                          <span>
+                            {order.customerAddress}
+                            {order.landmark ? ` (Landmark: ${order.landmark})` : ''}
+                          </span>
                         </div>
                       )}
                     </div>
 
-                    <div className="text-right">
+                    <div className="text-right shrink-0">
                       <div className="text-[11px] text-[#6E4E37] uppercase">
-                        {order.paymentMethod.replace(/_/g, ' ')}
+                        {order.paymentMethod.replace(/_/g, ' ')} · {order.paymentStatus || 'unpaid'}
                       </div>
                       <div className="text-xl font-bold font-mono text-[#C2410C] tabular-nums">
                         ₹{order.totalAmount.toLocaleString('en-IN')}
                       </div>
+                      {(order.subtotalAmount !== undefined || (order.deliveryFee && order.deliveryFee > 0)) && (
+                        <div className="text-[11px] text-[#6E4E37] font-mono tabular-nums">
+                          Items ₹{(order.subtotalAmount ?? order.totalAmount).toLocaleString('en-IN')}
+                          {order.deliveryFee ? ` + Del ₹${order.deliveryFee.toLocaleString('en-IN')}` : ''}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -257,20 +349,40 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-amber-100">
-                        {order.items.map((it) => (
-                          <tr key={it.id}>
-                            <td className="py-1.5 pr-3 font-medium text-[#291D14]">{it.productName}</td>
-                            <td className="py-1.5 pr-3 text-right font-mono tabular-nums">
-                              {it.quantity} {it.unit}
-                            </td>
-                            <td className="py-1.5 pr-3 text-right font-mono tabular-nums">
-                              ₹{it.unitPrice.toLocaleString('en-IN')}
-                            </td>
-                            <td className="py-1.5 text-right font-mono font-bold tabular-nums">
-                              ₹{it.lineTotal.toLocaleString('en-IN')}
-                            </td>
-                          </tr>
-                        ))}
+                        {order.items.map((it) => {
+                          const hasImg = isSafeImgUrl(it.imageUrl) && !brokenImages[it.id];
+                          return (
+                            <tr key={it.id}>
+                              <td className="py-2 pr-3 font-medium text-[#291D14]">
+                                <div className="flex items-center gap-2">
+                                  {hasImg ? (
+                                    <img
+                                      src={it.imageUrl}
+                                      alt={it.productName}
+                                      referrerPolicy="no-referrer"
+                                      onError={() => setBrokenImages((prev) => ({ ...prev, [it.id]: true }))}
+                                      className="w-8 h-8 rounded-lg object-cover border border-amber-200 shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-8 h-8 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                                      <Package className="w-3.5 h-3.5 text-amber-700/60" />
+                                    </div>
+                                  )}
+                                  <span>{it.productName}</span>
+                                </div>
+                              </td>
+                              <td className="py-2 pr-3 text-right font-mono tabular-nums">
+                                {it.quantity} {it.unit}
+                              </td>
+                              <td className="py-2 pr-3 text-right font-mono tabular-nums">
+                                ₹{it.unitPrice.toLocaleString('en-IN')}
+                              </td>
+                              <td className="py-2 text-right font-mono font-bold tabular-nums">
+                                ₹{it.lineTotal.toLocaleString('en-IN')}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -278,6 +390,47 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   {order.notes && (
                     <div className="text-xs text-[#5C4328] bg-amber-50/70 px-3 py-2 rounded-xl border border-amber-200/60">
                       <strong>Customer Note:</strong> {order.notes}
+                    </div>
+                  )}
+
+                  {/* Optional Status Note & History Toggle */}
+                  {!['completed', 'rejected', 'cancelled'].includes(order.status) && (
+                    <div className="no-print">
+                      <input
+                        type="text"
+                        value={noteByOrderId[order.id] || ''}
+                        onChange={(e) =>
+                          setNoteByOrderId((prev) => ({ ...prev, [order.id]: e.target.value }))
+                        }
+                        placeholder="Optional status note (e.g., Rider Rajesh left, or Item out of stock reason)..."
+                        className="w-full px-3 py-2 text-xs bg-white border border-amber-200 rounded-xl"
+                      />
+                    </div>
+                  )}
+
+                  {order.statusHistory && order.statusHistory.length > 0 && (
+                    <div className="no-print text-xs">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedHistory((prev) => ({ ...prev, [order.id]: !prev[order.id] }))
+                        }
+                        className="inline-flex items-center gap-1 font-semibold text-[#7C2D12] hover:underline"
+                      >
+                        {historyOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        <span>Status History ({order.statusHistory.length})</span>
+                      </button>
+                      {historyOpen && (
+                        <div className="mt-2 space-y-1 pl-3 border-l border-amber-300">
+                          {order.statusHistory.map((h, idx) => (
+                            <div key={`${h.changedAt}-${idx}`} className="text-[11px] text-[#5C4328]">
+                              <strong className="uppercase">{h.status.replace(/_/g, ' ')}</strong> ·{' '}
+                              {new Date(h.changedAt).toLocaleString('en-IN')}
+                              {h.note ? ` — ${h.note}` : ''}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -290,7 +443,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleUpdateStatus(order, 'accepted')}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap"
                           >
                             {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                             <span>Accept Order</span>
@@ -299,7 +452,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleUpdateStatus(order, 'rejected')}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-red-50 text-red-700 border border-red-200 rounded-xl hover:bg-red-100"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-red-50 text-red-700 border border-red-200 rounded-xl hover:bg-red-100 whitespace-nowrap"
                           >
                             <XCircle className="w-3.5 h-3.5" />
                             <span>Reject &amp; Restore Stock</span>
@@ -311,7 +464,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleUpdateStatus(order, 'preparing')}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap"
                         >
                           {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                           <span>Mark Preparing</span>
@@ -322,20 +475,32 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleUpdateStatus(order, 'ready')}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap"
                         >
                           {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                           <PackageCheck className="w-3.5 h-3.5" />
                           <span>Mark Ready</span>
                         </button>
                       )}
-                      {['accepted', 'preparing', 'ready'].includes(order.status) && (
+                      {order.status === 'ready' && order.fulfillmentType === 'delivery' && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleUpdateStatus(order, 'out_for_delivery')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap"
+                        >
+                          {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          <Truck className="w-3.5 h-3.5" />
+                          <span>Out for Delivery</span>
+                        </button>
+                      )}
+                      {['accepted', 'preparing', 'ready', 'out_for_delivery'].includes(order.status) && (
                         <>
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleUpdateStatus(order, 'completed')}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold bg-emerald-600 text-white rounded-xl hover:bg-emerald-700"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold bg-emerald-600 text-white rounded-xl hover:bg-emerald-700 whitespace-nowrap"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>Complete &amp; Record Sale</span>
@@ -344,7 +509,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleUpdateStatus(order, 'cancelled')}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-stone-100 text-stone-700 border border-stone-300 rounded-xl hover:bg-stone-200"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-stone-100 text-stone-700 border border-stone-300 rounded-xl hover:bg-stone-200 whitespace-nowrap"
                           >
                             <span>Cancel &amp; Restore Stock</span>
                           </button>
@@ -356,7 +521,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       <button
                         type="button"
                         onClick={() => printTargetOnly(`vv-order-slip-${order.id}`)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200 whitespace-nowrap"
                       >
                         <Printer className="w-3.5 h-3.5" />
                         <span>Print Slip</span>
@@ -364,7 +529,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       <button
                         type="button"
                         onClick={() => downloadOrderSlipPdf(snapshot.business, order)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 whitespace-nowrap"
                       >
                         <Download className="w-3.5 h-3.5 text-orange-600" />
                         <span>Save PDF</span>

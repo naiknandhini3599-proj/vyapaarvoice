@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import type {
   AiConversationRecord,
@@ -18,6 +19,8 @@ import type {
   LanguageCode,
   PaymentRecord,
   ProductRecord,
+  PublicStorefrontPayload,
+  PublicStorefrontUnavailablePayload,
   SaleItemRecord,
   SaleRecord,
   SalesReturnRecord,
@@ -25,6 +28,7 @@ import type {
   StorefrontOrderItemRecord,
   StorefrontOrderRecord,
   StorefrontOrderStatus,
+  StorefrontOrderStatusHistoryEntry,
   SupportTicketItem,
 } from '../shared/types.ts';
 import {
@@ -340,6 +344,7 @@ export async function ensureUserBusiness(
       location: bizRow.location || '',
       address: bizRow.address || '',
       phone: bizRow.phone || '',
+      whatsappNumber: typeof bizRow.whatsapp_number === 'string' ? bizRow.whatsapp_number : '',
       preferredLanguage: (bizRow.preferred_language || prefLang) as LanguageCode,
       currency: bizRow.currency || 'INR',
       gstRegistered: Boolean(bizRow.gst_registered),
@@ -441,13 +446,16 @@ export async function fetchWorkspaceSnapshot(
     unit: p.unit || 'pcs',
     purchasePrice: num(p.purchase_price),
     sellingPrice: num(p.selling_price),
+    originalPrice: p.original_price !== null && p.original_price !== undefined ? num(p.original_price) : undefined,
     openingStock: num(p.opening_stock),
     availableStock: num(p.available_stock),
     minStockLevel: num(p.min_stock_level),
     isActive: p.is_active !== false,
     description: typeof p.description === 'string' ? p.description : '',
     imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+    additionalImages: Array.isArray(p.additional_images) ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string') : [],
     showInStorefront: p.show_in_storefront !== false,
+    availableForOrdering: p.available_for_ordering !== false,
     updatedAt: p.updated_at,
   }));
 
@@ -598,9 +606,14 @@ export async function fetchWorkspaceSnapshot(
         openingHours: cardRow.opening_hours || '9:00 AM - 9:00 PM',
         address: cardRow.address || business.address || business.location,
         contactNumber: cardRow.contact_number || business.phone,
+        whatsappNumber: cardRow.whatsapp_number || business.whatsappNumber || '',
+        shopkeeperName: cardRow.shopkeeper_name || business.ownerName || '',
+        logoUrl: cardRow.logo_url || business.logoUrl || '',
         websiteUrl: cardRow.website_url || '',
         categories: Array.isArray(cardRow.categories) ? cardRow.categories : [],
         isPublished: Boolean(cardRow.is_published),
+        isTemporarilyUnavailable: Boolean(cardRow.is_temporarily_unavailable),
+        deliveryFee: num(cardRow.delivery_fee, 0),
         publicSlug: cardRow.public_slug || business.slug,
         allowPickup: cardRow.allow_pickup !== false,
         allowDelivery: cardRow.allow_delivery !== false,
@@ -615,9 +628,14 @@ export async function fetchWorkspaceSnapshot(
         openingHours: '9:00 AM - 9:00 PM',
         address: business.address || business.location,
         contactNumber: business.phone,
+        whatsappNumber: business.whatsappNumber || '',
+        shopkeeperName: business.ownerName || '',
+        logoUrl: business.logoUrl || '',
         websiteUrl: '',
         categories: [],
         isPublished: false,
+        isTemporarilyUnavailable: false,
+        deliveryFee: 0,
         publicSlug: business.slug,
         allowPickup: true,
         allowDelivery: true,
@@ -684,6 +702,7 @@ export async function fetchWorkspaceSnapshot(
         orderId: oi.order_id,
         productId: oi.product_id,
         productName: oi.product_name,
+        imageUrl: typeof oi.image_url === 'string' ? oi.image_url : '',
         quantity: num(oi.quantity),
         unit: oi.unit || 'pcs',
         unitPrice: num(oi.unit_price),
@@ -700,13 +719,20 @@ export async function fetchWorkspaceSnapshot(
         orderCode: o.order_code,
         customerName: o.customer_name,
         customerPhone: o.customer_phone,
+        customerEmail: o.customer_email || '',
         customerAddress: o.customer_address || '',
+        landmark: o.landmark || '',
         fulfillmentType: o.fulfillment_type,
         paymentMethod: o.payment_method,
+        paymentStatus: (o.payment_status || 'unpaid') as StorefrontOrderRecord['paymentStatus'],
         notes: o.notes || '',
         status: o.status,
+        subtotalAmount: o.subtotal_amount !== undefined && o.subtotal_amount !== null ? num(o.subtotal_amount) : num(o.total_amount),
+        deliveryFee: num(o.delivery_fee, 0),
         totalAmount: num(o.total_amount),
         saleId: o.sale_id || null,
+        trackingToken: o.tracking_token || '',
+        statusHistory: Array.isArray(o.status_history) ? o.status_history : [],
         items: orderItemsMap.get(o.id) || [],
         createdAt: o.created_at,
         updatedAt: o.updated_at,
@@ -800,13 +826,18 @@ export async function dbUpdateBusiness(
   if (patch.location !== undefined) updates.location = patch.location.trim();
   if (patch.address !== undefined) updates.address = patch.address.trim();
   if (patch.phone !== undefined) updates.phone = patch.phone.trim();
+  if (patch.whatsappNumber !== undefined) updates.whatsapp_number = patch.whatsappNumber.trim();
   if (patch.preferredLanguage) updates.preferred_language = patch.preferredLanguage;
   if (typeof patch.gstRegistered === 'boolean') updates.gst_registered = patch.gstRegistered;
   if (patch.gstin !== undefined) updates.gstin = patch.gstin.trim();
   if (patch.logoUrl !== undefined) updates.logo_url = patch.logoUrl;
 
   if (Object.keys(updates).length > 0) {
-    const { error } = await admin.from('businesses').update(updates).eq('id', biz.id);
+    let { error } = await admin.from('businesses').update(updates).eq('id', biz.id);
+    if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+      delete updates.whatsapp_number;
+      ({ error } = await admin.from('businesses').update(updates).eq('id', biz.id));
+    }
     if (error) throw new Error(error.message);
   }
   if (patch.preferredLanguage || patch.ownerName) {
@@ -827,11 +858,16 @@ async function dbFindOrCreateCustomer(bizId: string, name: string, phone = ''): 
   }
   const { data: existingList } = await admin
     .from('customers')
-    .select('id, name')
+    .select('id, name, phone')
     .eq('business_id', bizId);
 
+  const phoneDigits = phone.replace(/\D/g, '');
   const q = clean.toLowerCase();
-  const match = (existingList || []).find((c) => c.name.trim().toLowerCase() === q);
+  const match = (existingList || []).find((c) => {
+    const cDigits = String(c.phone || '').replace(/\D/g, '');
+    if (phoneDigits.length >= 6 && cDigits === phoneDigits) return true;
+    return c.name.trim().toLowerCase() === q;
+  });
   if (match) return match.id;
 
   const { data: created, error } = await admin
@@ -1477,11 +1513,15 @@ export async function dbUpsertProduct(
     unit?: string;
     purchasePrice?: number;
     sellingPrice?: number;
+    originalPrice?: number;
     availableStock: number;
     minStockLevel?: number;
     description?: string;
     imageUrl?: string;
+    additionalImages?: string[];
     showInStorefront?: boolean;
+    availableForOrdering?: boolean;
+    isActive?: boolean;
     mode?: 'set' | 'add' | 'subtract';
   },
   requestedBusinessId?: string
@@ -1530,12 +1570,24 @@ export async function dbUpsertProduct(
     if (input.unit?.trim()) updates.unit = input.unit.trim();
     if (input.purchasePrice !== undefined) updates.purchase_price = roundCurrency(input.purchasePrice);
     if (input.sellingPrice !== undefined) updates.selling_price = roundCurrency(input.sellingPrice);
+    if (input.originalPrice !== undefined) {
+      updates.original_price = input.originalPrice > 0 ? roundCurrency(input.originalPrice) : null;
+    }
     if (input.minStockLevel !== undefined) updates.min_stock_level = roundQty(input.minStockLevel);
     if (input.description !== undefined) updates.description = input.description.trim();
     if (input.imageUrl !== undefined) updates.image_url = input.imageUrl.trim();
+    if (Array.isArray(input.additionalImages)) updates.additional_images = input.additionalImages.slice(0, 5);
     if (typeof input.showInStorefront === 'boolean') updates.show_in_storefront = input.showInStorefront;
+    if (typeof input.availableForOrdering === 'boolean') updates.available_for_ordering = input.availableForOrdering;
+    if (typeof input.isActive === 'boolean') updates.is_active = input.isActive;
 
     let { error } = await admin.from('products').update(updates).eq('id', existing.id);
+    if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+      delete updates.original_price;
+      delete updates.additional_images;
+      delete updates.available_for_ordering;
+      ({ error } = await admin.from('products').update(updates).eq('id', existing.id));
+    }
     if (error && /column .* does not exist|schema cache/i.test(error.message)) {
       delete updates.description;
       delete updates.image_url;
@@ -1572,18 +1624,28 @@ export async function dbUpsertProduct(
       unit: input.unit?.trim() || 'pcs',
       purchase_price: roundCurrency(input.purchasePrice ?? 0),
       selling_price: roundCurrency(input.sellingPrice ?? 0),
+      original_price: input.originalPrice && input.originalPrice > 0 ? roundCurrency(input.originalPrice) : null,
       opening_stock: stock,
       available_stock: stock,
       min_stock_level: roundQty(input.minStockLevel ?? 5),
+      is_active: input.isActive !== false,
       description: input.description?.trim() || '',
       image_url: input.imageUrl?.trim() || '',
+      additional_images: Array.isArray(input.additionalImages) ? input.additionalImages.slice(0, 5) : [],
       show_in_storefront: input.showInStorefront !== false,
+      available_for_ordering: input.availableForOrdering !== false,
     };
     let { data: created, error } = await admin
       .from('products')
       .insert(insertRow)
       .select('*')
       .single();
+    if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+      delete insertRow.original_price;
+      delete insertRow.additional_images;
+      delete insertRow.available_for_ordering;
+      ({ data: created, error } = await admin.from('products').insert(insertRow).select('*').single());
+    }
     if (error && /column .* does not exist|schema cache/i.test(error.message)) {
       delete insertRow.description;
       delete insertRow.image_url;
@@ -1606,6 +1668,27 @@ export async function dbUpsertProduct(
     });
   }
 
+  return fetchWorkspaceSnapshot(user, biz.id);
+}
+
+export async function dbSetProductActive(
+  user: User,
+  productId: string,
+  isActive: boolean,
+  requestedBusinessId?: string
+) {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data, error } = await admin
+    .from('products')
+    .update({ is_active: isActive })
+    .eq('id', productId)
+    .eq('business_id', biz.id)
+    .select('id')
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  await logAudit(biz.id, user.id, 'product', productId, isActive ? 'product.restored' : 'product.archived');
   return fetchWorkspaceSnapshot(user, biz.id);
 }
 
@@ -1802,14 +1885,19 @@ export async function dbUpsertBusinessCard(
 ) {
   const admin = requireAdmin();
   const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
-  const slug = (patch.publicSlug || biz.slug)
+  const { data: existingCard } = await admin
+    .from('business_cards')
+    .select('public_slug')
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  const slug = (patch.publicSlug || String(existingCard?.public_slug || '') || biz.slug)
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
     .replace(/^-|-$/g, '');
 
   const payload: Record<string, unknown> = {
     business_id: biz.id,
-    public_slug: slug || biz.slug,
+    public_slug: slug || String(existingCard?.public_slug || biz.slug),
   };
   if (patch.templateId) payload.template_id = patch.templateId;
   if (patch.primaryColor) payload.primary_color = patch.primaryColor;
@@ -1819,19 +1907,52 @@ export async function dbUpsertBusinessCard(
   if (patch.openingHours !== undefined) payload.opening_hours = patch.openingHours;
   if (patch.address !== undefined) payload.address = patch.address;
   if (patch.contactNumber !== undefined) payload.contact_number = patch.contactNumber;
+  if (patch.whatsappNumber !== undefined) payload.whatsapp_number = patch.whatsappNumber;
+  if (patch.shopkeeperName !== undefined) payload.shopkeeper_name = patch.shopkeeperName;
+  if (patch.logoUrl !== undefined) payload.logo_url = patch.logoUrl;
   if (patch.websiteUrl !== undefined) payload.website_url = patch.websiteUrl;
   if (Array.isArray(patch.categories)) payload.categories = patch.categories;
   if (typeof patch.isPublished === 'boolean') payload.is_published = patch.isPublished;
+  if (typeof patch.isTemporarilyUnavailable === 'boolean') {
+    payload.is_temporarily_unavailable = patch.isTemporarilyUnavailable;
+  }
+  if (patch.deliveryFee !== undefined && Number.isFinite(Number(patch.deliveryFee))) {
+    payload.delivery_fee = Math.max(0, roundCurrency(Number(patch.deliveryFee)));
+  }
   if (typeof patch.allowPickup === 'boolean') payload.allow_pickup = patch.allowPickup;
   if (typeof patch.allowDelivery === 'boolean') payload.allow_delivery = patch.allowDelivery;
 
   let { error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' });
+  if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+    delete payload.whatsapp_number;
+    delete payload.shopkeeper_name;
+    delete payload.logo_url;
+    delete payload.is_temporarily_unavailable;
+    delete payload.delivery_fee;
+    ({ error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' }));
+  }
   if (error && /column .* does not exist|schema cache/i.test(error.message)) {
     delete payload.allow_pickup;
     delete payload.allow_delivery;
     ({ error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' }));
   }
   if (error) throw new Error(error.message);
+
+  // Sync owner/whatsapp/logo to parent business record cleanly when updated from business card
+  const bizSync: Record<string, unknown> = {};
+  if (patch.logoUrl !== undefined) bizSync.logo_url = patch.logoUrl;
+  if (patch.shopkeeperName !== undefined && patch.shopkeeperName.trim()) bizSync.owner_name = patch.shopkeeperName.trim();
+  if (patch.whatsappNumber !== undefined) bizSync.whatsapp_number = patch.whatsappNumber.trim();
+  if (Object.keys(bizSync).length > 0) {
+    const { error: bizErr } = await admin.from('businesses').update(bizSync).eq('id', biz.id);
+    if (bizErr && /column .* does not exist|schema cache/i.test(bizErr.message)) {
+      delete bizSync.whatsapp_number;
+      if (Object.keys(bizSync).length > 0) {
+        await admin.from('businesses').update(bizSync).eq('id', biz.id);
+      }
+    }
+  }
+
   return fetchWorkspaceSnapshot(user, biz.id);
 }
 
@@ -1991,7 +2112,9 @@ export async function dbUpdateSupportTicket(
   return all.find((t) => t.kind === kind && t.id === id) || null;
 }
 
-export async function dbFetchPublicStorefront(slug: string) {
+export async function dbFetchPublicStorefront(
+  slug: string
+): Promise<PublicStorefrontPayload | PublicStorefrontUnavailablePayload | null> {
   const admin = getSupabaseAdminClient();
   if (!admin) return null;
 
@@ -1999,17 +2122,31 @@ export async function dbFetchPublicStorefront(slug: string) {
     .from('business_cards')
     .select('*')
     .eq('public_slug', slug)
-    .eq('is_published', true)
     .maybeSingle();
 
   if (!card) return null;
 
   const { data: biz } = await admin
     .from('businesses')
-    .select('id, name, owner_name, business_type, location, phone, address, logo_url, slug')
+    .select('*')
     .eq('id', card.business_id)
     .maybeSingle();
   if (!biz) return null;
+
+  if (card.is_published !== true || card.is_temporarily_unavailable === true) {
+    return {
+      unavailable: true,
+      business: {
+        name: biz.name,
+        ownerName: card.shopkeeper_name || biz.owner_name || '',
+        phone: card.contact_number || biz.phone || '',
+        whatsappNumber: card.whatsapp_number || biz.whatsapp_number || '',
+        logoUrl: card.logo_url || biz.logo_url || '',
+        openingHours: card.opening_hours || '',
+        address: card.address || biz.address || biz.location || '',
+      },
+    };
+  }
 
   const { data: prods } = await admin
     .from('products')
@@ -2020,12 +2157,13 @@ export async function dbFetchPublicStorefront(slug: string) {
   return {
     business: {
       name: biz.name,
-      ownerName: biz.owner_name || '',
+      ownerName: card.shopkeeper_name || biz.owner_name || '',
       businessType: biz.business_type,
       location: biz.location,
-      phone: biz.phone,
-      address: biz.address,
-      logoUrl: biz.logo_url || '',
+      phone: card.contact_number || biz.phone || '',
+      whatsappNumber: card.whatsapp_number || biz.whatsapp_number || '',
+      address: card.address || biz.address || biz.location || '',
+      logoUrl: card.logo_url || biz.logo_url || '',
       slug: biz.slug,
     },
     card: {
@@ -2038,13 +2176,19 @@ export async function dbFetchPublicStorefront(slug: string) {
       openingHours: card.opening_hours || '',
       address: card.address || biz.address || biz.location,
       contactNumber: card.contact_number || biz.phone,
+      whatsappNumber: card.whatsapp_number || biz.whatsapp_number || '',
+      shopkeeperName: card.shopkeeper_name || biz.owner_name || '',
+      logoUrl: card.logo_url || biz.logo_url || '',
       websiteUrl: card.website_url || '',
       categories: Array.isArray(card.categories) ? card.categories : [],
       isPublished: true,
+      isTemporarilyUnavailable: false,
+      deliveryFee: num(card.delivery_fee, 0),
       publicSlug: card.public_slug,
       allowPickup: card.allow_pickup !== false,
       allowDelivery: card.allow_delivery !== false,
     },
+    onlinePaymentConfigured: false,
     products: (prods || [])
       .filter((p) => p.show_in_storefront !== false)
       .map((p) => {
@@ -2055,11 +2199,16 @@ export async function dbFetchPublicStorefront(slug: string) {
           brand: typeof p.brand === 'string' ? p.brand : '',
           description: typeof p.description === 'string' ? p.description : '',
           imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+          additionalImages: Array.isArray(p.additional_images)
+            ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string')
+            : [],
           category: p.category,
           unit: p.unit,
           sellingPrice: num(p.selling_price),
+          originalPrice: p.original_price !== null && p.original_price !== undefined ? num(p.original_price) : undefined,
           availableStock: stock,
           inStock: stock > 0,
+          availableForOrdering: p.available_for_ordering !== false,
         };
       }),
   };
@@ -2486,13 +2635,66 @@ export async function dbClearAllConversations(user: User, requestedBusinessId?: 
   if (error) throw new Error(error.message);
 }
 
+const ORDER_ALLOWED_TRANSITIONS: Record<StorefrontOrderStatus, StorefrontOrderStatus[]> = {
+  pending: ['accepted', 'preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
+  accepted: ['preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
+  preparing: ['ready', 'out_for_delivery', 'completed', 'cancelled'],
+  ready: ['out_for_delivery', 'completed', 'cancelled'],
+  out_for_delivery: ['completed', 'cancelled'],
+  completed: [],
+  rejected: [],
+  cancelled: [],
+};
+
+function mapPgOrder(orderRow: Record<string, any>, itemRows: Array<Record<string, any>>): StorefrontOrderRecord {
+  return {
+    id: orderRow.id,
+    businessId: orderRow.business_id,
+    orderCode: orderRow.order_code,
+    customerName: orderRow.customer_name,
+    customerPhone: orderRow.customer_phone,
+    customerEmail: orderRow.customer_email || '',
+    customerAddress: orderRow.customer_address || '',
+    landmark: orderRow.landmark || '',
+    fulfillmentType: orderRow.fulfillment_type,
+    paymentMethod: orderRow.payment_method,
+    paymentStatus: (orderRow.payment_status || 'unpaid') as StorefrontOrderRecord['paymentStatus'],
+    notes: orderRow.notes || '',
+    status: orderRow.status,
+    subtotalAmount:
+      orderRow.subtotal_amount !== undefined && orderRow.subtotal_amount !== null
+        ? num(orderRow.subtotal_amount)
+        : num(orderRow.total_amount),
+    deliveryFee: num(orderRow.delivery_fee, 0),
+    totalAmount: num(orderRow.total_amount),
+    saleId: orderRow.sale_id || null,
+    trackingToken: orderRow.tracking_token || '',
+    statusHistory: Array.isArray(orderRow.status_history) ? orderRow.status_history : [],
+    items: (itemRows || []).map((oi) => ({
+      id: oi.id,
+      orderId: oi.order_id,
+      productId: oi.product_id,
+      productName: oi.product_name,
+      imageUrl: typeof oi.image_url === 'string' ? oi.image_url : '',
+      quantity: num(oi.quantity),
+      unit: oi.unit || 'pcs',
+      unitPrice: num(oi.unit_price),
+      lineTotal: num(oi.line_total),
+    })),
+    createdAt: orderRow.created_at,
+    updatedAt: orderRow.updated_at,
+  };
+}
+
 // Public Storefront Orders (Supabase)
 export async function dbCreatePublicStorefrontOrder(
   slug: string,
   input: {
     customerName: string;
     customerPhone: string;
+    customerEmail?: string;
     customerAddress?: string;
+    landmark?: string;
     fulfillmentType: 'pickup' | 'delivery';
     paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
     notes?: string;
@@ -2507,10 +2709,38 @@ export async function dbCreatePublicStorefrontOrder(
     .from('business_cards')
     .select('*')
     .eq('public_slug', slug)
-    .eq('is_published', true)
     .maybeSingle();
   if (!card) return null;
+  if (card.is_published !== true || card.is_temporarily_unavailable === true) {
+    throw new Error('This store is currently unavailable for online orders.');
+  }
 
+  const trackingToken = crypto.randomBytes(16).toString('hex');
+
+  // Prefer atomic PostgreSQL FOR UPDATE RPC when migration 002 is applied
+  const { data: rpcData, error: rpcError } = await admin.rpc('create_storefront_order_atomic', {
+    p_slug: slug,
+    p_customer_name: input.customerName.trim(),
+    p_customer_phone: input.customerPhone.trim(),
+    p_customer_email: input.customerEmail?.trim() || '',
+    p_customer_address: input.customerAddress?.trim() || '',
+    p_landmark: input.landmark?.trim() || '',
+    p_fulfillment_type: input.fulfillmentType,
+    p_payment_method: input.paymentMethod,
+    p_notes: input.notes?.trim() || '',
+    p_idempotency_key: input.idempotencyKey || null,
+    p_tracking_token: trackingToken,
+    p_items: input.items,
+  });
+
+  if (!rpcError && rpcData) {
+    return rpcData as StorefrontOrderRecord;
+  }
+  if (rpcError && !/could not find the function|42883|does not exist/i.test(rpcError.message)) {
+    throw new Error(rpcError.message.replace(/^STORE_UNAVAILABLE:\s*/i, ''));
+  }
+
+  // Conditional fallback for pre-migration-002 Postgres schemas
   const bizId = card.business_id as string;
   if (input.idempotencyKey) {
     const { data: dup } = await admin
@@ -2521,32 +2751,7 @@ export async function dbCreatePublicStorefrontOrder(
       .maybeSingle();
     if (dup) {
       const { data: dupItems } = await admin.from('storefront_order_items').select('*').eq('order_id', dup.id);
-      return {
-        id: dup.id,
-        businessId: dup.business_id,
-        orderCode: dup.order_code,
-        customerName: dup.customer_name,
-        customerPhone: dup.customer_phone,
-        customerAddress: dup.customer_address || '',
-        fulfillmentType: dup.fulfillment_type,
-        paymentMethod: dup.payment_method,
-        notes: dup.notes || '',
-        status: dup.status,
-        totalAmount: num(dup.total_amount),
-        saleId: dup.sale_id || null,
-        items: (dupItems || []).map((oi) => ({
-          id: oi.id,
-          orderId: oi.order_id,
-          productId: oi.product_id,
-          productName: oi.product_name,
-          quantity: num(oi.quantity),
-          unit: oi.unit,
-          unitPrice: num(oi.unit_price),
-          lineTotal: num(oi.line_total),
-        })),
-        createdAt: dup.created_at,
-        updatedAt: dup.updated_at,
-      };
+      return mapPgOrder(dup, dupItems || []);
     }
   }
 
@@ -2568,8 +2773,10 @@ export async function dbCreatePublicStorefrontOrder(
     quantity: number;
     unitPrice: number;
     lineTotal: number;
+    prevStock: number;
+    nextStock: number;
   }> = [];
-  let totalAmount = 0;
+  let subtotalAmount = 0;
 
   for (const item of input.items) {
     const qty = roundQty(Number(item.quantity));
@@ -2580,67 +2787,159 @@ export async function dbCreatePublicStorefrontOrder(
     if (!prod) {
       throw new Error('One or more products are unavailable in this storefront.');
     }
-    if (num(prod.available_stock) < qty) {
-      throw new Error(`Insufficient stock for ${prod.name}. Only ${num(prod.available_stock)} ${prod.unit} available.`);
+    if (prod.available_for_ordering === false) {
+      throw new Error(`${prod.name} is currently not available for online ordering.`);
+    }
+    const prevStock = num(prod.available_stock);
+    if (prevStock < qty) {
+      throw new Error(`Insufficient stock for ${prod.name}. Only ${prevStock} ${prod.unit} available.`);
     }
     const unitPrice = roundCurrency(num(prod.selling_price));
     const lineTotal = roundCurrency(unitPrice * qty);
-    totalAmount = roundCurrency(totalAmount + lineTotal);
-    prepared.push({ product: prod, quantity: qty, unitPrice, lineTotal });
+    subtotalAmount = roundCurrency(subtotalAmount + lineTotal);
+    prepared.push({
+      product: prod,
+      quantity: qty,
+      unitPrice,
+      lineTotal,
+      prevStock,
+      nextStock: Math.max(0, roundQty(prevStock - qty)),
+    });
   }
 
   if (prepared.length === 0) {
     throw new Error('Cart cannot be empty.');
   }
 
+  // Conditional compare-and-set stock reservation with automatic rollback on contention
+  const reserved: typeof prepared = [];
+  try {
+    for (const p of prepared) {
+      const { data: updRows, error: updErr } = await admin
+        .from('products')
+        .update({ available_stock: p.nextStock })
+        .eq('id', p.product.id)
+        .eq('business_id', bizId)
+        .gte('available_stock', p.quantity)
+        .select('id');
+      if (updErr) throw new Error(updErr.message);
+      if (!updRows || updRows.length === 0) {
+        throw new Error(`Insufficient stock for ${p.product.name}. Please refresh your cart.`);
+      }
+      reserved.push(p);
+    }
+  } catch (err) {
+    for (const r of reserved) {
+      await admin
+        .from('products')
+        .update({ available_stock: r.prevStock })
+        .eq('id', r.product.id)
+        .eq('business_id', bizId);
+    }
+    throw err;
+  }
+
+  const deliveryFee =
+    input.fulfillmentType === 'delivery' ? Math.max(0, roundCurrency(num(card.delivery_fee, 0))) : 0;
+  const totalAmount = roundCurrency(subtotalAmount + deliveryFee);
+  const nowIso = new Date().toISOString();
+  const initialHistory: StorefrontOrderStatusHistoryEntry[] = [
+    { status: 'pending', note: 'Order placed via Mini Store', changedAt: nowIso, actor: 'customer' },
+  ];
   const orderCode = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
-  const { data: orderRow, error: orderErr } = await admin
+
+  const orderInsert: Record<string, unknown> = {
+    business_id: bizId,
+    order_code: orderCode,
+    customer_name: input.customerName.trim(),
+    customer_phone: input.customerPhone.trim(),
+    customer_email: input.customerEmail?.trim() || '',
+    customer_address: input.customerAddress?.trim() || '',
+    landmark: input.landmark?.trim() || '',
+    fulfillment_type: input.fulfillmentType,
+    payment_method: input.paymentMethod,
+    payment_status: 'unpaid',
+    notes: input.notes?.trim() || '',
+    status: 'pending',
+    subtotal_amount: subtotalAmount,
+    delivery_fee: deliveryFee,
+    total_amount: totalAmount,
+    idempotency_key: input.idempotencyKey || null,
+    tracking_token: trackingToken,
+    status_history: initialHistory,
+  };
+
+  let { data: orderRow, error: orderErr } = await admin
     .from('storefront_orders')
-    .insert({
-      business_id: bizId,
-      order_code: orderCode,
-      customer_name: input.customerName.trim(),
-      customer_phone: input.customerPhone.trim(),
-      customer_address: input.customerAddress?.trim() || '',
-      fulfillment_type: input.fulfillmentType,
-      payment_method: input.paymentMethod,
-      notes: input.notes?.trim() || '',
-      status: 'pending',
-      total_amount: totalAmount,
-      idempotency_key: input.idempotencyKey || null,
-    })
+    .insert(orderInsert)
     .select('*')
     .single();
-  if (orderErr || !orderRow) throw new Error(orderErr?.message || 'Unable to place online order.');
+  if (orderErr && /column .* does not exist|schema cache/i.test(orderErr.message)) {
+    delete orderInsert.customer_email;
+    delete orderInsert.landmark;
+    delete orderInsert.payment_status;
+    delete orderInsert.subtotal_amount;
+    delete orderInsert.delivery_fee;
+    delete orderInsert.tracking_token;
+    delete orderInsert.status_history;
+    ({ data: orderRow, error: orderErr } = await admin
+      .from('storefront_orders')
+      .insert(orderInsert)
+      .select('*')
+      .single());
+  }
+  if (orderErr || !orderRow) {
+    for (const r of reserved) {
+      await admin
+        .from('products')
+        .update({ available_stock: r.prevStock })
+        .eq('id', r.product.id)
+        .eq('business_id', bizId);
+    }
+    throw new Error(orderErr?.message || 'Unable to place online order.');
+  }
 
-  const itemInserts = prepared.map((p) => ({
+  const itemInserts: Array<Record<string, unknown>> = prepared.map((p) => ({
     order_id: orderRow.id,
     business_id: bizId,
     product_id: p.product.id,
     product_name: p.product.name,
+    image_url: typeof p.product.image_url === 'string' ? p.product.image_url : '',
     quantity: p.quantity,
     unit: p.product.unit || 'pcs',
     unit_price: p.unitPrice,
     line_total: p.lineTotal,
   }));
-  const { data: insertedItems, error: itemsErr } = await admin
+  let { data: insertedItems, error: itemsErr } = await admin
     .from('storefront_order_items')
     .insert(itemInserts)
     .select('*');
+  if (itemsErr && /column .* does not exist|schema cache/i.test(itemsErr.message)) {
+    for (const itemRow of itemInserts) delete itemRow.image_url;
+    ({ data: insertedItems, error: itemsErr } = await admin
+      .from('storefront_order_items')
+      .insert(itemInserts)
+      .select('*'));
+  }
   if (itemsErr) {
     await admin.from('storefront_orders').delete().eq('id', orderRow.id);
+    for (const r of reserved) {
+      await admin
+        .from('products')
+        .update({ available_stock: r.prevStock })
+        .eq('id', r.product.id)
+        .eq('business_id', bizId);
+    }
     throw new Error(itemsErr.message);
   }
 
   for (const p of prepared) {
-    const next = Math.max(0, roundQty(num(p.product.available_stock) - p.quantity));
-    await admin.from('products').update({ available_stock: next }).eq('id', p.product.id);
     await admin.from('stock_movements').insert({
       business_id: bizId,
       product_id: p.product.id,
       movement_type: 'sale',
       quantity_delta: -p.quantity,
-      balance_after: next,
+      balance_after: p.nextStock,
       reference_type: 'storefront_order',
       reference_id: orderRow.id,
       note: `Online Order ${orderCode} (${input.customerName.trim()})`,
@@ -2651,49 +2950,30 @@ export async function dbCreatePublicStorefrontOrder(
     business_id: bizId,
     title: `New online order ${orderCode} (₹${totalAmount.toLocaleString('en-IN')}) from ${input.customerName.trim()}`,
     category: 'General',
-    due_date: new Date().toISOString().slice(0, 10),
-    due_time: new Date().toISOString().slice(11, 16),
+    due_date: nowIso.slice(0, 10),
+    due_time: nowIso.slice(11, 16),
     source: 'manual',
   });
 
-  return {
-    id: orderRow.id,
-    businessId: orderRow.business_id,
-    orderCode: orderRow.order_code,
-    customerName: orderRow.customer_name,
-    customerPhone: orderRow.customer_phone,
-    customerAddress: orderRow.customer_address || '',
-    fulfillmentType: orderRow.fulfillment_type,
-    paymentMethod: orderRow.payment_method,
-    notes: orderRow.notes || '',
-    status: orderRow.status,
-    totalAmount: num(orderRow.total_amount),
-    saleId: orderRow.sale_id || null,
-    items: (insertedItems || []).map((oi) => ({
-      id: oi.id,
-      orderId: oi.order_id,
-      productId: oi.product_id,
-      productName: oi.product_name,
-      quantity: num(oi.quantity),
-      unit: oi.unit,
-      unitPrice: num(oi.unit_price),
-      lineTotal: num(oi.line_total),
-    })),
-    createdAt: orderRow.created_at,
-    updatedAt: orderRow.updated_at,
-  };
+  return mapPgOrder(orderRow, insertedItems || []);
 }
 
-export async function dbFetchPublicStorefrontOrderStatus(slug: string, orderCode: string, phone: string) {
+export async function dbFetchPublicStorefrontOrderStatus(
+  slug: string,
+  orderCode: string,
+  phone?: string,
+  token?: string
+) {
   const admin = getSupabaseAdminClient();
   if (!admin) return null;
   const cleanCode = orderCode.trim().toUpperCase();
-  const phoneDigits = phone.replace(/\D/g, '');
-  if (!cleanCode || phoneDigits.length < 4) return null;
+  const phoneDigits = String(phone || '').replace(/\D/g, '');
+  const cleanToken = String(token || '').trim();
+  if (!cleanCode || (!cleanToken && phoneDigits.length < 4)) return null;
 
   const { data: card } = await admin
     .from('business_cards')
-    .select('business_id, contact_number')
+    .select('*')
     .eq('public_slug', slug)
     .eq('is_published', true)
     .maybeSingle();
@@ -2707,14 +2987,19 @@ export async function dbFetchPublicStorefrontOrderStatus(slug: string, orderCode
     .maybeSingle();
   if (!order) return null;
 
-  const storedDigits = String(order.customer_phone || '').replace(/\D/g, '');
-  const matched =
-    storedDigits === phoneDigits ||
-    (phoneDigits.length >= 4 && storedDigits.endsWith(phoneDigits.slice(-4)));
+  let matched = false;
+  if (cleanToken && order.tracking_token) {
+    const a = crypto.createHash('sha256').update(cleanToken, 'utf8').digest();
+    const b = crypto.createHash('sha256').update(String(order.tracking_token), 'utf8').digest();
+    matched = crypto.timingSafeEqual(a, b);
+  } else if (phoneDigits.length >= 4) {
+    const storedDigits = String(order.customer_phone || '').replace(/\D/g, '');
+    matched = storedDigits === phoneDigits || storedDigits.endsWith(phoneDigits.slice(-4));
+  }
   if (!matched) return null;
 
   const [{ data: biz }, { data: items }] = await Promise.all([
-    admin.from('businesses').select('name, phone').eq('id', card.business_id).maybeSingle(),
+    admin.from('businesses').select('*').eq('id', card.business_id).maybeSingle(),
     admin.from('storefront_order_items').select('*').eq('order_id', order.id),
   ]);
 
@@ -2723,9 +3008,19 @@ export async function dbFetchPublicStorefrontOrderStatus(slug: string, orderCode
     status: order.status,
     fulfillmentType: order.fulfillment_type,
     paymentMethod: order.payment_method,
+    paymentStatus: order.payment_status || 'unpaid',
+    subtotalAmount:
+      order.subtotal_amount !== undefined && order.subtotal_amount !== null
+        ? num(order.subtotal_amount)
+        : num(order.total_amount),
+    deliveryFee: num(order.delivery_fee, 0),
     totalAmount: num(order.total_amount),
+    customerAddress: order.customer_address || '',
+    landmark: order.landmark || '',
+    statusHistory: Array.isArray(order.status_history) ? order.status_history : [],
     items: (items || []).map((i) => ({
       productName: i.product_name,
+      imageUrl: typeof i.image_url === 'string' ? i.image_url : '',
       quantity: num(i.quantity),
       unit: i.unit,
       unitPrice: num(i.unit_price),
@@ -2735,6 +3030,7 @@ export async function dbFetchPublicStorefrontOrderStatus(slug: string, orderCode
     updatedAt: order.updated_at,
     shopName: biz?.name || 'VyapaarVoice Store',
     shopPhone: card.contact_number || biz?.phone || '',
+    shopWhatsapp: card.whatsapp_number || biz?.whatsapp_number || '',
   };
 }
 
@@ -2742,7 +3038,8 @@ export async function dbUpdateOrderStatus(
   user: User,
   orderId: string,
   status: StorefrontOrderStatus,
-  requestedBusinessId?: string
+  requestedBusinessId?: string,
+  note?: string
 ) {
   const admin = requireAdmin();
   const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
@@ -2754,12 +3051,22 @@ export async function dbUpdateOrderStatus(
     .maybeSingle();
   if (!order) return null;
   if (order.status === status) return fetchWorkspaceSnapshot(user, biz.id);
-  if (order.status === 'cancelled' || order.status === 'rejected' || order.status === 'completed') {
+
+  const currentStatus = order.status as StorefrontOrderStatus;
+  if (currentStatus === 'cancelled' || currentStatus === 'rejected' || currentStatus === 'completed') {
     throw new Error(`Order ${order.order_code} is already finalized (${order.status}).`);
+  }
+  const allowedNext = ORDER_ALLOWED_TRANSITIONS[currentStatus] || [];
+  if (!allowedNext.includes(status)) {
+    throw new Error(`Cannot transition order ${order.order_code} from ${currentStatus} to ${status}.`);
+  }
+  if (status === 'out_for_delivery' && order.fulfillment_type !== 'delivery') {
+    throw new Error(`Order ${order.order_code} is a pickup order and cannot be marked out for delivery.`);
   }
 
   const { data: orderItems } = await admin.from('storefront_order_items').select('*').eq('order_id', order.id);
   let linkedSaleId: string | null = order.sale_id || null;
+  let paymentStatus = String(order.payment_status || 'unpaid');
 
   if (status === 'rejected' || status === 'cancelled') {
     for (const oi of orderItems || []) {
@@ -2787,6 +3094,7 @@ export async function dbUpdateOrderStatus(
       }
     }
   } else if (status === 'completed' && !order.sale_id) {
+    paymentStatus = 'paid';
     const customerId = await dbFindOrCreateCustomer(biz.id, order.customer_name, order.customer_phone || '');
     const invoiceNumber = `VV-ORD-${String(order.order_code).replace(/^ORD-/, '')}`;
     const total = num(order.total_amount);
@@ -2845,15 +3153,53 @@ export async function dbUpdateOrderStatus(
     });
   }
 
-  await admin
+  const nowIso = new Date().toISOString();
+  const prevHistory = Array.isArray(order.status_history) ? order.status_history : [];
+  const cleanNote = note?.trim() || undefined;
+  const nextHistory: StorefrontOrderStatusHistoryEntry[] = [
+    ...prevHistory,
+    { status, ...(cleanNote ? { note: cleanNote } : {}), changedAt: nowIso, actor: 'shopkeeper' },
+  ];
+
+  const orderUpdate: Record<string, unknown> = {
+    status,
+    sale_id: linkedSaleId,
+    payment_status: paymentStatus,
+    status_history: nextHistory,
+  };
+  let { error: ordUpdErr } = await admin
     .from('storefront_orders')
-    .update({ status, sale_id: linkedSaleId })
+    .update(orderUpdate)
     .eq('id', order.id)
     .eq('business_id', biz.id);
+  if (ordUpdErr && /column .* does not exist|schema cache/i.test(ordUpdErr.message)) {
+    delete orderUpdate.payment_status;
+    delete orderUpdate.status_history;
+    ({ error: ordUpdErr } = await admin
+      .from('storefront_orders')
+      .update(orderUpdate)
+      .eq('id', order.id)
+      .eq('business_id', biz.id));
+  }
+  if (ordUpdErr) throw new Error(ordUpdErr.message);
+
+  // Best-effort append to order_status_history table if migration 002 is applied
+  await admin
+    .from('order_status_history')
+    .insert({
+      order_id: order.id,
+      business_id: biz.id,
+      status,
+      note: cleanNote || '',
+      actor: 'shopkeeper',
+      changed_at: nowIso,
+    })
+    .then(() => {});
 
   await logAudit(biz.id, user.id, 'storefront_order', order.id, `order.${status}`, null, {
     orderCode: order.order_code,
     status,
+    note: cleanNote,
   });
   return fetchWorkspaceSnapshot(user, biz.id);
 }

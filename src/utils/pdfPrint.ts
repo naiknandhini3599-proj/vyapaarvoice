@@ -485,20 +485,39 @@ export function downloadReceiptPdf(
   triggerPdfDownload(canvasToPdfBlob(canvas), `Receipt_${summary.receiptNumber}.pdf`);
 }
 
-export async function downloadBusinessCardPdf(
+async function loadImageForCanvas(src?: string): Promise<HTMLImageElement | null> {
+  if (!src) return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const timer = window.setTimeout(() => resolve(null), 3500);
+    img.onload = () => {
+      window.clearTimeout(timer);
+      resolve(img);
+    };
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      resolve(null);
+    };
+    img.src = src;
+  });
+}
+
+async function renderBusinessCardCanvas(
   business: BusinessProfile,
   card: BusinessCardRecord,
   qrDataUrl: string
-): Promise<void> {
+): Promise<HTMLCanvasElement | null> {
   const width = 1240;
   const height = 780;
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return null;
 
-  const fontStack = '"DM Sans", "Plus Jakarta Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Tamil", sans-serif';
+  const fontStack =
+    '"DM Sans", "Plus Jakarta Sans", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Kannada", "Noto Sans Telugu", "Noto Sans Tamil", sans-serif';
 
   const grad = ctx.createLinearGradient(0, 0, width, height);
   if (card.templateId === 'charcoal-amber') {
@@ -522,70 +541,130 @@ export async function downloadBusinessCardPdf(
   const subColor = isDarkBg ? '#FEF3C7' : '#5C4328';
 
   const left = 72;
-  let y = 96;
+  const logoUrl = card.logoUrl || business.logoUrl || '';
+  const logoImg = await loadImageForCanvas(logoUrl);
 
+  let titleStartX = left;
+  if (logoImg) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(left, 64, 96, 96, 20);
+    ctx.clip();
+    ctx.drawImage(logoImg, left, 64, 96, 96);
+    ctx.restore();
+    ctx.strokeStyle = isDarkBg ? 'rgba(255,253,245,0.45)' : 'rgba(154,52,18,0.25)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(left, 64, 96, 96, 20);
+    ctx.stroke();
+    titleStartX = left + 120;
+  }
+
+  let y = 92;
   ctx.fillStyle = subColor;
-  ctx.font = `700 20px ${fontStack}`;
-  ctx.fillText(business.businessType.toUpperCase(), left, y);
+  ctx.font = `700 18px ${fontStack}`;
+  ctx.fillText(business.businessType.toUpperCase(), titleStartX, y);
 
-  y += 64;
+  y += 52;
   ctx.fillStyle = textColor;
-  ctx.font = `700 48px ${fontStack}`;
-  for (const line of wrapCanvasText(ctx, business.name, 700).slice(0, 2)) {
-    ctx.fillText(line, left, y);
-    y += 56;
+  ctx.font = `700 44px ${fontStack}`;
+  const titleMaxWidth = logoImg ? 640 : 740;
+  for (const line of wrapCanvasText(ctx, business.name, titleMaxWidth).slice(0, 2)) {
+    ctx.fillText(line, titleStartX, y);
+    y += 52;
+  }
+
+  y = Math.max(y + 10, logoImg ? 196 : y + 8);
+  const ownerDisplay = card.shopkeeperName || business.ownerName;
+  if (ownerDisplay) {
+    ctx.fillStyle = subColor;
+    ctx.font = `600 20px ${fontStack}`;
+    ctx.fillText(`Shopkeeper: ${ownerDisplay}`, left, y);
+    y += 34;
   }
 
   if (card.tagline) {
-    y += 8;
     ctx.fillStyle = subColor;
-    ctx.font = `600 26px ${fontStack}`;
-    for (const line of wrapCanvasText(ctx, card.tagline, 700).slice(0, 2)) {
+    ctx.font = `600 25px ${fontStack}`;
+    for (const line of wrapCanvasText(ctx, card.tagline, 740).slice(0, 2)) {
       ctx.fillText(line, left, y);
-      y += 34;
+      y += 32;
     }
   }
 
   if (card.description) {
-    y += 14;
+    y += 10;
     ctx.fillStyle = textColor;
-    ctx.font = `400 20px ${fontStack}`;
-    for (const line of wrapCanvasText(ctx, card.description, 700).slice(0, 3)) {
+    ctx.font = `400 19px ${fontStack}`;
+    for (const line of wrapCanvasText(ctx, card.description, 740).slice(0, 3)) {
       ctx.fillText(line, left, y);
-      y += 28;
+      y += 27;
     }
   }
 
-  y = height - 165;
+  const contactLines: string[] = [
+    `Hours: ${card.openingHours || '8:00 AM - 9:30 PM'}`,
+    `Call: ${card.contactNumber || business.phone || 'Contact on visit'}${
+      card.whatsappNumber || business.whatsappNumber
+        ? `  ·  WhatsApp: ${card.whatsappNumber || business.whatsappNumber}`
+        : ''
+    }`,
+    `Address: ${card.address || business.address || business.location}`,
+  ];
+  y = height - 48 - (contactLines.length - 1) * 34;
   ctx.fillStyle = subColor;
-  ctx.font = `600 20px ${fontStack}`;
-  ctx.fillText(`Hours: ${card.openingHours || '8:00 AM - 9:30 PM'}`, left, y);
-  y += 34;
-  ctx.fillText(`Phone: ${card.contactNumber || business.phone || 'Contact on visit'}`, left, y);
-  y += 34;
-  ctx.fillText(`Address: ${card.address || business.location}`, left, y);
-
-  if (qrDataUrl) {
-    await new Promise<void>((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        ctx.fillStyle = '#FFFDF5';
-        ctx.fillRect(width - 340, height - 350, 260, 290);
-        ctx.drawImage(img, width - 320, height - 330, 220, 220);
-        ctx.fillStyle = '#4A321F';
-        ctx.font = `600 16px ${fontStack}`;
-        ctx.textAlign = 'center';
-        ctx.fillText('Scan for Live Storefront', width - 210, height - 80);
-        ctx.textAlign = 'left';
-        resolve();
-      };
-      img.onerror = () => resolve();
-      img.src = qrDataUrl;
-    });
+  ctx.font = `600 19px ${fontStack}`;
+  for (const line of contactLines) {
+    ctx.fillText(line.slice(0, 74), left, y);
+    y += 34;
   }
 
-  const blob = canvasToPdfBlob(canvas, 842, Math.round((842 * height) / width));
-  triggerPdfDownload(blob, `BusinessCard_${business.slug || 'store'}.pdf`);
+  if (qrDataUrl) {
+    const qrImg = await loadImageForCanvas(qrDataUrl);
+    if (qrImg) {
+      ctx.fillStyle = '#FFFDF5';
+      ctx.beginPath();
+      ctx.roundRect(width - 352, height - 372, 280, 316, 22);
+      ctx.fill();
+      ctx.drawImage(qrImg, width - 332, height - 352, 240, 240);
+      ctx.fillStyle = '#4A321F';
+      ctx.font = `700 17px ${fontStack}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('Scan for Mini Store', width - 212, height - 80);
+      ctx.textAlign = 'left';
+    }
+  }
+
+  return canvas;
+}
+
+export async function downloadBusinessCardPng(
+  business: BusinessProfile,
+  card: BusinessCardRecord,
+  qrDataUrl: string
+): Promise<void> {
+  const canvas = await renderBusinessCardCanvas(business, card, qrDataUrl);
+  if (!canvas) return;
+  const safeSlug = (card.publicSlug || business.slug || 'store').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const url = canvas.toDataURL('image/png');
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `BusinessCard_${safeSlug}.png`;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+export async function downloadBusinessCardPdf(
+  business: BusinessProfile,
+  card: BusinessCardRecord,
+  qrDataUrl: string
+): Promise<void> {
+  const canvas = await renderBusinessCardCanvas(business, card, qrDataUrl);
+  if (!canvas) return;
+  const blob = canvasToPdfBlob(canvas, 842, Math.round((842 * canvas.height) / canvas.width));
+  triggerPdfDownload(blob, `BusinessCard_${card.publicSlug || business.slug || 'store'}.pdf`);
 }
 
 export interface StructuredPdfColumn {
@@ -819,16 +898,28 @@ export function downloadCustomerLedgerPdf(
 }
 
 export function downloadOrderSlipPdf(business: BusinessProfile, order: StorefrontOrderRecord): boolean {
+  const subtotal =
+    order.subtotalAmount !== undefined ? Number(order.subtotalAmount) : Number(order.totalAmount);
+  const deliveryFee = Number(order.deliveryFee || 0);
+  const footerParts: string[] = [];
+  if (order.customerAddress) {
+    footerParts.push(
+      `Address: ${order.customerAddress}${order.landmark ? ` (Landmark: ${order.landmark})` : ''}`
+    );
+  }
+  if (order.customerEmail) footerParts.push(`Email: ${order.customerEmail}`);
+  if (order.paymentStatus) footerParts.push(`Payment Status: ${order.paymentStatus.toUpperCase()}`);
+
   return downloadStructuredReportPdf({
     title: `Online Order Slip · ${order.orderCode}`,
-    subtitle: `Customer: ${order.customerName} (${order.customerPhone})  ·  ${
+    subtitle: `Customer: ${order.customerName} (${order.customerPhone}) · ${
       order.fulfillmentType === 'delivery' ? 'Home Delivery' : 'Store Pickup'
-    }  ·  Status: ${order.status.toUpperCase()}`,
+    } · Status: ${order.status.replace(/_/g, ' ').toUpperCase()}`,
     business,
     summaryCards: [
       { label: 'Order Code', value: order.orderCode },
-      { label: 'Fulfillment', value: order.fulfillmentType === 'delivery' ? 'Delivery' : 'Pickup' },
-      { label: 'Payment', value: order.paymentMethod.replace(/_/g, ' ') },
+      { label: 'Subtotal', value: formatInr(subtotal) },
+      { label: 'Delivery Fee', value: deliveryFee > 0 ? formatInr(deliveryFee) : 'Free' },
       { label: 'Order Total', value: formatInr(order.totalAmount) },
     ],
     columns: [
@@ -844,7 +935,7 @@ export function downloadOrderSlipPdf(business: BusinessProfile, order: Storefron
       formatInr(it.lineTotal),
     ]),
     filename: `Order_${order.orderCode}.pdf`,
-    footerNote: order.customerAddress ? `Delivery Address: ${order.customerAddress}` : undefined,
+    footerNote: footerParts.length > 0 ? footerParts.join(' · ') : undefined,
   });
 }
 

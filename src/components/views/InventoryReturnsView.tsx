@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
+  ArchiveRestore,
   Barcode,
   Camera,
   CheckCircle2,
@@ -177,6 +179,34 @@ function toStagedRow(r: BulkProductImportRow): StagedImportRow {
   };
 }
 
+const PRODUCT_CATEGORY_PRESETS = [
+  'Grains & Staples',
+  'Cooking Oil & Ghee',
+  'Spices & Masala',
+  'Dairy & Bakery',
+  'Snacks & Beverages',
+  'Personal & Home Care',
+  'Fruits & Vegetables',
+  'Electronics & Hardware',
+  'Pharmacy & Health',
+  'Clothing & Retail',
+  'General Groceries',
+];
+
+const PRODUCT_UNIT_OPTIONS = ['kg', 'g', 'ltr', 'ml', 'pkt', 'pcs', 'box', 'dozen'];
+
+function isSafeImageSrc(url?: string): boolean {
+  if (!url) return false;
+  if (url.startsWith('/')) return true;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   mode,
   snapshot,
@@ -187,7 +217,8 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [filterLowOnly, setFilterLowOnly] = useState(false);
+  const [inventoryFilter, setInventoryFilter] = useState<'active' | 'low' | 'archived'>('active');
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   // Inventory form
   const [editingProdId, setEditingProdId] = useState<string | null>(null);
@@ -196,15 +227,20 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [prodSku, setProdSku] = useState('');
   const [prodBarcode, setProdBarcode] = useState('');
   const [prodCategory, setProdCategory] = useState('Grains & Staples');
+  const [customCategoryMode, setCustomCategoryMode] = useState(false);
   const [prodUnit, setProdUnit] = useState('kg');
   const [prodCost, setProdCost] = useState('');
   const [prodSell, setProdSell] = useState('');
+  const [prodOriginalPrice, setProdOriginalPrice] = useState('');
   const [prodStock, setProdStock] = useState('');
   const [prodMin, setProdMin] = useState('5');
   const [prodDesc, setProdDesc] = useState('');
   const [prodImageUrl, setProdImageUrl] = useState('');
+  const [prodAdditionalImages, setProdAdditionalImages] = useState<string[]>([]);
   const [prodShowInStorefront, setProdShowInStorefront] = useState(true);
-  const [imageCompressing, setImageCompressing] = useState(false);
+  const [prodAvailableForOrdering, setProdAvailableForOrdering] = useState(true);
+  const [imageUploading, setImageUploading] = useState(false);
+  const [galleryUploading, setGalleryUploading] = useState(false);
 
   // Smart Inventory Import states
   const [showSmartImport, setShowSmartImport] = useState(false);
@@ -290,15 +326,20 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setProdBrand(p.brand || '');
     setProdSku(p.sku || '');
     setProdBarcode(p.barcode || '');
-    setProdCategory(p.category);
-    setProdUnit(p.unit);
+    const cat = p.category || 'General Groceries';
+    setProdCategory(cat);
+    setCustomCategoryMode(!PRODUCT_CATEGORY_PRESETS.includes(cat));
+    setProdUnit(p.unit || 'pcs');
     setProdCost(String(p.purchasePrice));
     setProdSell(String(p.sellingPrice));
+    setProdOriginalPrice(p.originalPrice ? String(p.originalPrice) : '');
     setProdStock(String(p.availableStock));
     setProdMin(String(p.minStockLevel));
     setProdDesc(p.description || '');
     setProdImageUrl(p.imageUrl || '');
+    setProdAdditionalImages(Array.isArray(p.additionalImages) ? p.additionalImages.slice(0, 5) : []);
     setProdShowInStorefront(p.showInStorefront !== false);
+    setProdAvailableForOrdering(p.availableForOrdering !== false);
     setError(null);
   };
 
@@ -308,13 +349,67 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setProdBrand('');
     setProdSku('');
     setProdBarcode('');
+    setProdCategory('Grains & Staples');
+    setCustomCategoryMode(false);
+    setProdUnit('kg');
     setProdCost('');
     setProdSell('');
+    setProdOriginalPrice('');
     setProdStock('');
     setProdMin('5');
     setProdDesc('');
     setProdImageUrl('');
+    setProdAdditionalImages([]);
     setProdShowInStorefront(true);
+    setProdAvailableForOrdering(true);
+  };
+
+  const uploadProductImageFile = async (file: File): Promise<string> => {
+    const allowedMime = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    const lowerType = (file.type || '').toLowerCase();
+    if (!allowedMime.includes(lowerType)) {
+      throw new Error('Only JPEG, PNG, and WebP photos are allowed.');
+    }
+
+    let dataUrl: string;
+    let uploadMime = lowerType === 'image/jpg' ? 'image/jpeg' : lowerType;
+    if (file.size > 1.4 * 1024 * 1024) {
+      dataUrl = await compressImageFileToDataUrl(file, 1200, 1.3 * 1024 * 1024);
+      uploadMime = 'image/jpeg';
+    } else {
+      dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected image file.'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    const uploaded = await apiFetchJson<{ url?: string; error?: string }>('/api/storage/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...apiHeaders },
+      body: JSON.stringify({
+        kind: 'product',
+        mimeType: uploadMime,
+        fileBase64: dataUrl,
+        fileName: file.name,
+      }),
+    });
+    if (!uploaded.url) {
+      throw new Error(uploaded.error || 'Image upload failed.');
+    }
+    return uploaded.url;
+  };
+
+  const cleanupRemovedStorageAsset = async (urlToDelete: string) => {
+    if (!urlToDelete || (!urlToDelete.startsWith('/api/storage/file/') && !urlToDelete.includes('supabase.co/storage'))) {
+      return;
+    }
+    await apiFetchJson('/api/storage/asset', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', ...apiHeaders },
+      body: JSON.stringify({ url: urlToDelete }),
+    }).catch(() => {});
   };
 
   const handleProductImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -322,15 +417,45 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     e.target.value = '';
     if (!file) return;
     setError(null);
-    setImageCompressing(true);
+    setImageUploading(true);
     try {
-      const compressed = await compressImageFileToDataUrl(file, 640, 175 * 1024);
-      setProdImageUrl(compressed);
-      setStatusMsg('Product photo compressed and attached safely.');
+      const previousUrl = prodImageUrl;
+      const url = await uploadProductImageFile(file);
+      setProdImageUrl(url);
+      if (previousUrl && previousUrl !== url) {
+        void cleanupRemovedStorageAsset(previousUrl);
+      }
+      setStatusMsg('Product photo uploaded and linked to inventory.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to process selected photo.');
+      setError(err instanceof Error ? err.message : 'Unable to upload selected photo.');
     } finally {
-      setImageCompressing(false);
+      setImageUploading(false);
+    }
+  };
+
+  const handleGalleryImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    const remainingSlots = Math.max(0, 5 - prodAdditionalImages.length);
+    if (remainingSlots <= 0) {
+      setError('Maximum 5 additional gallery photos allowed per product.');
+      return;
+    }
+    setError(null);
+    setGalleryUploading(true);
+    try {
+      const uploadedUrls: string[] = [];
+      for (const file of files.slice(0, remainingSlots)) {
+        const url = await uploadProductImageFile(file);
+        uploadedUrls.push(url);
+      }
+      setProdAdditionalImages((prev) => [...prev, ...uploadedUrls].slice(0, 5));
+      setStatusMsg(`Uploaded ${uploadedUrls.length} gallery photo(s).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload gallery image.');
+    } finally {
+      setGalleryUploading(false);
     }
   };
 
@@ -339,6 +464,12 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setError(null);
     setStatusMsg(null);
     if (!prodName.trim() || prodStock === '') return;
+    const sellPriceNum = Number(prodSell) || 0;
+    const origPriceNum = prodOriginalPrice.trim() ? Number(prodOriginalPrice) : undefined;
+    if (origPriceNum !== undefined && (!Number.isFinite(origPriceNum) || origPriceNum < 0)) {
+      setError('Original Price / MRP must be a valid non-negative number.');
+      return;
+    }
     setBusy(true);
     try {
       const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
@@ -354,15 +485,18 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
           brand: prodBrand.trim() || undefined,
           sku: prodSku.trim() || undefined,
           barcode: prodBarcode.trim() || undefined,
-          category: prodCategory,
+          category: prodCategory.trim() || 'General Groceries',
           unit: prodUnit,
           purchasePrice: Number(prodCost) || 0,
-          sellingPrice: Number(prodSell) || 0,
+          sellingPrice: sellPriceNum,
+          originalPrice: origPriceNum,
           availableStock: Number(prodStock),
           minStockLevel: Number(prodMin) || 5,
           description: prodDesc.trim() || undefined,
           imageUrl: prodImageUrl.trim() || undefined,
+          additionalImages: prodAdditionalImages,
           showInStorefront: prodShowInStorefront,
+          availableForOrdering: prodAvailableForOrdering,
           mode: 'set',
         },
         label: `${editingProdId ? 'Update' : 'Add'} product: ${prodName.trim()}`,
@@ -374,6 +508,12 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       }
       if (queuedOffline) {
         setStatusMsg('Saved offline — product update queued and will sync when connected.');
+      } else {
+        setStatusMsg(
+          editingProdId
+            ? 'Product updated and synchronized with Mini Store.'
+            : 'Product saved and synchronized with Mini Store.'
+        );
       }
       handleCancelEditProduct();
     } catch (err) {
@@ -404,6 +544,34 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Stock adjustment failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleProductActive = async (p: ProductRecord) => {
+    setBusy(true);
+    setError(null);
+    setStatusMsg(null);
+    const nextActive = p.isActive === false;
+    try {
+      const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>(
+        `/api/products/${p.id}/active`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...apiHeaders },
+          body: JSON.stringify({ isActive: nextActive }),
+        }
+      );
+      if (!json.snapshot) throw new Error(json.error || 'Status update failed.');
+      onSnapshotUpdate(json.snapshot);
+      setStatusMsg(
+        nextActive
+          ? `${p.name} restored to active inventory & Mini Store sync.`
+          : `${p.name} archived. Order history is preserved and it is hidden from the Mini Store.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update product status.');
     } finally {
       setBusy(false);
     }
@@ -914,9 +1082,14 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   };
 
   if (mode === 'inventory') {
-    const visibleProducts = filterLowOnly
-      ? snapshot.products.filter((p) => p.availableStock <= p.minStockLevel)
-      : snapshot.products;
+    const activeProducts = snapshot.products.filter((p) => p.isActive !== false);
+    const archivedProducts = snapshot.products.filter((p) => p.isActive === false);
+    const visibleProducts =
+      inventoryFilter === 'archived'
+        ? archivedProducts
+        : inventoryFilter === 'low'
+          ? activeProducts.filter((p) => p.availableStock <= p.minStockLevel)
+          : activeProducts;
 
     const handleDownloadInventoryPdf = () => {
       const stockCostValue = snapshot.products.reduce(
@@ -1489,9 +1662,9 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-8 gap-3">
             <div className="lg:col-span-2">
-              <label className="block text-xs font-medium text-stone-700 mb-1">Product Name</label>
+              <label className="block text-xs font-medium text-stone-700 mb-1">Product Name *</label>
               <input
                 type="text"
                 required
@@ -1501,14 +1674,38 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
               />
             </div>
-            <div>
+            <div className="lg:col-span-2">
               <label className="block text-xs font-medium text-stone-700 mb-1">Category</label>
-              <input
-                type="text"
-                value={prodCategory}
-                onChange={(e) => setProdCategory(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
-              />
+              <div className="flex gap-1.5">
+                <select
+                  value={customCategoryMode ? '__custom__' : prodCategory}
+                  onChange={(e) => {
+                    if (e.target.value === '__custom__') {
+                      setCustomCategoryMode(true);
+                    } else {
+                      setCustomCategoryMode(false);
+                      setProdCategory(e.target.value);
+                    }
+                  }}
+                  className="w-full px-2.5 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+                >
+                  {PRODUCT_CATEGORY_PRESETS.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                  <option value="__custom__">Custom Category...</option>
+                </select>
+                {customCategoryMode && (
+                  <input
+                    type="text"
+                    value={prodCategory}
+                    onChange={(e) => setProdCategory(e.target.value)}
+                    placeholder="Enter category"
+                    className="w-full px-2.5 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+                  />
+                )}
+              </div>
             </div>
             <div>
               <label className="block text-xs font-medium text-stone-700 mb-1">Unit</label>
@@ -1517,12 +1714,11 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 onChange={(e) => setProdUnit(e.target.value)}
                 className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
               >
-                <option value="kg">kg</option>
-                <option value="ltr">ltr</option>
-                <option value="pkt">pkt</option>
-                <option value="pcs">pcs</option>
-                <option value="box">box</option>
-                <option value="dozen">dozen</option>
+                {PRODUCT_UNIT_OPTIONS.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
@@ -1538,11 +1734,12 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-stone-700 mb-1">Sell Price (₹)</label>
+              <label className="block text-xs font-medium text-stone-700 mb-1">Sell Price (₹) *</label>
               <input
                 type="number"
                 min="0"
                 step="0.01"
+                required
                 value={prodSell}
                 onChange={(e) => setProdSell(e.target.value)}
                 placeholder="85"
@@ -1550,7 +1747,22 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-stone-700 mb-1">Stock / Min</label>
+              <label className="block text-xs font-medium text-stone-700 mb-1">MRP / Strike (₹)</label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={prodOriginalPrice}
+                onChange={(e) => setProdOriginalPrice(e.target.value)}
+                placeholder="99"
+                className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-8 gap-3 pt-1">
+            <div className="lg:col-span-2">
+              <label className="block text-xs font-medium text-stone-700 mb-1">Stock Qty &amp; Min Level *</label>
               <div className="flex gap-1.5">
                 <input
                   type="number"
@@ -1560,7 +1772,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                   value={prodStock}
                   onChange={(e) => setProdStock(e.target.value)}
                   placeholder="Qty"
-                  className="w-1/2 px-2 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl font-mono"
+                  className="w-1/2 px-2.5 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl font-mono"
                 />
                 <input
                   type="number"
@@ -1569,20 +1781,17 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                   value={prodMin}
                   onChange={(e) => setProdMin(e.target.value)}
                   placeholder="Min"
-                  className="w-1/2 px-2 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl font-mono"
+                  className="w-1/2 px-2.5 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl font-mono"
                 />
               </div>
             </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
             <div>
               <label className="block text-xs font-medium text-stone-700 mb-1">Brand (Optional)</label>
               <input
                 type="text"
                 value={prodBrand}
                 onChange={(e) => setProdBrand(e.target.value)}
-                placeholder="India Gate / Fortune"
+                placeholder="India Gate"
                 className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
               />
             </div>
@@ -1618,20 +1827,20 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 pt-1 items-end">
-            <div className="lg:col-span-3">
-              <label className="block text-xs font-medium text-stone-700 mb-1">
-                Product Photo (Upload / Camera or HTTPS URL)
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1 items-start">
+            <div className="lg:col-span-5 space-y-2">
+              <label className="block text-xs font-medium text-stone-700">
+                Primary Product Photo (Upload JPEG/PNG/WebP &le; 2MB or HTTPS URL)
               </label>
               <div className="flex flex-wrap items-center gap-2">
-                <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-semibold rounded-xl cursor-pointer">
-                  <ImagePlus className="w-3.5 h-3.5" />
-                  <span>{imageCompressing ? 'Compressing...' : 'Upload Photo'}</span>
+                <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-semibold rounded-xl cursor-pointer whitespace-nowrap shrink-0">
+                  {imageUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
+                  <span>{imageUploading ? 'Uploading...' : 'Upload Photo'}</span>
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/jpeg,image/png,image/webp"
                     onChange={handleProductImageUpload}
-                    disabled={imageCompressing}
+                    disabled={imageUploading}
                     className="hidden"
                   />
                 </label>
@@ -1639,19 +1848,24 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                   type="text"
                   value={prodImageUrl}
                   onChange={(e) => setProdImageUrl(e.target.value)}
-                  placeholder="https://... or upload photo"
+                  placeholder="https://... or uploaded file URL"
                   className="flex-1 min-w-[150px] px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
                 />
-                {prodImageUrl && (
-                  <div className="flex items-center gap-1.5">
+                {isSafeImageSrc(prodImageUrl) && (
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <img
                       src={prodImageUrl}
                       alt="Product preview"
+                      referrerPolicy="no-referrer"
                       className="w-9 h-9 rounded-lg object-cover border border-amber-300"
                     />
                     <button
                       type="button"
-                      onClick={() => setProdImageUrl('')}
+                      onClick={() => {
+                        const oldUrl = prodImageUrl;
+                        setProdImageUrl('');
+                        void cleanupRemovedStorageAsset(oldUrl);
+                      }}
                       className="p-1.5 text-stone-500 hover:text-red-600 rounded-lg"
                       title="Remove image"
                     >
@@ -1661,21 +1875,71 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 )}
               </div>
             </div>
-            <div className="lg:col-span-2">
-              <label className="inline-flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer min-h-[38px]">
-                <input
-                  type="checkbox"
-                  checked={prodShowInStorefront}
-                  onChange={(e) => setProdShowInStorefront(e.target.checked)}
-                />
-                <span>Show on Storefront</span>
+
+            <div className="lg:col-span-4 space-y-2">
+              <label className="block text-xs font-medium text-stone-700">
+                Gallery Photos ({prodAdditionalImages.length}/5 optional)
               </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 hover:bg-amber-50 text-[#291D14] text-xs font-semibold rounded-xl cursor-pointer whitespace-nowrap shrink-0">
+                  {galleryUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5 text-orange-600" />}
+                  <span>{galleryUploading ? 'Uploading...' : 'Add Gallery'}</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handleGalleryImageUpload}
+                    disabled={galleryUploading || prodAdditionalImages.length >= 5}
+                    className="hidden"
+                  />
+                </label>
+                {prodAdditionalImages.map((imgUrl, idx) => (
+                  <div key={`${imgUrl}-${idx}`} className="relative group">
+                    <img
+                      src={imgUrl}
+                      alt={`Gallery ${idx + 1}`}
+                      referrerPolicy="no-referrer"
+                      className="w-9 h-9 rounded-lg object-cover border border-amber-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProdAdditionalImages((prev) => prev.filter((_, i) => i !== idx));
+                        void cleanupRemovedStorageAsset(imgUrl);
+                      }}
+                      className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-red-600 text-white rounded-full flex items-center justify-center text-[10px]"
+                      title="Remove gallery photo"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
-            <div className="flex justify-end">
+
+            <div className="lg:col-span-3 flex flex-col sm:flex-row lg:flex-col items-start lg:items-end justify-between gap-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={prodShowInStorefront}
+                    onChange={(e) => setProdShowInStorefront(e.target.checked)}
+                  />
+                  <span>Show on Mini Store</span>
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={prodAvailableForOrdering}
+                    onChange={(e) => setProdAvailableForOrdering(e.target.checked)}
+                  />
+                  <span>Orderable Online</span>
+                </label>
+              </div>
               <button
                 type="submit"
-                disabled={busy}
-                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                disabled={busy || imageUploading || galleryUploading}
+                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap shrink-0 disabled:opacity-60"
               >
                 {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
                 <span>{editingProdId ? 'Update Product' : 'Save Product'}</span>
@@ -1690,14 +1954,16 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
               <h3 className="text-base font-bold text-stone-900">
                 Products ({visibleProducts.length})
               </h3>
-              <p className="text-[11px] text-stone-500">{snapshot.business.name} · Current Inventory Catalog</p>
+              <p className="text-[11px] text-stone-500">
+                {snapshot.business.name} · Single Source of Truth synced directly to your Mini Store
+              </p>
             </div>
             <div className="no-print flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => printTargetOnly('vv-inventory-print')}
                 disabled={visibleProducts.length === 0}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <Printer className="w-3.5 h-3.5 text-orange-600" />
                 <span>Print Inventory</span>
@@ -1706,7 +1972,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 type="button"
                 onClick={handleDownloadInventoryPdf}
                 disabled={visibleProducts.length === 0}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Save PDF</span>
@@ -1714,24 +1980,43 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
               <div className="inline-flex p-1 bg-amber-100/70 rounded-xl text-xs">
                 <button
                   type="button"
-                  onClick={() => setFilterLowOnly(false)}
-                  className={`px-3 py-1 rounded-lg font-medium ${!filterLowOnly ? 'bg-[#FFFDF5] text-[#291D14] shadow-xs' : 'text-[#5C4328]'}`}
+                  onClick={() => setInventoryFilter('active')}
+                  className={`px-3 py-1 rounded-lg font-medium whitespace-nowrap ${
+                    inventoryFilter === 'active' ? 'bg-[#FFFDF5] text-[#291D14] shadow-xs' : 'text-[#5C4328]'
+                  }`}
                 >
-                  All ({snapshot.products.length})
+                  Active ({activeProducts.length})
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFilterLowOnly(true)}
-                  className={`px-3 py-1 rounded-lg font-medium ${filterLowOnly ? 'bg-orange-600 text-white' : 'text-stone-600'}`}
+                  onClick={() => setInventoryFilter('low')}
+                  className={`px-3 py-1 rounded-lg font-medium whitespace-nowrap ${
+                    inventoryFilter === 'low' ? 'bg-orange-600 text-white' : 'text-stone-600'
+                  }`}
                 >
                   Low Stock ({snapshot.lowStockProducts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInventoryFilter('archived')}
+                  className={`px-3 py-1 rounded-lg font-medium whitespace-nowrap ${
+                    inventoryFilter === 'archived' ? 'bg-stone-700 text-white' : 'text-stone-600'
+                  }`}
+                >
+                  Archived ({archivedProducts.length})
                 </button>
               </div>
             </div>
           </div>
 
           {visibleProducts.length === 0 ? (
-            <p className="text-sm text-stone-500 py-6 text-center">{t.empty.noProducts}</p>
+            <p className="text-sm text-stone-500 py-6 text-center">
+              {inventoryFilter === 'archived'
+                ? 'No archived products.'
+                : inventoryFilter === 'low'
+                  ? 'No products are currently below minimum stock.'
+                  : t.empty.noProducts}
+            </p>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -1740,35 +2025,52 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                     <th className="py-2 pr-3 font-semibold">Product</th>
                     <th className="py-2 pr-3 font-semibold">Category</th>
                     <th className="py-2 pr-3 text-right font-semibold">Buy</th>
-                    <th className="py-2 pr-3 text-right font-semibold">Sell</th>
+                    <th className="py-2 pr-3 text-right font-semibold">Sell / MRP</th>
                     <th className="py-2 pr-3 text-right font-semibold">Available Stock</th>
-                    <th className="no-print py-2 text-right font-semibold">Adjust</th>
+                    <th className="no-print py-2 text-right font-semibold">Manage</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
                   {visibleProducts.map((p) => {
                     const isLow = p.availableStock <= p.minStockLevel;
+                    const hasValidThumb = isSafeImageSrc(p.imageUrl) && !brokenImages[p.id];
                     return (
-                      <tr key={p.id}>
+                      <tr key={p.id} className={p.isActive === false ? 'opacity-70 bg-stone-50/60' : ''}>
                         <td className="py-2.5 pr-3 font-semibold text-stone-900">
                           <div className="flex items-center gap-2.5">
-                            {p.imageUrl && (
+                            {hasValidThumb ? (
                               <img
                                 src={p.imageUrl}
                                 alt={p.name}
-                                className="w-8 h-8 rounded-lg object-cover border border-amber-200 shrink-0"
+                                referrerPolicy="no-referrer"
+                                onError={() => setBrokenImages((prev) => ({ ...prev, [p.id]: true }))}
+                                className="w-10 h-10 rounded-lg object-cover border border-amber-200 shrink-0"
                               />
+                            ) : (
+                              <div className="w-10 h-10 rounded-lg border border-amber-200 bg-amber-50/70 flex items-center justify-center shrink-0">
+                                <Package className="w-4 h-4 text-amber-700/70" />
+                              </div>
                             )}
                             <div>
-                              <div>
-                                {p.name}
-                                {p.brand && <span className="ml-1.5 text-stone-500 font-normal">({p.brand})</span>}
-                                {isLow && <span className="ml-2 text-orange-700 font-medium">(Low Stock)</span>}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{p.name}</span>
+                                {p.brand && <span className="text-stone-500 font-normal">({p.brand})</span>}
+                                {isLow && p.isActive !== false && (
+                                  <span className="text-orange-700 font-semibold text-[11px]">· Low Stock</span>
+                                )}
+                                {p.isActive === false && (
+                                  <span className="text-stone-600 font-semibold text-[11px]">· Archived</span>
+                                )}
                               </div>
                               <div className="text-[11px] font-normal text-stone-500">
-                                {p.showInStorefront === false ? 'Hidden from Storefront' : 'Visible on Storefront'}
+                                {p.showInStorefront === false ? 'Hidden from Store' : 'Storefront Live'}
+                                {' · '}
+                                {p.availableForOrdering === false ? 'Ordering Paused' : 'Online Ordering On'}
+                                {p.additionalImages && p.additionalImages.length > 0
+                                  ? ` · +${p.additionalImages.length} gallery`
+                                  : ''}
                                 {(p.sku || p.barcode) && (
-                                  <span className="ml-2 font-mono">
+                                  <span className="ml-1.5 font-mono">
                                     · {p.sku ? `SKU: ${p.sku}` : ''}{p.sku && p.barcode ? ' / ' : ''}{p.barcode ? `EAN: ${p.barcode}` : ''}
                                   </span>
                                 )}
@@ -1778,40 +2080,63 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                         </td>
                         <td className="py-2.5 pr-3 text-stone-600">{p.category}</td>
                         <td className="py-2.5 pr-3 text-right font-mono tabular-nums">₹{p.purchasePrice}</td>
-                        <td className="py-2.5 pr-3 text-right font-mono font-semibold tabular-nums">₹{p.sellingPrice}</td>
+                        <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
+                          <span className="font-semibold text-stone-900">₹{p.sellingPrice}</span>
+                          {p.originalPrice && p.originalPrice > p.sellingPrice && (
+                            <span className="ml-1.5 text-[11px] text-stone-400 line-through">
+                              ₹{p.originalPrice}
+                            </span>
+                          )}
+                        </td>
                         <td className="py-2.5 pr-3 text-right font-mono font-bold tabular-nums">
                           {p.availableStock} {p.unit}
                         </td>
                         <td className="no-print py-2.5 text-right">
                           <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleAdjustStock(p.id, -1)}
-                              className="p-1 bg-stone-100 hover:bg-stone-200 rounded-md"
-                              title="Decrease 1"
-                            >
-                              <Minus className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleAdjustStock(p.id, 1)}
-                              className="p-1 bg-amber-100 hover:bg-amber-200 rounded-md"
-                              title="Increase 1"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
+                            {p.isActive !== false && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdjustStock(p.id, -1)}
+                                  className="p-1.5 bg-stone-100 hover:bg-stone-200 rounded-md"
+                                  title="Decrease 1"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdjustStock(p.id, 1)}
+                                  className="p-1.5 bg-amber-100 hover:bg-amber-200 rounded-md"
+                                  title="Increase 1"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleStartEditProduct(p)}
-                              className="p-1 text-stone-700 hover:bg-amber-100 rounded-md"
+                              className="p-1.5 text-stone-700 hover:bg-amber-100 rounded-md"
                               title="Edit Product"
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
                             <button
                               type="button"
+                              onClick={() => void handleToggleProductActive(p)}
+                              className="p-1.5 text-amber-800 hover:bg-amber-100 rounded-md"
+                              title={p.isActive === false ? 'Restore to Active Catalog' : 'Archive Product'}
+                            >
+                              {p.isActive === false ? (
+                                <ArchiveRestore className="w-3.5 h-3.5" />
+                              ) : (
+                                <Archive className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleDeleteProduct(p.id)}
-                              className="p-1 text-red-600 hover:bg-red-50 rounded-md ml-1"
+                              className="p-1.5 text-red-600 hover:bg-red-50 rounded-md"
                               title="Delete"
                             >
                               <Trash2 className="w-3.5 h-3.5" />

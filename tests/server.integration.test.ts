@@ -662,3 +662,316 @@ test('Live MongoDB Atlas transaction rollback & graceful closeMongoConnection cl
   // Calling closeMongoConnection twice is safely idempotent
   await closeMongoConnection();
 });
+
+test('Mini Store, Digital Card, Image Upload, Multi-Shop Isolation & Order Lifecycle Integration', async () => {
+  const harness = new InMemoryMongoHarness();
+  await ensureMongoCollectionsAndIndexes(harness.getDb());
+  const mongoRepo = createMongoRepository({
+    getDb: async () => harness.getDb(),
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+
+  const shopAOwner = makeSupabaseUser('aaaa1111-1111-4111-8111-111111111111', 'shopa@kirana.in', 'Shop A Owner');
+  const shopBOwner = makeSupabaseUser('bbbb2222-2222-4222-8222-222222222222', 'shopb@kirana.in', 'Shop B Owner');
+
+  const app = createApp({
+    db: mongoRepo,
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+      if (token === 'token-a') return { user: shopAOwner, provider: 'supabase' };
+      if (token === 'token-b') return { user: shopBOwner, provider: 'supabase' };
+      return { user: null, errorCode: 'INVALID_SESSION', errorMessage: 'Invalid token' };
+    },
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    // 1. Setup Shop A and Shop B separately
+    const setupA = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a' },
+      body: JSON.stringify({
+        ownerName: 'Asha Traders',
+        mobileNumber: '9811111111',
+        businessName: 'Asha Mart',
+        businessLocation: 'Pune',
+      }),
+    });
+    assert.equal(setupA.status, 201);
+    const bizA = ((await setupA.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    const setupB = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-b' },
+      body: JSON.stringify({
+        ownerName: 'Bharat Dairy',
+        mobileNumber: '9822222222',
+        businessName: 'Bharat Dairy',
+        businessLocation: 'Nashik',
+      }),
+    });
+    assert.equal(setupB.status, 201);
+    const bizB = ((await setupB.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    // 2. Storage upload checks (1x1 PNG valid, SVG rejected 400, >2MB rejected 413, cross-tenant delete 403)
+    const tinyPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const upOk = await fetch(`${baseUrl}/api/storage/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ kind: 'product', mimeType: 'image/png', fileBase64: tinyPngBase64, fileName: 'item.png' }),
+    });
+    assert.equal(upOk.status, 201);
+    const upOkJson = (await upOk.json()) as { url: string; path: string };
+    assert.ok(upOkJson.url.startsWith('/api/storage/file/'));
+
+    const upSvg = await fetch(`${baseUrl}/api/storage/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({
+        kind: 'logo',
+        mimeType: 'image/svg+xml',
+        fileBase64: Buffer.from('<svg></svg>').toString('base64'),
+      }),
+    });
+    assert.equal(upSvg.status, 400);
+
+    const bigBuffer = Buffer.alloc(2 * 1024 * 1024 + 64, 1);
+    const upTooBig = await fetch(`${baseUrl}/api/storage/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ kind: 'product', mimeType: 'image/jpeg', fileBase64: bigBuffer.toString('base64') }),
+    });
+    assert.equal(upTooBig.status, 413);
+
+    // Cross-tenant delete by Shop B on Shop A asset -> 403
+    const delForbidden = await fetch(`${baseUrl}/api/storage/asset`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-b', 'X-Business-Id': bizB },
+      body: JSON.stringify({ url: upOkJson.url }),
+    });
+    assert.equal(delForbidden.status, 403);
+
+    // Fetch uploaded asset then owner deletes it cleanly
+    const assetFetch = await fetch(`${baseUrl}${upOkJson.url}`);
+    assert.equal(assetFetch.status, 200);
+    const delOwner = await fetch(`${baseUrl}/api/storage/asset`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ url: upOkJson.url }),
+    });
+    assert.equal(delOwner.status, 200);
+
+    // 3. Publish Shop A & Shop B cards with distinct slugs and deliveryFee
+    const cardA = await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({
+        publicSlug: 'asha-mart-pune',
+        isPublished: true,
+        isTemporarilyUnavailable: false,
+        deliveryFee: 30,
+        whatsappNumber: '9811111111',
+        openingHours: '8:00 AM - 9:00 PM',
+        allowPickup: true,
+        allowDelivery: true,
+      }),
+    });
+    assert.equal(cardA.status, 200);
+    const cardB = await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-b', 'X-Business-Id': bizB },
+      body: JSON.stringify({
+        publicSlug: 'bharat-dairy-nashik',
+        isPublished: true,
+        deliveryFee: 20,
+      }),
+    });
+    assert.equal(cardB.status, 200);
+
+    // Add orderable product (stock 1) and view-only (availableForOrdering: false) product in Shop A
+    const prodA1Res = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({
+        name: 'Indrayani Rice',
+        category: 'Grains & Staples',
+        unit: 'kg',
+        purchasePrice: 60,
+        sellingPrice: 80,
+        originalPrice: 95,
+        availableStock: 1,
+        availableForOrdering: true,
+      }),
+    });
+    const prodA1Id = ((await prodA1Res.json()) as { snapshot: { products: Array<{ id: string; name: string }> } }).snapshot.products.find(
+      (p) => p.name === 'Indrayani Rice'
+    )!.id;
+
+    const prodAViewOnlyRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({
+        name: 'Store Only Oil',
+        category: 'Cooking Oil',
+        unit: 'ltr',
+        sellingPrice: 150,
+        availableStock: 5,
+        availableForOrdering: false,
+      }),
+    });
+    const prodAViewOnlyId = ((await prodAViewOnlyRes.json()) as {
+      snapshot: { products: Array<{ id: string; name: string }> };
+    }).snapshot.products.find((p) => p.name === 'Store Only Oil')!.id;
+
+    // Add distinct product to Shop B
+    await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-b', 'X-Business-Id': bizB },
+      body: JSON.stringify({
+        name: 'Fresh Paneer',
+        category: 'Dairy',
+        unit: 'pkt',
+        sellingPrice: 90,
+        availableStock: 10,
+      }),
+    });
+
+    // 4. Verify Multi-shop isolation & 404 unknown store
+    const missingStore = await fetch(`${baseUrl}/api/public/store/non-existent-shop-xyz`);
+    assert.equal(missingStore.status, 404);
+
+    const storeA = await fetch(`${baseUrl}/api/public/store/asha-mart-pune`);
+    assert.equal(storeA.status, 200);
+    const storeAJson = (await storeA.json()) as { products: Array<{ name: string }> };
+    assert.equal(storeAJson.products.some((p) => p.name === 'Indrayani Rice'), true);
+    assert.equal(storeAJson.products.some((p) => p.name === 'Fresh Paneer'), false);
+
+    // 5. Temporarily Unavailable returns 503 with business contact, then restore
+    await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ isTemporarilyUnavailable: true }),
+    });
+    const pausedRes = await fetch(`${baseUrl}/api/public/store/asha-mart-pune`);
+    assert.equal(pausedRes.status, 503);
+    const pausedJson = (await pausedRes.json()) as { unavailable: boolean; business: { phone: string } };
+    assert.equal(pausedJson.unavailable, true);
+    assert.equal(pausedJson.business.phone, '9811111111');
+
+    await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ isTemporarilyUnavailable: false }),
+    });
+
+    // 6. Reject ordering item with availableForOrdering: false
+    const viewOnlyOrderRes = await fetch(`${baseUrl}/api/public/store/asha-mart-pune/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: 'Kiran',
+        customerPhone: '9800000001',
+        fulfillmentType: 'pickup',
+        paymentMethod: 'pay_at_store',
+        items: [{ productId: prodAViewOnlyId, quantity: 1 }],
+      }),
+    });
+    assert.equal(viewOnlyOrderRes.status, 400);
+
+    // 7. Concurrent checkout race condition on last 1 unit: only 1 succeeds, 1 fails cleanly
+    const [race1, race2] = await Promise.all([
+      fetch(`${baseUrl}/api/public/store/asha-mart-pune/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Buyer One',
+          customerPhone: '9812345670',
+          customerAddress: '12 MG Road',
+          landmark: 'Near Metro',
+          fulfillmentType: 'delivery',
+          paymentMethod: 'cash_on_delivery',
+          items: [{ productId: prodA1Id, quantity: 1 }],
+        }),
+      }),
+      fetch(`${baseUrl}/api/public/store/asha-mart-pune/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customerName: 'Buyer Two',
+          customerPhone: '9812345679',
+          customerAddress: '14 MG Road',
+          fulfillmentType: 'delivery',
+          paymentMethod: 'cash_on_delivery',
+          items: [{ productId: prodA1Id, quantity: 1 }],
+        }),
+      }),
+    ]);
+    const statuses = [race1.status, race2.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [201, 400]);
+
+    const winningOrderJson = (await (race1.status === 201 ? race1 : race2).json()) as {
+      order: {
+        id: string;
+        orderCode: string;
+        subtotalAmount: number;
+        deliveryFee: number;
+        totalAmount: number;
+        trackingToken: string;
+      };
+    };
+    const winningOrder = winningOrderJson.order;
+    assert.equal(winningOrder.subtotalAmount, 80);
+    assert.equal(winningOrder.deliveryFee, 30);
+    assert.equal(winningOrder.totalAmount, 110);
+    assert.ok(winningOrder.trackingToken.length >= 16);
+
+    // 8. Public order tracking isolation: wrong phone 404, valid token 200, Shop B cannot fetch Shop A order
+    const wrongTrack = await fetch(
+      `${baseUrl}/api/public/store/asha-mart-pune/orders/${winningOrder.orderCode}?phone=0000`
+    );
+    assert.equal(wrongTrack.status, 404);
+    const otherShopTrack = await fetch(
+      `${baseUrl}/api/public/store/bharat-dairy-nashik/orders/${winningOrder.orderCode}?token=${winningOrder.trackingToken}`
+    );
+    assert.equal(otherShopTrack.status, 404);
+    const okTrack = await fetch(
+      `${baseUrl}/api/public/store/asha-mart-pune/orders/${winningOrder.orderCode}?token=${winningOrder.trackingToken}`
+    );
+    assert.equal(okTrack.status, 200);
+
+    // 9. Delivery workflow transitions including out_for_delivery & completion without double stock deduction
+    const toOut = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'out_for_delivery', note: 'Rider dispatched' }),
+    });
+    assert.equal(toOut.status, 200);
+
+    const toDone = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'completed', note: 'Delivered & paid cash' }),
+    });
+    assert.equal(toDone.status, 200);
+    const doneSnap = ((await toDone.json()) as {
+      snapshot: {
+        sales: Array<{ netAmount: number }>;
+        products: Array<{ id: string; availableStock: number }>;
+      };
+    }).snapshot;
+    // Delivery total (80 + 30 = 110) recorded cleanly; rice stock remains 0 (not -1!)
+    assert.equal(doneSnap.sales.length, 1);
+    assert.equal(doneSnap.sales[0].netAmount, 110);
+    assert.equal(doneSnap.products.find((p) => p.id === prodA1Id)?.availableStock, 0);
+
+    // Finalized order cannot be mutated again
+    const mutateFinal = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'cancelled' }),
+    });
+    assert.equal(mutateFinal.status, 400);
+  });
+});
+

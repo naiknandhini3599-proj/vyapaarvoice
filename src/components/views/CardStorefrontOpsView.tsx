@@ -9,16 +9,20 @@ import {
   Download,
   ExternalLink,
   Globe,
+  ImagePlus,
   Loader2,
   Lock,
+  MapPin,
   MessageSquare,
   Pencil,
+  Phone,
   Plus,
   Printer,
   QrCode,
   RefreshCw,
   Send,
   Settings,
+  Share2,
   Shield,
   ShoppingBag,
   Sparkles,
@@ -39,9 +43,18 @@ import type {
 } from '../../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
+import {
+  buildAppRoutePath,
+  getCanonicalAppOrigin,
+  setRuntimeAppUrl,
+} from '../../lib/authHelpers.ts';
 import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
 import { getSwRegistrationStatus, type SwRegistrationStatus } from '../../lib/swRegistration.ts';
-import { downloadBusinessCardPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
+import {
+  downloadBusinessCardPdf,
+  downloadBusinessCardPng,
+  printTargetOnly,
+} from '../../utils/pdfPrint.ts';
 import {
   getBrowserNotificationPermission,
   getExistingPushSubscription,
@@ -101,17 +114,35 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [templateId, setTemplateId] = useState<BusinessCardRecord['templateId']>(
     snapshot.businessCard.templateId || 'golden-3d'
   );
+  const [shopkeeperName, setShopkeeperName] = useState(
+    snapshot.businessCard.shopkeeperName || snapshot.business.ownerName || ''
+  );
+  const [logoUrl, setLogoUrl] = useState(
+    snapshot.businessCard.logoUrl || snapshot.business.logoUrl || ''
+  );
+  const [logoUploading, setLogoUploading] = useState(false);
   const [tagline, setTagline] = useState(snapshot.businessCard.tagline || '');
   const [description, setDescription] = useState(snapshot.businessCard.description || '');
   const [openingHours, setOpeningHours] = useState(snapshot.businessCard.openingHours || '8:00 AM - 9:30 PM');
   const [cardAddress, setCardAddress] = useState(snapshot.businessCard.address || snapshot.business.location || '');
   const [cardContact, setCardContact] = useState(snapshot.businessCard.contactNumber || snapshot.business.phone || '');
+  const [whatsappNumber, setWhatsappNumber] = useState(
+    snapshot.businessCard.whatsappNumber || snapshot.business.whatsappNumber || ''
+  );
+  const [websiteUrl, setWebsiteUrl] = useState(snapshot.businessCard.websiteUrl || '');
+  const [deliveryFee, setDeliveryFee] = useState(String(snapshot.businessCard.deliveryFee ?? 0));
   const [isPublished, setIsPublished] = useState(Boolean(snapshot.businessCard.isPublished));
+  const [isTemporarilyUnavailable, setIsTemporarilyUnavailable] = useState(
+    Boolean(snapshot.businessCard.isTemporarilyUnavailable)
+  );
   const [allowPickup, setAllowPickup] = useState(snapshot.businessCard.allowPickup !== false);
   const [allowDelivery, setAllowDelivery] = useState(snapshot.businessCard.allowDelivery !== false);
   const [aiPrompt, setAiPrompt] = useState('');
   const [qrUrl, setQrUrl] = useState('');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [canonicalOrigin, setCanonicalOrigin] = useState<string>(
+    () => getCanonicalAppOrigin() || (typeof window !== 'undefined' ? window.location.origin : '')
+  );
 
   // Reminder states
   const [remTitle, setRemTitle] = useState('');
@@ -164,24 +195,58 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [profLoc, setProfLoc] = useState(snapshot.business.location);
   const [profAddr, setProfAddr] = useState(snapshot.business.address);
   const [profPhone, setProfPhone] = useState(snapshot.business.phone);
+  const [profWhatsapp, setProfWhatsapp] = useState(snapshot.business.whatsappNumber || '');
   const [profGstReg, setProfGstReg] = useState(snapshot.business.gstRegistered);
   const [profGstin, setProfGstin] = useState(snapshot.business.gstin || '');
 
   const storeSlug = snapshot.businessCard.publicSlug || snapshot.business.slug;
-  const publicStoreUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/store/${encodeURIComponent(storeSlug)}` : '';
+  const publicStoreUrl = canonicalOrigin
+    ? `${canonicalOrigin}${buildAppRoutePath('store', storeSlug)}`
+    : typeof window !== 'undefined'
+      ? `${window.location.origin}/store/${encodeURIComponent(storeSlug)}`
+      : '';
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/public-config', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg: { appUrl?: string } | null) => {
+        if (!active || !cfg?.appUrl) return;
+        setRuntimeAppUrl(cfg.appUrl);
+        const resolved = getCanonicalAppOrigin();
+        if (resolved) setCanonicalOrigin(resolved);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     setTemplateId(snapshot.businessCard.templateId || 'golden-3d');
+    setShopkeeperName(snapshot.businessCard.shopkeeperName || snapshot.business.ownerName || '');
+    setLogoUrl(snapshot.businessCard.logoUrl || snapshot.business.logoUrl || '');
     setTagline(snapshot.businessCard.tagline || '');
     setDescription(snapshot.businessCard.description || '');
     setOpeningHours(snapshot.businessCard.openingHours || '8:00 AM - 9:30 PM');
-    setCardAddress(snapshot.businessCard.address || snapshot.business.location || '');
+    setCardAddress(snapshot.businessCard.address || snapshot.business.address || snapshot.business.location || '');
     setCardContact(snapshot.businessCard.contactNumber || snapshot.business.phone || '');
+    setWhatsappNumber(snapshot.businessCard.whatsappNumber || snapshot.business.whatsappNumber || '');
+    setWebsiteUrl(snapshot.businessCard.websiteUrl || '');
+    setDeliveryFee(String(snapshot.businessCard.deliveryFee ?? 0));
     setIsPublished(Boolean(snapshot.businessCard.isPublished));
+    setIsTemporarilyUnavailable(Boolean(snapshot.businessCard.isTemporarilyUnavailable));
     setAllowPickup(snapshot.businessCard.allowPickup !== false);
     setAllowDelivery(snapshot.businessCard.allowDelivery !== false);
-  }, [snapshot.businessCard, snapshot.business.location, snapshot.business.phone]);
+  }, [
+    snapshot.businessCard,
+    snapshot.business.ownerName,
+    snapshot.business.logoUrl,
+    snapshot.business.address,
+    snapshot.business.location,
+    snapshot.business.phone,
+    snapshot.business.whatsappNumber,
+  ]);
 
   useEffect(() => {
     if (mode !== 'reminders' || !pushSupported) return;
@@ -212,16 +277,103 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     setProfLoc(snapshot.business.location);
     setProfAddr(snapshot.business.address);
     setProfPhone(snapshot.business.phone);
+    setProfWhatsapp(snapshot.business.whatsappNumber || '');
     setProfGstReg(snapshot.business.gstRegistered);
     setProfGstin(snapshot.business.gstin || '');
   }, [snapshot.business]);
 
   useEffect(() => {
     if (!publicStoreUrl) return;
-    QRCode.toDataURL(publicStoreUrl, { width: 170, margin: 1 })
+    QRCode.toDataURL(publicStoreUrl, { width: 512, margin: 2 })
       .then((url) => setQrUrl(url))
       .catch(() => {});
   }, [publicStoreUrl]);
+
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setStatusMsg(null);
+    const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (!allowed.includes(file.type.toLowerCase())) {
+      setError('Unsupported logo format. Please upload a JPEG, PNG, or WebP image.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Logo image must be 2 MB or smaller.');
+      return;
+    }
+    setLogoUploading(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected logo file.'));
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.split(',')[1] || '';
+      const uploaded = await apiFetchJson<{ url?: string; storage?: string }>('/api/storage/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({
+          kind: 'logo',
+          mimeType: file.type,
+          fileBase64: base64,
+          fileName: file.name,
+        }),
+      });
+      if (!uploaded.url) throw new Error('Logo upload returned empty URL.');
+      setLogoUrl(uploaded.url);
+      setStatusMsg('Shop logo uploaded. Click "Save & Update Card" to publish it.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload shop logo.');
+    } finally {
+      setLogoUploading(false);
+    }
+  };
+
+  const handleRemoveLogo = async () => {
+    const prevUrl = logoUrl;
+    setLogoUrl('');
+    if (prevUrl && (prevUrl.startsWith('/api/storage/file/') || prevUrl.includes('/storage/v1/object/'))) {
+      await apiFetchJson('/api/storage/asset', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ url: prevUrl }),
+      }).catch(() => {});
+    }
+  };
+
+  const handleDownloadQrPng = () => {
+    if (!qrUrl) return;
+    const safeSlug = storeSlug.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const link = document.createElement('a');
+    link.href = qrUrl;
+    link.download = `StoreQR_${safeSlug}.png`;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handleShareCard = async () => {
+    if (!publicStoreUrl) return;
+    const shareTitle = snapshot.business.name;
+    const shareText = `${snapshot.business.name}${tagline ? ` — ${tagline}` : ''}. Browse our live products & place your order online:`;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title: shareTitle, text: shareText, url: publicStoreUrl });
+        return;
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+      }
+    }
+    await navigator.clipboard.writeText(publicStoreUrl).catch(() => {});
+    setCopiedLink(true);
+    setStatusMsg('Store link copied to clipboard for sharing.');
+    setTimeout(() => setCopiedLink(false), 2000);
+  };
 
   const handleAiDraftCard = async () => {
     if (!aiPrompt.trim()) return;
@@ -247,24 +399,38 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     }
   };
 
-  const handleSaveCard = async (e?: React.FormEvent, publishOverride?: boolean) => {
+  const handleSaveCard = async (
+    e?: React.FormEvent,
+    overrides?: { isPublished?: boolean; isTemporarilyUnavailable?: boolean }
+  ) => {
     e?.preventDefault();
     setBusy(true);
     setError(null);
     setStatusMsg(null);
-    const nextPublish = publishOverride !== undefined ? publishOverride : isPublished;
+    const nextPublish = overrides?.isPublished !== undefined ? overrides.isPublished : isPublished;
+    const nextUnavailable =
+      overrides?.isTemporarilyUnavailable !== undefined
+        ? overrides.isTemporarilyUnavailable
+        : isTemporarilyUnavailable;
+    const parsedDeliveryFee = Math.max(0, Number(deliveryFee) || 0);
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>('/api/business-card', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', ...apiHeaders },
         body: JSON.stringify({
           templateId,
+          shopkeeperName: shopkeeperName.trim(),
+          logoUrl: logoUrl.trim(),
           tagline: tagline.trim(),
           description: description.trim(),
           openingHours: openingHours.trim(),
           address: cardAddress.trim(),
           contactNumber: cardContact.trim(),
+          whatsappNumber: whatsappNumber.trim(),
+          websiteUrl: websiteUrl.trim(),
+          deliveryFee: parsedDeliveryFee,
           isPublished: nextPublish,
+          isTemporarilyUnavailable: nextUnavailable,
           publicSlug: storeSlug,
           allowPickup,
           allowDelivery,
@@ -273,6 +439,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
       if (!json.snapshot) throw new Error('Failed to save business card.');
       onSnapshotUpdate(json.snapshot);
       setIsPublished(nextPublish);
+      setIsTemporarilyUnavailable(nextUnavailable);
       setStatusMsg('Digital Business Card & Storefront updated.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed.');
@@ -598,6 +765,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
           location: profLoc.trim(),
           address: profAddr.trim(),
           phone: profPhone.trim(),
+          whatsappNumber: profWhatsapp.trim(),
           gstRegistered: profGstReg,
           gstin: profGstin.trim(),
           preferredLanguage: language,
@@ -621,6 +789,33 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
           ? 'bg-gradient-to-br from-orange-500 via-amber-400 to-yellow-300 text-[#291D14] border-amber-300'
           : 'bg-gradient-to-br from-[#FDE7B2] via-[#FDD399] to-[#FBB876] text-[#291D14] border-amber-400/90';
 
+    const cardDraftRecord: BusinessCardRecord = {
+      ...snapshot.businessCard,
+      templateId,
+      shopkeeperName: shopkeeperName.trim(),
+      logoUrl: logoUrl.trim(),
+      tagline: tagline.trim(),
+      description: description.trim(),
+      openingHours: openingHours.trim(),
+      address: cardAddress.trim(),
+      contactNumber: cardContact.trim(),
+      whatsappNumber: whatsappNumber.trim(),
+      websiteUrl: websiteUrl.trim(),
+      deliveryFee: Math.max(0, Number(deliveryFee) || 0),
+      isPublished,
+      isTemporarilyUnavailable,
+      allowPickup,
+      allowDelivery,
+    };
+
+    const whatsappShareHref = publicStoreUrl
+      ? `https://wa.me/?text=${encodeURIComponent(
+          `${snapshot.business.name}${tagline ? ` — ${tagline}` : ''}\nOrder online directly from our Mini Store: ${publicStoreUrl}`
+        )}`
+      : '#';
+
+    const shopInitial = (snapshot.business.name || 'S').trim().charAt(0).toUpperCase();
+
     return (
       <div className="space-y-6">
         {error && <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>}
@@ -628,21 +823,31 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
           <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <form onSubmit={(e) => handleSaveCard(e)} className="lg:col-span-7 vv-surface-3d rounded-2xl p-6 space-y-4">
-            <div className="flex items-center justify-between border-b border-amber-200/60 pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-3">
               <div className="flex items-center gap-2">
                 <QrCode className="w-5 h-5 text-orange-600" />
                 <h2 className="text-lg font-bold text-stone-900">{t.nav.business_card}</h2>
               </div>
-              <label className="inline-flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={isPublished}
-                  onChange={(e) => setIsPublished(e.target.checked)}
-                />
-                <span>Published Publicly</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-4 text-xs font-semibold text-stone-800">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isPublished}
+                    onChange={(e) => setIsPublished(e.target.checked)}
+                  />
+                  <span>Published Publicly</span>
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-amber-900">
+                  <input
+                    type="checkbox"
+                    checked={isTemporarilyUnavailable}
+                    onChange={(e) => setIsTemporarilyUnavailable(e.target.checked)}
+                  />
+                  <span>Temporarily Unavailable</span>
+                </label>
+              </div>
             </div>
 
             <div className="p-3.5 bg-amber-50/80 border border-amber-200 rounded-xl space-y-2">
@@ -662,14 +867,75 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                   type="button"
                   disabled={busy}
                   onClick={handleAiDraftCard}
-                  className="px-3.5 py-2 text-xs font-semibold text-white vv-amber-glow rounded-lg shrink-0"
+                  className="px-3.5 py-2 text-xs font-semibold text-white vv-amber-glow rounded-lg whitespace-nowrap shrink-0"
                 >
                   Generate
                 </button>
               </div>
             </div>
 
+            {/* Shop Logo Uploader */}
+            <div className="p-3.5 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-3 min-w-0">
+                {logoUrl ? (
+                  <img
+                    src={logoUrl}
+                    alt={`${snapshot.business.name} logo`}
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 rounded-xl object-cover border border-amber-300 shrink-0"
+                  />
+                ) : (
+                  <div className="w-12 h-12 rounded-xl bg-amber-100 border border-amber-300 text-orange-800 font-bold text-lg flex items-center justify-center shrink-0">
+                    {shopInitial}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="font-semibold text-[#291D14]">Shop Logo</div>
+                  <div className="text-[11px] text-[#6E4E37]">
+                    JPEG, PNG or WebP up to 2 MB · Shown on Digital Card &amp; Mini Store
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] bg-amber-100 hover:bg-amber-200 text-amber-950 font-semibold rounded-xl cursor-pointer whitespace-nowrap shrink-0">
+                  {logoUploading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ImagePlus className="w-3.5 h-3.5" />
+                  )}
+                  <span>{logoUploading ? 'Uploading...' : logoUrl ? 'Replace Logo' : 'Upload Logo'}</span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handleLogoUpload}
+                    disabled={logoUploading}
+                    className="hidden"
+                  />
+                </label>
+                {logoUrl && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveLogo()}
+                    className="p-2 text-stone-500 hover:text-red-600 rounded-xl border border-amber-200"
+                    title="Remove logo"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-medium text-[#5C4328] mb-1">Shopkeeper Name</label>
+                <input
+                  type="text"
+                  value={shopkeeperName}
+                  onChange={(e) => setShopkeeperName(e.target.value)}
+                  placeholder="Rajesh Sharma"
+                  className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+                />
+              </div>
               <div>
                 <label className="block font-medium text-[#5C4328] mb-1">Template Style</label>
                 <select
@@ -688,7 +954,20 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                   type="text"
                   value={openingHours}
                   onChange={(e) => setOpeningHours(e.target.value)}
+                  placeholder="8:00 AM - 9:30 PM"
                   className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[#5C4328] mb-1">Delivery Fee (₹)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={deliveryFee}
+                  onChange={(e) => setDeliveryFee(e.target.value)}
+                  placeholder="0 for free delivery"
+                  className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl font-mono tabular-nums"
                 />
               </div>
               <div className="sm:col-span-2">
@@ -702,20 +981,32 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-medium text-[#5C4328] mb-1">Description</label>
+                <label className="block font-medium text-[#5C4328] mb-1">Business Description</label>
                 <textarea
                   rows={2}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Quality groceries, staples, and same-day neighborhood delivery."
                   className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
                 />
               </div>
               <div>
-                <label className="block font-medium text-[#5C4328] mb-1">Contact Phone</label>
+                <label className="block font-medium text-[#5C4328] mb-1">Contact Number</label>
                 <input
-                  type="text"
+                  type="tel"
                   value={cardContact}
                   onChange={(e) => setCardContact(e.target.value)}
+                  placeholder="9823000000"
+                  className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[#5C4328] mb-1">WhatsApp Number</label>
+                <input
+                  type="tel"
+                  value={whatsappNumber}
+                  onChange={(e) => setWhatsappNumber(e.target.value)}
+                  placeholder="9823000000"
                   className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
                 />
               </div>
@@ -725,6 +1016,19 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                   type="text"
                   value={cardAddress}
                   onChange={(e) => setCardAddress(e.target.value)}
+                  placeholder="Shop 14, Laxmi Market Road, Pune"
+                  className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[#5C4328] mb-1">
+                  Business Location / Maps Link (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={websiteUrl}
+                  onChange={(e) => setWebsiteUrl(e.target.value)}
+                  placeholder="https://maps.google.com/?q=..."
                   className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
                 />
               </div>
@@ -752,7 +1056,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <button
                 type="submit"
                 disabled={busy}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap shrink-0"
               >
                 {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 <span>Save &amp; Update Card</span>
@@ -760,37 +1064,81 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
             </div>
           </form>
 
-          {/* Live 3D Card + Scannable QR Preview */}
+          {/* Live Business Card + Scannable QR Preview */}
           <div className="lg:col-span-5 space-y-4">
             <div
               id="vv-card-print"
               className={`rounded-3xl p-6 border shadow-xl space-y-5 ${cardBg}`}
             >
-              <div className="space-y-1">
-                <div className="text-xs font-semibold uppercase tracking-wider opacity-80">
-                  {snapshot.business.businessType}
+              <div className="flex items-start gap-3.5">
+                {logoUrl ? (
+                  <img
+                    src={logoUrl}
+                    alt={`${snapshot.business.name} logo`}
+                    referrerPolicy="no-referrer"
+                    className="w-14 h-14 rounded-2xl object-cover border border-current/25 shrink-0 bg-white/80"
+                  />
+                ) : (
+                  <div className="w-14 h-14 rounded-2xl border border-current/25 bg-white/25 flex items-center justify-center font-bold text-xl shrink-0">
+                    {shopInitial}
+                  </div>
+                )}
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider opacity-80">
+                    {snapshot.business.businessType}
+                  </div>
+                  <div className="text-xl font-bold leading-snug">{snapshot.business.name}</div>
+                  {shopkeeperName && (
+                    <div className="text-xs font-medium opacity-85">Shopkeeper: {shopkeeperName}</div>
+                  )}
                 </div>
-                <div className="text-2xl font-bold">{snapshot.business.name}</div>
-                {tagline && <div className="text-sm font-medium opacity-90">{tagline}</div>}
-                {description && <div className="text-xs opacity-80 pt-1 leading-relaxed">{description}</div>}
               </div>
 
-              <div className="flex items-center justify-between gap-4 pt-3 border-t border-current/15">
-                <div className="space-y-1 text-xs opacity-90">
-                  <div>{openingHours}</div>
-                  <div>{cardContact || snapshot.business.phone || 'Contact on visit'}</div>
-                  <div>{cardAddress || snapshot.business.location}</div>
+              {(tagline || description) && (
+                <div className="space-y-1">
+                  {tagline && <div className="text-sm font-semibold opacity-95">{tagline}</div>}
+                  {description && <div className="text-xs opacity-85 leading-relaxed">{description}</div>}
+                </div>
+              )}
+
+              <div className="flex items-end justify-between gap-4 pt-3 border-t border-current/15">
+                <div className="space-y-1.5 text-xs opacity-90 min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{openingHours}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Phone className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {cardContact || snapshot.business.phone || 'Contact on visit'}
+                      {whatsappNumber ? ` · WA: ${whatsappNumber}` : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span className="line-clamp-2">{cardAddress || snapshot.business.location}</span>
+                  </div>
                 </div>
                 {qrUrl && (
-                  <div className="bg-[#FFFDF5] p-2 rounded-xl shrink-0 shadow-sm">
+                  <div className="bg-[#FFFDF5] p-2 rounded-xl shrink-0 shadow-sm text-center">
                     <img src={qrUrl} alt="Business Card QR Code" className="w-24 h-24" />
+                    <div className="text-[10px] font-semibold text-[#4A321F] mt-1">Scan to Order</div>
                   </div>
                 )}
               </div>
             </div>
 
             <div className="no-print vv-surface-3d rounded-2xl p-4 space-y-3 text-xs">
-              <div className="font-semibold text-[#291D14]">Share, Print &amp; Export Card</div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[#291D14]">Share, Print &amp; Export Card</span>
+                <span className="text-[11px] text-[#6E4E37]">
+                  {isPublished
+                    ? isTemporarilyUnavailable
+                      ? 'Store Paused'
+                      : 'Store Live'
+                    : 'Draft'}
+                </span>
+              </div>
               <div className="font-mono text-[11px] vv-surface-butter px-3 py-2 rounded-lg truncate text-[#4A2511]">
                 {publicStoreUrl}
               </div>
@@ -802,48 +1150,72 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     setCopiedLink(true);
                     setTimeout(() => setCopiedLink(false), 2000);
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-amber-100 text-amber-950 font-semibold rounded-xl"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-amber-100 text-amber-950 font-semibold rounded-xl whitespace-nowrap shrink-0"
                 >
                   {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedLink ? 'Copied' : 'Copy Link'}</span>
+                  <span>{copiedLink ? 'Copied' : 'Copy Store Link'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => printTargetOnly('vv-card-print')}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70"
+                  onClick={() => void handleShareCard()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
                 >
-                  <Printer className="w-3.5 h-3.5 text-orange-600" />
-                  <span>Print Card</span>
+                  <Share2 className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Share</span>
+                </button>
+                <a
+                  href={whatsappShareHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
+                >
+                  <Send className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>WhatsApp</span>
+                </a>
+                <button
+                  type="button"
+                  disabled={!qrUrl}
+                  onClick={handleDownloadQrPng}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <QrCode className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Download QR PNG</span>
                 </button>
                 <button
                   type="button"
                   onClick={() =>
-                    void downloadBusinessCardPdf(
-                      snapshot.business,
-                      {
-                        ...snapshot.businessCard,
-                        templateId,
-                        tagline: tagline.trim(),
-                        description: description.trim(),
-                        openingHours: openingHours.trim(),
-                        address: cardAddress.trim(),
-                        contactNumber: cardContact.trim(),
-                      },
-                      qrUrl
-                    )
+                    void downloadBusinessCardPng(snapshot.business, cardDraftRecord, qrUrl)
                   }
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Download Card PNG</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void downloadBusinessCardPdf(snapshot.business, cardDraftRecord, qrUrl)
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5 text-orange-600" />
                   <span>Save PDF</span>
                 </button>
                 <button
                   type="button"
+                  onClick={() => printTargetOnly('vv-card-print')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-3.5 h-3.5 text-orange-600" />
+                  <span>Print Card</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => onOpenPublicStore(storeSlug)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] vv-amber-glow text-white font-semibold rounded-xl"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] vv-amber-glow text-white font-semibold rounded-xl whitespace-nowrap shrink-0"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Open Live Storefront</span>
+                  <span>Preview Mini Store</span>
                 </button>
               </div>
             </div>
@@ -856,62 +1228,139 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   if (mode === 'storefront') {
     const activeItems = snapshot.products.filter((p) => p.isActive && p.showInStorefront !== false);
     const inStockCount = activeItems.filter((p) => p.availableStock > 0).length;
+    const orderableCount = activeItems.filter(
+      (p) => p.availableStock > 0 && p.availableForOrdering !== false
+    ).length;
     return (
       <div className="space-y-6">
-        <div className="vv-surface-3d rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-2">
-            <ShoppingBag className="w-5 h-5 text-orange-600" />
-            <div>
-              <h2 className="text-lg font-bold text-stone-900">{t.nav.storefront}</h2>
-              <p className="text-xs text-stone-500">
-                Status: {snapshot.businessCard.isPublished ? 'Published Publicly' : 'Draft (Hidden)'} · Slug: {storeSlug} ·{' '}
-                {inStockCount} in stock
-              </p>
+        {error && <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>}
+        {statusMsg && (
+          <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+        )}
+
+        <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <ShoppingBag className="w-5 h-5 text-orange-600 shrink-0" />
+              <div>
+                <h2 className="text-lg font-bold text-stone-900">{t.nav.storefront}</h2>
+                <p className="text-xs text-stone-600 tabular-nums">
+                  {snapshot.businessCard.isPublished
+                    ? snapshot.businessCard.isTemporarilyUnavailable
+                      ? 'Temporarily Unavailable'
+                      : 'Live Publicly'
+                    : 'Draft (Hidden)'}{' '}
+                  · Slug: {storeSlug} · {inStockCount} in stock · {orderableCount} orderable online · Delivery Fee: ₹
+                  {Number(snapshot.businessCard.deliveryFee || 0).toLocaleString('en-IN')}
+                </p>
+              </div>
             </div>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {!snapshot.businessCard.isPublished && (
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => handleSaveCard(undefined, true)}
-                className="px-4 py-2 min-h-[40px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl"
+                onClick={() =>
+                  void handleSaveCard(undefined, {
+                    isPublished: !snapshot.businessCard.isPublished,
+                  })
+                }
+                className="px-4 py-2 min-h-[40px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl whitespace-nowrap shrink-0"
               >
-                Publish Storefront Now
+                {snapshot.businessCard.isPublished ? 'Unpublish Storefront' : 'Publish Storefront'}
               </button>
-            )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void handleSaveCard(undefined, {
+                    isTemporarilyUnavailable: !snapshot.businessCard.isTemporarilyUnavailable,
+                  })
+                }
+                className="px-4 py-2 min-h-[40px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300 text-[#291D14] rounded-xl whitespace-nowrap shrink-0"
+              >
+                {snapshot.businessCard.isTemporarilyUnavailable ? 'Resume Orders' : 'Pause Store Temporarily'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenPublicStore(storeSlug)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap shrink-0"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Preview Customer Storefront</span>
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-amber-200/60 text-xs">
+            <span className="font-mono text-[11px] vv-surface-butter px-3 py-1.5 rounded-lg truncate max-w-full text-[#4A2511]">
+              {publicStoreUrl}
+            </span>
             <button
               type="button"
-              onClick={() => onOpenPublicStore(storeSlug)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              onClick={async () => {
+                await navigator.clipboard.writeText(publicStoreUrl).catch(() => {});
+                setCopiedLink(true);
+                setTimeout(() => setCopiedLink(false), 2000);
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-100 text-amber-950 font-semibold rounded-lg whitespace-nowrap shrink-0"
             >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>Preview Customer Storefront</span>
+              {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copiedLink ? 'Copied' : 'Copy URL'}</span>
             </button>
           </div>
         </div>
 
         <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
-          <h3 className="text-base font-bold text-stone-900">
-            Catalogue Items Listed for Storefront ({activeItems.length})
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-bold text-stone-900">
+              Synchronized Product Catalogue ({activeItems.length})
+            </h3>
+            <span className="text-xs text-[#6E4E37]">
+              Synced automatically from Inventory Management
+            </span>
+          </div>
           {activeItems.length === 0 ? (
             <p className="text-sm text-stone-500 py-6">{t.empty.noProducts}</p>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               {activeItems.map((p) => (
-                <div key={p.id} className="p-4 bg-[#FFFDF5] border border-amber-300/75 rounded-xl flex justify-between items-center gap-3">
-                  <div className="min-w-0">
-                    <div className="font-semibold text-sm text-[#291D14] truncate">{p.name}</div>
-                    <div className="text-xs text-[#6E4E37]">
-                      {p.category} ·{' '}
-                      {p.availableStock > 0
-                        ? `In Stock (${p.availableStock} ${p.unit})`
-                        : 'Out of Stock (Hidden from customers)'}
+                <div
+                  key={p.id}
+                  className="p-4 bg-[#FFFDF5] border border-amber-300/75 rounded-xl flex justify-between items-center gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    {p.imageUrl ? (
+                      <img
+                        src={p.imageUrl}
+                        alt={p.name}
+                        referrerPolicy="no-referrer"
+                        className="w-11 h-11 rounded-lg object-cover border border-amber-200 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center text-orange-600 shrink-0">
+                        <Store className="w-4 h-4" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm text-[#291D14] truncate">{p.name}</div>
+                      <div className="text-xs text-[#6E4E37]">
+                        {p.category} ·{' '}
+                        {p.availableStock <= 0
+                          ? 'Out of stock'
+                          : p.availableForOrdering === false
+                            ? `${p.availableStock} ${p.unit} · Store display only`
+                            : `${p.availableStock} ${p.unit} available`}
+                      </div>
                     </div>
                   </div>
                   <div className="text-right font-mono font-bold text-orange-700 text-sm tabular-nums shrink-0">
-                    ₹{p.sellingPrice}/{p.unit}
+                    {p.originalPrice && p.originalPrice > p.sellingPrice && (
+                      <div className="text-[11px] font-normal text-stone-400 line-through">
+                        ₹{p.originalPrice}
+                      </div>
+                    )}
+                    <div>
+                      ₹{p.sellingPrice}/{p.unit}
+                    </div>
                   </div>
                 </div>
               ))}
@@ -1751,6 +2200,16 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 type="text"
                 value={profPhone}
                 onChange={(e) => setProfPhone(e.target.value)}
+                className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-[#5C4328] mb-1">WhatsApp Number</label>
+              <input
+                type="text"
+                value={profWhatsapp}
+                onChange={(e) => setProfWhatsapp(e.target.value)}
+                placeholder="9823000000"
                 className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
               />
             </div>

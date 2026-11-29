@@ -11,8 +11,6 @@ export interface BusinessProfile {
   location: string;
   phone: string;
   whatsappNumber?: string;
-  locationUrl?: string;
-  deliveryCharge?: number;
   address: string;
   preferredLanguage: LanguageCode;
   currency: string;
@@ -198,14 +196,14 @@ export interface BusinessCardRecord {
   openingHours: string;
   address: string;
   contactNumber: string;
-  logoUrl?: string;
   whatsappNumber?: string;
-  locationUrl?: string;
-  deliveryCharge?: number;
-  isTemporarilyUnavailable?: boolean;
+  shopkeeperName?: string;
+  logoUrl?: string;
   websiteUrl: string;
   categories: string[];
   isPublished: boolean;
+  isTemporarilyUnavailable?: boolean;
+  deliveryFee?: number;
   publicSlug: string;
   allowPickup?: boolean;
   allowDelivery?: boolean;
@@ -243,7 +241,8 @@ export type StorefrontOrderStatus =
 export interface StorefrontOrderStatusHistoryEntry {
   status: StorefrontOrderStatus;
   note?: string;
-  createdAt: string;
+  changedAt: string;
+  actor?: string;
 }
 
 export interface StorefrontOrderItemRecord {
@@ -251,7 +250,7 @@ export interface StorefrontOrderItemRecord {
   orderId: string;
   productId?: string | null;
   productName: string;
-  productImage?: string;
+  imageUrl?: string;
   quantity: number;
   unit: string;
   unitPrice: number;
@@ -262,36 +261,25 @@ export interface StorefrontOrderRecord {
   id: string;
   businessId: string;
   orderCode: string;
-  trackingToken?: string;
   customerName: string;
   customerPhone: string;
   customerEmail?: string;
   customerAddress?: string;
   landmark?: string;
   fulfillmentType: 'pickup' | 'delivery';
-  paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery' | 'upi';
-  paymentStatus?: 'unpaid' | 'paid' | 'refunded';
+  paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
+  paymentStatus?: 'unpaid' | 'pending' | 'paid' | 'refunded';
   notes?: string;
   status: StorefrontOrderStatus;
   subtotalAmount?: number;
-  deliveryCharge?: number;
+  deliveryFee?: number;
   totalAmount: number;
   saleId?: string | null;
+  trackingToken?: string;
   statusHistory?: StorefrontOrderStatusHistoryEntry[];
   items: StorefrontOrderItemRecord[];
   createdAt: string;
   updatedAt: string;
-}
-
-export interface StorefrontNotificationRecord {
-  id: string;
-  businessId: string;
-  orderId?: string | null;
-  type: 'new_order' | 'order_update' | 'low_stock' | 'general';
-  title: string;
-  message: string;
-  isRead: boolean;
-  createdAt: string;
 }
 
 export interface BulkProductImportRow {
@@ -303,14 +291,10 @@ export interface BulkProductImportRow {
   unit?: string;
   purchasePrice?: number;
   sellingPrice?: number;
-  originalPrice?: number;
   quantity: number;
   minStockLevel?: number;
   description?: string;
-  imageUrl?: string;
-  additionalImages?: string[];
   showInStorefront?: boolean;
-  availableForOrdering?: boolean;
 }
 
 export interface BulkImportResult {
@@ -487,7 +471,6 @@ export interface BusinessWorkspaceSnapshot {
   reminders: BusinessReminderRecord[];
   businessCard: BusinessCardRecord;
   orders?: StorefrontOrderRecord[];
-  notifications?: StorefrontNotificationRecord[];
   conversations?: AiConversationRecord[];
   feedbackRequests: FeedbackRequestRecord[];
   issueReports: IssueReportRecord[];
@@ -565,13 +548,12 @@ export interface PublicStorefrontPayload {
     location: string;
     phone: string;
     whatsappNumber?: string;
-    locationUrl?: string;
-    deliveryCharge?: number;
     address: string;
     logoUrl?: string;
     slug: string;
   };
   card: BusinessCardRecord;
+  onlinePaymentConfigured?: boolean;
   products: {
     id: string;
     name: string;
@@ -589,6 +571,19 @@ export interface PublicStorefrontPayload {
   }[];
 }
 
+export interface PublicStorefrontUnavailablePayload {
+  unavailable: true;
+  business: {
+    name: string;
+    ownerName?: string;
+    phone: string;
+    whatsappNumber?: string;
+    logoUrl?: string;
+    openingHours?: string;
+    address?: string;
+  };
+}
+
 export interface SystemDiagnostics {
   geminiConfigured: boolean;
   speechConfigured?: boolean;
@@ -596,7 +591,6 @@ export interface SystemDiagnostics {
   supabaseAdminConfigured: boolean;
   supabaseAuthReachable?: boolean;
   googleAuthEnabled?: boolean;
-  emailConfirmationRequired?: boolean;
   supabaseSchemaReady: boolean;
   activeDatabaseBackend?: 'postgres' | 'mongodb';
   databaseReady?: boolean;

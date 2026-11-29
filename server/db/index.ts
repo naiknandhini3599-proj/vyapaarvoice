@@ -42,6 +42,7 @@ const POSTGRES_REPOSITORY: DbRepository = {
   dbRecordPayment: pgDb.dbRecordPayment,
   dbUpsertProduct: pgDb.dbUpsertProduct,
   dbAdjustStock: pgDb.dbAdjustStock,
+  dbSetProductActive: pgDb.dbSetProductActive,
   dbDeleteProduct: pgDb.dbDeleteProduct,
   dbApplyAccountingFix: pgDb.dbApplyAccountingFix,
   dbCreateReminder: pgDb.dbCreateReminder,
@@ -86,6 +87,7 @@ const MONGO_REPOSITORY: DbRepository = {
   dbRecordPayment: mongoDb.dbRecordPayment,
   dbUpsertProduct: mongoDb.dbUpsertProduct,
   dbAdjustStock: mongoDb.dbAdjustStock,
+  dbSetProductActive: mongoDb.dbSetProductActive,
   dbDeleteProduct: mongoDb.dbDeleteProduct,
   dbApplyAccountingFix: mongoDb.dbApplyAccountingFix,
   dbCreateReminder: mongoDb.dbCreateReminder,
@@ -256,6 +258,8 @@ export const dbUpsertProduct: DbRepository['dbUpsertProduct'] = (...args) =>
   getActiveRepository().dbUpsertProduct(...args);
 export const dbAdjustStock: DbRepository['dbAdjustStock'] = (...args) =>
   getActiveRepository().dbAdjustStock(...args);
+export const dbSetProductActive: DbRepository['dbSetProductActive'] = (...args) =>
+  getActiveRepository().dbSetProductActive(...args);
 export const dbDeleteProduct: DbRepository['dbDeleteProduct'] = (...args) =>
   getActiveRepository().dbDeleteProduct(...args);
 export const dbApplyAccountingFix: DbRepository['dbApplyAccountingFix'] = (...args) =>
