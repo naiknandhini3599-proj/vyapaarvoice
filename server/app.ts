@@ -18,9 +18,11 @@ import type {
 import {
   getSystemDiagnostics,
   isViteHmrDisabled,
+  registerSupabaseUserWithoutEmail,
   resolveAuthenticatedUser,
   resolveCanonicalAppUrl,
   WorkspaceServiceError,
+  type DirectRegisterInput,
 } from './supabase.ts';
 import {
   createDemoUndoSnapshot,
@@ -185,6 +187,7 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
 export interface CreateAppOptions {
   db?: Partial<DbRepository>;
   resolveAuth?: typeof resolveAuthenticatedUser;
+  registerUser?: (input: DirectRegisterInput) => Promise<{ id: string; email: string }>;
   getDiagnostics?: () => Promise<SystemDiagnostics>;
   isDbConfigured?: () => boolean;
   mountApi404?: boolean;
@@ -211,6 +214,7 @@ export function createApp(options: CreateAppOptions = {}) {
     ...(options.db || {}),
   };
   const resolveAuthFn = options.resolveAuth ?? resolveAuthenticatedUser;
+  const registerUserFn = options.registerUser ?? ((input: DirectRegisterInput) => registerSupabaseUserWithoutEmail(input));
   const getDiagnosticsFn = options.getDiagnostics ?? (() => getSystemDiagnostics());
   const isDbConfiguredFn = options.isDbConfigured ?? (() => isActiveDatabaseConfigured());
   const rootDir = options.rootDir ?? DEFAULT_ROOT_DIR;
@@ -483,12 +487,72 @@ export function createApp(options: CreateAppOptions = {}) {
       supabaseAnonKey,
       supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
       googleAuthEnabled: diagnostics.googleAuthEnabled,
+      emailConfirmationRequired: diagnostics.emailConfirmationRequired,
       geminiConfigured: diagnostics.geminiConfigured,
       adminSupportConfigured: Boolean(diagnostics.adminSupportConfigured),
       activeDatabaseBackend: diagnostics.activeDatabaseBackend,
       vapidPublicKey: getVapidPublicKey(),
       pushStatus: pushDiag.status,
     });
+  });
+
+  // Direct account registration via Supabase Admin Auth API (no confirmation emails or SMTP rate limits)
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const ownerName = typeof body.ownerName === 'string' ? body.ownerName.trim() : '';
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      const mobileNumber = typeof body.mobileNumber === 'string' ? body.mobileNumber.trim() : '';
+      const businessName = typeof body.businessName === 'string' ? body.businessName.trim() : '';
+      const businessType = typeof body.businessType === 'string' ? body.businessType.trim() : '';
+      const businessLocation = typeof body.businessLocation === 'string' ? body.businessLocation.trim() : '';
+      const preferredLanguageRaw = typeof body.preferredLanguage === 'string' ? body.preferredLanguage.trim() : 'en';
+      const preferredLanguage: LanguageCode = VALID_LANGS.includes(preferredLanguageRaw as LanguageCode)
+        ? (preferredLanguageRaw as LanguageCode)
+        : 'en';
+
+      if (ownerName.length < 2 || ownerName.length > 120) {
+        res.status(400).json({ code: 'INVALID_NAME', error: 'Please enter your full name.' });
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+        res.status(400).json({ code: 'INVALID_EMAIL', error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 128) {
+        res.status(400).json({
+          code: 'WEAK_PASSWORD',
+          error: 'Password must be between 6 and 128 characters long.',
+        });
+        return;
+      }
+      if (mobileNumber && mobileNumber.replace(/\D/g, '').length < 10) {
+        res.status(400).json({ code: 'INVALID_MOBILE', error: 'Please enter a valid 10-digit mobile number.' });
+        return;
+      }
+
+      const created = await registerUserFn({
+        email,
+        password,
+        fullName: ownerName,
+        mobileNumber,
+        businessName,
+        businessType,
+        businessLocation,
+        preferredLanguage,
+      });
+
+      res.status(201).json({
+        success: true,
+        user: {
+          id: created.id,
+          email: created.email,
+        },
+      });
+    } catch (err) {
+      sendRouteError(res, err, 400, 'Unable to create account.');
+    }
   });
 
   app.get('/api/setup/schema-sql', (_req, res) => {

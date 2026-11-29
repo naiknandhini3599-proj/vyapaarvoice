@@ -187,6 +187,102 @@ export async function resolveAuthenticatedUser(req: Request): Promise<ResolvedAu
   return { user: supabaseUser, provider: 'supabase' };
 }
 
+export interface DirectRegisterInput {
+  email: string;
+  password: string;
+  fullName: string;
+  mobileNumber?: string;
+  businessName?: string;
+  businessType?: string;
+  businessLocation?: string;
+  preferredLanguage?: string;
+}
+
+export async function registerSupabaseUserWithoutEmail(
+  input: DirectRegisterInput,
+  adminOverride?: SupabaseClient | null
+): Promise<{ id: string; email: string }> {
+  const admin = adminOverride !== undefined ? adminOverride : getSupabaseAdminClient();
+  if (!admin) {
+    throw new WorkspaceServiceError(
+      503,
+      'AUTH_ADMIN_NOT_CONFIGURED',
+      'Server-side registration requires SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+
+  const metadata: Record<string, string> = {
+    full_name: input.fullName,
+    preferred_language: input.preferredLanguage || 'en',
+  };
+  if (input.mobileNumber) metadata.mobile_number = input.mobileNumber;
+  if (input.businessName) {
+    metadata.business_name = input.businessName;
+    metadata.business_type = input.businessType || 'Kirana & General Store';
+  }
+  if (input.businessLocation) metadata.business_location = input.businessLocation;
+
+  try {
+    const { data, error } = await admin.auth.admin.createUser({
+      email: input.email,
+      password: input.password,
+      email_confirm: true,
+      user_metadata: metadata,
+    });
+
+    if (error) {
+      if (isRetryableAuthFetchError(error)) {
+        throw new WorkspaceServiceError(
+          503,
+          'AUTH_UPSTREAM_UNAVAILABLE',
+          'Unable to reach Supabase authentication service right now. Please try again in a moment.'
+        );
+      }
+      const code = ((error as { code?: string }).code || '').toLowerCase();
+      const msg = (error.message || '').toLowerCase();
+      if (
+        code === 'email_exists' ||
+        code === 'user_already_exists' ||
+        msg.includes('already been registered') ||
+        msg.includes('already registered') ||
+        msg.includes('already exists')
+      ) {
+        throw new WorkspaceServiceError(
+          409,
+          'ACCOUNT_ALREADY_EXISTS',
+          'An account with this email already exists. Please sign in or reset your password.'
+        );
+      }
+      if (code === 'weak_password' || msg.includes('password should be at least')) {
+        throw new WorkspaceServiceError(400, 'WEAK_PASSWORD', 'Password must be at least 6 characters long.');
+      }
+      if (msg.includes('invalid email') || msg.includes('unable to validate email')) {
+        throw new WorkspaceServiceError(400, 'INVALID_EMAIL', 'Please enter a valid email address.');
+      }
+      throw new WorkspaceServiceError(400, 'REGISTRATION_FAILED', error.message || 'Unable to create account.');
+    }
+
+    if (!data.user?.id) {
+      throw new WorkspaceServiceError(500, 'REGISTRATION_FAILED', 'Account creation did not return a user record.');
+    }
+
+    return {
+      id: data.user.id,
+      email: data.user.email || input.email,
+    };
+  } catch (err) {
+    if (err instanceof WorkspaceServiceError) throw err;
+    if (isRetryableAuthFetchError(err)) {
+      throw new WorkspaceServiceError(
+        503,
+        'AUTH_UPSTREAM_UNAVAILABLE',
+        'Unable to reach Supabase authentication service right now. Please try again in a moment.'
+      );
+    }
+    throw err;
+  }
+}
+
 const REQUIRED_TABLES = [
   'profiles',
   'businesses',
@@ -241,7 +337,7 @@ export async function checkSupabaseSchemaReady(): Promise<{
 async function checkSupabaseAuthStatus(
   url: string,
   anonKey: string
-): Promise<{ reachable: boolean; googleEnabled?: boolean }> {
+): Promise<{ reachable: boolean; googleEnabled?: boolean; emailConfirmationRequired?: boolean }> {
   if (!url || !anonKey) return { reachable: false };
   try {
     const res = await fetch(`${url}/auth/v1/settings`, {
@@ -249,9 +345,14 @@ async function checkSupabaseAuthStatus(
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return { reachable: false };
-    const data = (await res.json().catch(() => null)) as { external?: { google?: boolean } } | null;
+    const data = (await res.json().catch(() => null)) as {
+      external?: { google?: boolean };
+      mailer_autoconfirm?: boolean;
+    } | null;
     const googleEnabled = typeof data?.external?.google === 'boolean' ? data.external.google : undefined;
-    return { reachable: true, googleEnabled };
+    const emailConfirmationRequired =
+      typeof data?.mailer_autoconfirm === 'boolean' ? !data.mailer_autoconfirm : undefined;
+    return { reachable: true, googleEnabled, emailConfirmationRequired };
   } catch {
     return { reachable: false };
   }
@@ -261,7 +362,10 @@ export interface DiagnosticsOverrides {
   dbBackendRaw?: string;
   checkPostgresSchema?: () => Promise<{ ready: boolean; missingTables: string[]; error?: string }>;
   checkMongo?: () => Promise<MongoHealthStatus>;
-  checkSupabaseAuth?: (url: string, anonKey: string) => Promise<{ reachable: boolean; googleEnabled?: boolean }>;
+  checkSupabaseAuth?: (
+    url: string,
+    anonKey: string
+  ) => Promise<{ reachable: boolean; googleEnabled?: boolean; emailConfirmationRequired?: boolean }>;
 }
 
 export async function getSystemDiagnostics(overrides?: DiagnosticsOverrides): Promise<SystemDiagnostics> {
@@ -320,6 +424,7 @@ export async function getSystemDiagnostics(overrides?: DiagnosticsOverrides): Pr
     supabaseAdminConfigured: Boolean(url && serviceRoleKey),
     supabaseAuthReachable: authStatus.reachable,
     googleAuthEnabled: authStatus.googleEnabled,
+    emailConfirmationRequired: authStatus.emailConfirmationRequired,
     supabaseSchemaReady: dbReady,
     activeDatabaseBackend: backendState.backend,
     databaseReady: dbReady,

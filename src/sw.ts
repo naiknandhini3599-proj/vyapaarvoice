@@ -28,7 +28,7 @@ interface SwGlobalScope {
 declare const self: SwGlobalScope;
 const sw = self;
 
-const SW_CACHE_VERSION = 'v3';
+const SW_CACHE_VERSION = 'v4';
 const PAGES_CACHE = `vv-pages-${SW_CACHE_VERSION}`;
 const FONTS_CACHE = `vv-google-fonts-${SW_CACHE_VERSION}`;
 const IMAGES_CACHE = `vv-images-${SW_CACHE_VERSION}`;

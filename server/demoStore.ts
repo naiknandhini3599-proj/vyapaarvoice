@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -23,12 +24,14 @@ import type {
   SaleRecord,
   SalesReturnRecord,
   StockMovementRecord,
+  StorefrontNotificationRecord,
   StorefrontOrderItemRecord,
   StorefrontOrderRecord,
   StorefrontOrderStatus,
   SupportTicketItem,
   AuditLogRecord,
 } from '../shared/types.ts';
+import { canTransitionOrderStatus, ORDER_STATUS_LABELS } from '../shared/orders.ts';
 import {
   calculateLineTotal,
   calculateOutstandingCredit,
@@ -74,6 +77,7 @@ interface DemoRawState {
   reminders: BusinessReminderRecord[];
   businessCard: BusinessCardRecord;
   orders?: StorefrontOrderRecord[];
+  notifications?: StorefrontNotificationRecord[];
   conversations?: AiConversationRecord[];
   feedbackRequests: FeedbackRequestRecord[];
   issueReports: IssueReportRecord[];
@@ -90,6 +94,9 @@ const demoState: DemoRawState = {
     location: 'Pune, Maharashtra',
     address: 'Shop 14, Laxmi Market Road, Kothrud, Pune 411038',
     phone: '9823000000',
+    whatsappNumber: '9823000000',
+    locationUrl: '',
+    deliveryCharge: 0,
     preferredLanguage: 'en',
     currency: 'INR',
     gstRegistered: true,
@@ -655,6 +662,11 @@ const demoState: DemoRawState = {
     openingHours: '7:30 AM – 10:00 PM (Open All Days)',
     address: 'Shop 14, Laxmi Market Road, Kothrud, Pune 411038',
     contactNumber: '+91 98230 00000',
+    logoUrl: '',
+    whatsappNumber: '9823000000',
+    locationUrl: '',
+    deliveryCharge: 0,
+    isTemporarilyUnavailable: false,
     websiteUrl: '',
     categories: ['Grains & Staples', 'Oils & Ghee', 'Dairy & Beverages', 'Home Delivery'],
     isPublished: true,
@@ -663,6 +675,7 @@ const demoState: DemoRawState = {
     allowDelivery: true,
   },
   orders: [],
+  notifications: [],
   conversations: [],
   feedbackRequests: [],
   issueReports: [],
@@ -710,6 +723,7 @@ function hydrateDemoStateFromDisk() {
     if (Array.isArray(parsed.reminders)) demoState.reminders = parsed.reminders;
     if (parsed.businessCard) demoState.businessCard = parsed.businessCard;
     if (Array.isArray(parsed.orders)) demoState.orders = parsed.orders;
+    if (Array.isArray(parsed.notifications)) demoState.notifications = parsed.notifications;
     if (Array.isArray(parsed.conversations)) demoState.conversations = parsed.conversations;
     if (Array.isArray(parsed.feedbackRequests)) demoState.feedbackRequests = parsed.feedbackRequests;
     if (Array.isArray(parsed.issueReports)) demoState.issueReports = parsed.issueReports;
@@ -759,6 +773,7 @@ export function restoreDemoUndoSnapshot(token: string): boolean {
   demoState.reminders = snap.reminders;
   demoState.businessCard = snap.businessCard;
   demoState.orders = snap.orders || [];
+  demoState.notifications = snap.notifications || [];
   demoState.conversations = snap.conversations || [];
   demoState.feedbackRequests = snap.feedbackRequests;
   demoState.issueReports = snap.issueReports;
@@ -845,6 +860,7 @@ function buildSnapshotFromRaw(mode: 'supabase' | 'demo', raw: DemoRawState): Bus
     reminders: raw.reminders,
     businessCard: raw.businessCard,
     orders: raw.orders || [],
+    notifications: raw.notifications || [],
     conversations: raw.conversations || [],
     feedbackRequests: raw.feedbackRequests,
     issueReports: raw.issueReports,
@@ -876,6 +892,13 @@ export function getDemoWorkspaceSnapshot(): BusinessWorkspaceSnapshot {
 export function getDemoPublicStorefront(slug: string) {
   if (!demoState.businessCard.isPublished) return null;
   if (demoState.businessCard.publicSlug !== slug && demoState.business.slug !== slug) return null;
+  const logoUrl = demoState.businessCard.logoUrl || demoState.business.logoUrl || '';
+  const whatsappNumber =
+    demoState.businessCard.whatsappNumber || demoState.business.whatsappNumber || demoState.business.phone || '';
+  const locationUrl = demoState.businessCard.locationUrl || demoState.business.locationUrl || '';
+  const deliveryCharge = roundCurrency(
+    demoState.businessCard.deliveryCharge ?? demoState.business.deliveryCharge ?? 0
+  );
   return {
     business: {
       name: demoState.business.name,
@@ -883,12 +906,20 @@ export function getDemoPublicStorefront(slug: string) {
       businessType: demoState.business.businessType,
       location: demoState.business.location,
       phone: demoState.business.phone,
+      whatsappNumber,
+      locationUrl,
+      deliveryCharge,
       address: demoState.business.address,
-      logoUrl: demoState.business.logoUrl || '',
+      logoUrl,
       slug: demoState.business.slug,
     },
     card: {
       ...demoState.businessCard,
+      logoUrl,
+      whatsappNumber,
+      locationUrl,
+      deliveryCharge,
+      isTemporarilyUnavailable: Boolean(demoState.businessCard.isTemporarilyUnavailable),
       allowPickup: demoState.businessCard.allowPickup !== false,
       allowDelivery: demoState.businessCard.allowDelivery !== false,
     },
@@ -900,11 +931,14 @@ export function getDemoPublicStorefront(slug: string) {
         brand: p.brand || '',
         description: p.description || '',
         imageUrl: p.imageUrl || '',
+        additionalImages: Array.isArray(p.additionalImages) ? p.additionalImages : [],
         category: p.category,
         unit: p.unit,
         sellingPrice: p.sellingPrice,
+        originalPrice: p.originalPrice || 0,
         availableStock: p.availableStock,
-        inStock: p.availableStock > 0,
+        availableForOrdering: p.availableForOrdering !== false,
+        inStock: p.availableStock > 0 && p.availableForOrdering !== false,
       })),
   };
 }
@@ -957,10 +991,18 @@ export function demoUpdateBusiness(patch: Partial<BusinessProfile>) {
   if (patch.location !== undefined) demoState.business.location = patch.location.trim();
   if (patch.address !== undefined) demoState.business.address = patch.address.trim();
   if (patch.phone !== undefined) demoState.business.phone = patch.phone.trim();
+  if (patch.whatsappNumber !== undefined) demoState.business.whatsappNumber = patch.whatsappNumber.trim();
+  if (patch.locationUrl !== undefined) demoState.business.locationUrl = patch.locationUrl.trim();
+  if (patch.deliveryCharge !== undefined && Number.isFinite(Number(patch.deliveryCharge))) {
+    demoState.business.deliveryCharge = roundCurrency(Math.max(0, Number(patch.deliveryCharge)));
+  }
   if (patch.preferredLanguage) demoState.business.preferredLanguage = patch.preferredLanguage;
   if (typeof patch.gstRegistered === 'boolean') demoState.business.gstRegistered = patch.gstRegistered;
   if (patch.gstin !== undefined) demoState.business.gstin = patch.gstin.trim();
-  if (patch.logoUrl !== undefined) demoState.business.logoUrl = patch.logoUrl;
+  if (patch.logoUrl !== undefined) {
+    demoState.business.logoUrl = patch.logoUrl;
+    demoState.businessCard.logoUrl = patch.logoUrl;
+  }
   persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
@@ -1646,10 +1688,22 @@ export function demoUpsertProduct(input: {
     if (input.unit?.trim()) existing.unit = input.unit.trim();
     if (input.purchasePrice !== undefined) existing.purchasePrice = roundCurrency(input.purchasePrice);
     if (input.sellingPrice !== undefined) existing.sellingPrice = roundCurrency(input.sellingPrice);
+    if ((input as { originalPrice?: number }).originalPrice !== undefined) {
+      existing.originalPrice = roundCurrency(Math.max(0, Number((input as { originalPrice?: number }).originalPrice)));
+    }
     if (input.minStockLevel !== undefined) existing.minStockLevel = roundQty(input.minStockLevel);
     if (input.description !== undefined) existing.description = input.description.trim();
     if (input.imageUrl !== undefined) existing.imageUrl = input.imageUrl.trim();
+    if (Array.isArray((input as { additionalImages?: string[] }).additionalImages)) {
+      existing.additionalImages = (input as { additionalImages?: string[] }).additionalImages;
+    }
     if (typeof input.showInStorefront === 'boolean') existing.showInStorefront = input.showInStorefront;
+    if (typeof (input as { availableForOrdering?: boolean }).availableForOrdering === 'boolean') {
+      existing.availableForOrdering = (input as { availableForOrdering?: boolean }).availableForOrdering;
+    }
+    if (typeof (input as { isActive?: boolean }).isActive === 'boolean') {
+      existing.isActive = (input as { isActive?: boolean }).isActive;
+    }
     existing.updatedAt = now;
 
     const delta = roundQty(nextStock - prevStock);
@@ -1683,13 +1737,18 @@ export function demoUpsertProduct(input: {
     unit: input.unit?.trim() || 'pcs',
     purchasePrice: roundCurrency(input.purchasePrice ?? 0),
     sellingPrice: roundCurrency(input.sellingPrice ?? 0),
+    originalPrice: roundCurrency(Math.max(0, Number((input as { originalPrice?: number }).originalPrice ?? 0))),
     openingStock: stock,
     availableStock: stock,
     minStockLevel: roundQty(input.minStockLevel ?? 5),
-    isActive: true,
+    isActive: typeof (input as { isActive?: boolean }).isActive === 'boolean' ? Boolean((input as { isActive?: boolean }).isActive) : true,
     description: input.description?.trim() || '',
     imageUrl: input.imageUrl?.trim() || '',
+    additionalImages: Array.isArray((input as { additionalImages?: string[] }).additionalImages)
+      ? (input as { additionalImages?: string[] }).additionalImages
+      : [],
     showInStorefront: input.showInStorefront !== false,
+    availableForOrdering: (input as { availableForOrdering?: boolean }).availableForOrdering !== false,
     updatedAt: now,
   };
   demoState.products.unshift(created);
@@ -1857,6 +1916,19 @@ export function demoUpsertBusinessCard(patch: Partial<BusinessCardRecord>) {
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, '-'),
   };
+  if (patch.logoUrl !== undefined) {
+    demoState.business.logoUrl = patch.logoUrl;
+  }
+  if (patch.whatsappNumber !== undefined) {
+    demoState.business.whatsappNumber = patch.whatsappNumber;
+  }
+  if (patch.locationUrl !== undefined) {
+    demoState.business.locationUrl = patch.locationUrl;
+  }
+  if (patch.deliveryCharge !== undefined && Number.isFinite(Number(patch.deliveryCharge))) {
+    demoState.business.deliveryCharge = roundCurrency(Math.max(0, Number(patch.deliveryCharge)));
+    demoState.businessCard.deliveryCharge = demoState.business.deliveryCharge;
+  }
   persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
@@ -2237,9 +2309,11 @@ export function demoCreatePublicStorefrontOrder(
   input: {
     customerName: string;
     customerPhone: string;
+    customerEmail?: string;
     customerAddress?: string;
+    landmark?: string;
     fulfillmentType: 'pickup' | 'delivery';
-    paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery';
+    paymentMethod: 'cash_on_pickup' | 'pay_at_store' | 'cash_on_delivery' | 'upi';
     notes?: string;
     idempotencyKey?: string;
     items: Array<{ productId: string; quantity: number }>;
@@ -2248,12 +2322,16 @@ export function demoCreatePublicStorefrontOrder(
   if (!demoState.businessCard.isPublished) return null;
   if (demoState.businessCard.publicSlug !== slug && demoState.business.slug !== slug) return null;
   if (!demoState.orders) demoState.orders = [];
+  if (!demoState.notifications) demoState.notifications = [];
 
   if (input.idempotencyKey) {
     const dup = demoState.orders.find((o) => o.notes?.includes(`[idemp:${input.idempotencyKey}]`));
     if (dup) return dup;
   }
 
+  if (demoState.businessCard.isTemporarilyUnavailable) {
+    throw new Error('This store is currently paused and not accepting new orders right now.');
+  }
   if (input.fulfillmentType === 'pickup' && demoState.businessCard.allowPickup === false) {
     throw new Error('Store pickup is currently disabled for this shop.');
   }
@@ -2266,29 +2344,36 @@ export function demoCreatePublicStorefrontOrder(
 
   const orderId = makeId('ord');
   const orderCode = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+  const trackingToken = crypto.randomBytes(16).toString('hex');
   const now = new Date().toISOString();
   const orderItems: StorefrontOrderItemRecord[] = [];
-  let totalAmount = 0;
+  let subtotalAmount = 0;
 
   for (const item of input.items) {
     const qty = roundQty(Number(item.quantity));
     if (!Number.isFinite(qty) || qty <= 0) {
       throw new Error('All cart item quantities must be positive.');
     }
-    const prod = demoState.products.find((p) => p.id === item.productId && p.isActive && p.showInStorefront !== false);
+    const prod = demoState.products.find(
+      (p) => p.id === item.productId && p.isActive && p.showInStorefront !== false
+    );
     if (!prod) {
       throw new Error('One or more items in your cart are no longer available in this storefront.');
+    }
+    if (prod.availableForOrdering === false) {
+      throw new Error(`${prod.name} is temporarily unavailable for online ordering.`);
     }
     if (prod.availableStock < qty) {
       throw new Error(`Insufficient stock for ${prod.name}. Only ${prod.availableStock} ${prod.unit} available.`);
     }
     const lineTotal = roundCurrency(prod.sellingPrice * qty);
-    totalAmount = roundCurrency(totalAmount + lineTotal);
+    subtotalAmount = roundCurrency(subtotalAmount + lineTotal);
     orderItems.push({
       id: makeId('oi'),
       orderId,
       productId: prod.id,
       productName: prod.name,
+      productImage: prod.imageUrl || '',
       quantity: qty,
       unit: prod.unit,
       unitPrice: prod.sellingPrice,
@@ -2299,6 +2384,12 @@ export function demoCreatePublicStorefrontOrder(
   if (orderItems.length === 0) {
     throw new Error('Your cart is empty.');
   }
+
+  const configuredDeliveryFee = roundCurrency(
+    Math.max(0, Number(demoState.businessCard.deliveryCharge ?? demoState.business.deliveryCharge ?? 0))
+  );
+  const deliveryCharge = input.fulfillmentType === 'delivery' ? configuredDeliveryFee : 0;
+  const totalAmount = roundCurrency(subtotalAmount + deliveryCharge);
 
   // Reserve stock atomically after validation passes
   for (const oi of orderItems) {
@@ -2323,25 +2414,55 @@ export function demoCreatePublicStorefrontOrder(
     }
   }
 
+  const cleanNotes = input.notes?.trim() || '';
+  const storedNotes = input.idempotencyKey
+    ? cleanNotes
+      ? `${cleanNotes} [idemp:${input.idempotencyKey}]`
+      : `[idemp:${input.idempotencyKey}]`
+    : cleanNotes;
+
   const order: StorefrontOrderRecord = {
     id: orderId,
     businessId: DEMO_BIZ_ID,
     orderCode,
+    trackingToken,
     customerName: input.customerName.trim(),
     customerPhone: input.customerPhone.trim(),
+    customerEmail: input.customerEmail?.trim() || '',
     customerAddress: input.customerAddress?.trim() || '',
+    landmark: input.landmark?.trim() || '',
     fulfillmentType: input.fulfillmentType,
     paymentMethod: input.paymentMethod,
-    notes: input.notes?.trim() || '',
+    paymentStatus: 'unpaid',
+    notes: storedNotes,
     status: 'pending',
+    subtotalAmount,
+    deliveryCharge,
     totalAmount,
     saleId: null,
+    statusHistory: [
+      {
+        status: 'pending',
+        note: 'Order placed by customer',
+        createdAt: now,
+      },
+    ],
     items: orderItems,
     createdAt: now,
     updatedAt: now,
   };
 
   demoState.orders.unshift(order);
+  demoState.notifications.unshift({
+    id: makeId('notif'),
+    businessId: DEMO_BIZ_ID,
+    orderId,
+    type: 'new_order',
+    title: `New Online Order ${orderCode}`,
+    message: `₹${totalAmount.toLocaleString('en-IN')} · ${order.customerName} (${order.items.length} item${order.items.length === 1 ? '' : 's'})`,
+    isRead: false,
+    createdAt: now,
+  });
   demoState.reminders.unshift({
     id: makeId('rem'),
     businessId: DEMO_BIZ_ID,
@@ -2356,6 +2477,35 @@ export function demoCreatePublicStorefrontOrder(
 
   persistDemoStateToDisk();
   return order;
+}
+
+function buildPublicOrderView(order: StorefrontOrderRecord) {
+  return {
+    orderCode: order.orderCode,
+    trackingToken: order.trackingToken,
+    status: order.status,
+    fulfillmentType: order.fulfillmentType,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus || 'unpaid',
+    subtotalAmount: order.subtotalAmount ?? order.totalAmount,
+    deliveryCharge: order.deliveryCharge ?? 0,
+    totalAmount: order.totalAmount,
+    statusHistory: order.statusHistory || [{ status: order.status, createdAt: order.updatedAt }],
+    items: order.items.map((i) => ({
+      productName: i.productName,
+      productImage: i.productImage || '',
+      quantity: i.quantity,
+      unit: i.unit,
+      unitPrice: i.unitPrice,
+      lineTotal: i.lineTotal,
+    })),
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+    shopName: demoState.business.name,
+    shopPhone: demoState.businessCard.contactNumber || demoState.business.phone,
+    whatsappNumber:
+      demoState.businessCard.whatsappNumber || demoState.business.whatsappNumber || demoState.business.phone || '',
+  };
 }
 
 export function demoFetchPublicStorefrontOrderStatus(slug: string, orderCode: string, phone: string) {
@@ -2374,41 +2524,41 @@ export function demoFetchPublicStorefrontOrderStatus(slug: string, orderCode: st
     );
   });
   if (!order) return null;
+  return buildPublicOrderView(order);
+}
 
-  return {
-    orderCode: order.orderCode,
-    status: order.status,
-    fulfillmentType: order.fulfillmentType,
-    paymentMethod: order.paymentMethod,
-    totalAmount: order.totalAmount,
-    items: order.items.map((i) => ({
-      productName: i.productName,
-      quantity: i.quantity,
-      unit: i.unit,
-      unitPrice: i.unitPrice,
-      lineTotal: i.lineTotal,
-    })),
-    createdAt: order.createdAt,
-    updatedAt: order.updatedAt,
-    shopName: demoState.business.name,
-    shopPhone: demoState.businessCard.contactNumber || demoState.business.phone,
-  };
+export function demoFetchPublicStorefrontOrderByToken(slug: string, token: string) {
+  if (!demoState.businessCard.isPublished) return null;
+  if (demoState.businessCard.publicSlug !== slug && demoState.business.slug !== slug) return null;
+  const cleanToken = token.trim();
+  if (cleanToken.length < 16) return null;
+  const order = (demoState.orders || []).find((o) => o.trackingToken === cleanToken);
+  if (!order) return null;
+  return buildPublicOrderView(order);
 }
 
 export function demoUpdateOrderStatus(orderId: string, status: StorefrontOrderStatus): BusinessWorkspaceSnapshot | null {
   if (!demoState.orders) demoState.orders = [];
+  if (!demoState.notifications) demoState.notifications = [];
   const order = demoState.orders.find((o) => o.id === orderId);
   if (!order) return null;
   if (order.status === status) return getDemoWorkspaceSnapshot();
-  if (order.status === 'cancelled' || order.status === 'rejected' || order.status === 'completed') {
-    throw new Error(`Order ${order.orderCode} is already finalized (${order.status}).`);
+  if (!canTransitionOrderStatus(order.status, status, order.fulfillmentType)) {
+    throw new Error(
+      `Invalid status transition from "${ORDER_STATUS_LABELS[order.status] || order.status}" to "${ORDER_STATUS_LABELS[status] || status}".`
+    );
   }
 
   const now = new Date().toISOString();
   order.status = status;
   order.updatedAt = now;
+  order.statusHistory = [
+    ...(order.statusHistory || [{ status: 'pending', note: 'Order placed', createdAt: order.createdAt }]),
+    { status, note: ORDER_STATUS_LABELS[status] || status, createdAt: now },
+  ];
 
   if (status === 'rejected' || status === 'cancelled') {
+    order.paymentStatus = order.paymentStatus === 'paid' ? 'refunded' : 'unpaid';
     for (const oi of order.items) {
       if (oi.productId) {
         const prod = demoState.products.find((p) => p.id === oi.productId);
@@ -2432,7 +2582,8 @@ export function demoUpdateOrderStatus(orderId: string, status: StorefrontOrderSt
       }
     }
   } else if (status === 'completed' && !order.saleId) {
-    // Convert completed storefront order to a verified Sale & Cash/Counter Payment WITHOUT double-deducting stock
+    order.paymentStatus = 'paid';
+    // Convert completed storefront order to a verified Sale & Payment WITHOUT double-deducting stock
     const cust = demoFindOrCreateCustomer(order.customerName, order.customerPhone);
     const saleId = makeId('sale');
     const invoiceNumber = `VV-ORD-${order.orderCode.replace(/^ORD-/, '')}`;
@@ -2452,6 +2603,7 @@ export function demoUpdateOrderStatus(orderId: string, status: StorefrontOrderSt
         lineTotal: oi.lineTotal,
       };
     });
+    const payMode = order.paymentMethod === 'upi' ? 'UPI' : 'Cash';
     const sale: SaleRecord = {
       id: saleId,
       businessId: DEMO_BIZ_ID,
@@ -2464,7 +2616,7 @@ export function demoUpdateOrderStatus(orderId: string, status: StorefrontOrderSt
       taxAmount: 0,
       netAmount: order.totalAmount,
       paidAmount: order.totalAmount,
-      paymentMode: 'Cash',
+      paymentMode: payMode,
       status: 'completed',
       source: 'manual',
       notes: `Online Storefront Order ${order.orderCode} (${order.paymentMethod.replace(/_/g, ' ')})`,
@@ -2481,7 +2633,7 @@ export function demoUpdateOrderStatus(orderId: string, status: StorefrontOrderSt
       invoiceNumber,
       paymentDirection: 'incoming',
       amount: order.totalAmount,
-      paymentMode: 'Cash',
+      paymentMode: payMode,
       paymentDate: now.slice(0, 10),
       referenceNumber: order.orderCode,
       note: `Settlement for Online Order ${order.orderCode}`,
@@ -2501,6 +2653,18 @@ export function demoUpdateOrderStatus(orderId: string, status: StorefrontOrderSt
     createdAt: now,
   });
 
+  persistDemoStateToDisk();
+  return getDemoWorkspaceSnapshot();
+}
+
+export function demoMarkNotificationsRead(notificationIds?: string[], markAll = false): BusinessWorkspaceSnapshot {
+  if (!demoState.notifications) demoState.notifications = [];
+  const idSet = Array.isArray(notificationIds) ? new Set(notificationIds) : null;
+  for (const n of demoState.notifications) {
+    if (markAll || (idSet && idSet.has(n.id))) {
+      n.isRead = true;
+    }
+  }
   persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }

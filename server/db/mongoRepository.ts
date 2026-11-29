@@ -194,10 +194,10 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     const now = nowIso();
 
     const profilesCol = col(db, MONGO_COLLECTIONS.profiles);
-    const existing = await profilesCol.findOne({ supabaseUserId }, sessionOpts(session));
-    if (!existing) {
-      await profilesCol.insertOne(
-        {
+    await profilesCol.updateOne(
+      { supabaseUserId },
+      {
+        $setOnInsert: {
           id: supabaseUserId,
           supabaseUserId,
           fullName,
@@ -208,9 +208,9 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           createdAt: now,
           updatedAt: now,
         },
-        sessionOpts(session)
-      );
-    }
+      },
+      { upsert: true, ...(sessionOpts(session) || {}) }
+    );
 
     return { fullName, mobile, prefLang, meta };
   }

@@ -15,13 +15,14 @@ import {
 import type { AuthUserProfile, LanguageCode, SystemDiagnostics } from '../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from '../i18n/translations.ts';
 import {
-  getEmailVerificationRedirectUrl,
   getOAuthCallbackUrl,
   getPasswordResetRedirectUrl,
   getStandaloneGoogleLaunchUrl,
+  GOOGLE_SIGN_IN_ENABLED,
   isEmbeddedFrame,
   mapAuthError,
 } from '../lib/authHelpers.ts';
+import { apiFetchJson, ApiRequestError } from '../lib/api.ts';
 import { getSupabaseBrowserClient, isSupabaseClientConfigured } from '../lib/supabase.ts';
 import { VyapaarLogo } from './VyapaarLogo.tsx';
 
@@ -74,9 +75,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const [busy, setBusy] = useState(false);
   const submittingRef = useRef(false);
-  const [resendingVerification, setResendingVerification] = useState(false);
-  const [resendCooldownSeconds, setResendCooldownSeconds] = useState(0);
-  const [needsEmailConfirmFor, setNeedsEmailConfirmFor] = useState<string | null>(null);
+  const alreadyRegisteredEmailsRef = useRef<Set<string>>(new Set());
+  const [duplicateAccountDetected, setDuplicateAccountDetected] = useState(false);
+  const [wrongPasswordPrompt, setWrongPasswordPrompt] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [standalonePromptUrl, setStandalonePromptUrl] = useState<string | null>(null);
@@ -86,17 +87,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const t = TRANSLATIONS[language];
   const supabaseReady = isSupabaseClientConfigured();
 
+  const prevInitialViewRef = useRef<AuthView>(initialView);
   useEffect(() => {
-    if (resendCooldownSeconds <= 0) return;
-    const timer = window.setInterval(() => {
-      setResendCooldownSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [resendCooldownSeconds]);
-
-  useEffect(() => {
-    setView(initialView);
-  }, [initialView]);
+    if (prevInitialViewRef.current !== initialView) {
+      prevInitialViewRef.current = initialView;
+      setView(initialView);
+      setErrorMsg(externalBannerMsg || null);
+      setDuplicateAccountDetected(false);
+      setWrongPasswordPrompt(false);
+      submittingRef.current = false;
+      setBusy(false);
+    }
+  }, [initialView, externalBannerMsg]);
 
   useEffect(() => {
     if (externalBannerMsg) {
@@ -132,25 +134,30 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   }, []);
 
   const switchView = (next: AuthView) => {
+    prevInitialViewRef.current = next;
     setView(next);
     setErrorMsg(null);
     setInfoMsg(null);
     setStandalonePromptUrl(null);
     setStandalonePopupBlocked(false);
-    setNeedsEmailConfirmFor(null);
-    setResendCooldownSeconds(0);
+    setDuplicateAccountDetected(false);
+    setWrongPasswordPrompt(false);
+    submittingRef.current = false;
+    setBusy(false);
     onClearExternalBanner?.();
     onClearExternalInfo?.();
     onViewChange?.(next);
   };
 
   const handleGoogleSignIn = async () => {
+    if (!GOOGLE_SIGN_IN_ENABLED) return;
     if (busy || submittingRef.current) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setStandalonePromptUrl(null);
     setStandalonePopupBlocked(false);
-    setNeedsEmailConfirmFor(null);
+    setDuplicateAccountDetected(false);
+    setWrongPasswordPrompt(false);
     onClearExternalBanner?.();
     onClearExternalInfo?.();
 
@@ -223,10 +230,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     if (busy || submittingRef.current) return;
     setErrorMsg(null);
     setInfoMsg(null);
-    setNeedsEmailConfirmFor(null);
+    setDuplicateAccountDetected(false);
+    setWrongPasswordPrompt(false);
     onClearExternalBanner?.();
+    onClearExternalInfo?.();
 
-    const cleanEmail = email.trim();
+    const cleanEmail = email.trim().toLowerCase();
     if (!EMAIL_REGEX.test(cleanEmail)) {
       setErrorMsg('Please enter a valid email address.');
       return;
@@ -250,9 +259,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         password,
       });
       if (error) throw error;
-      if (data.user) {
-        const meta = data.user.user_metadata || {};
-        onAuthenticated({
+      if (!data.user || !data.session?.access_token) {
+        throw new Error('Authentication did not return an active session. Please try signing in again.');
+      }
+      const meta = data.user.user_metadata || {};
+      onAuthenticated(
+        {
           id: data.user.id,
           email: data.user.email || cleanEmail,
           fullName: String(meta.full_name || meta.name || 'Shop Owner'),
@@ -263,12 +275,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           businessLocation: String(meta.business_location || ''),
           mode: 'supabase',
           authProvider: 'supabase',
-        });
-      }
+        },
+        data.session.access_token
+      );
     } catch (err) {
       const friendly = mapAuthError(err, 'login');
-      if (friendly.toLowerCase().includes('verify your email')) {
-        setNeedsEmailConfirmFor(cleanEmail);
+      const lower = friendly.toLowerCase();
+      if (lower.includes('incorrect email or password')) {
+        setWrongPasswordPrompt(true);
       }
       setErrorMsg(friendly);
     } finally {
@@ -277,54 +291,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   };
 
-  const handleResendVerification = async () => {
-    if (!needsEmailConfirmFor || resendingVerification || resendCooldownSeconds > 0) return;
-    const supabase = getSupabaseBrowserClient();
-    if (!supabase) return;
-    setResendingVerification(true);
-    setErrorMsg(null);
-    try {
-      const { error } = await supabase.auth.resend({
-        type: 'signup',
-        email: needsEmailConfirmFor,
-        options: {
-          emailRedirectTo: getEmailVerificationRedirectUrl(),
-        },
-      });
-      if (error) throw error;
-      setInfoMsg(`Verification email re-sent to ${needsEmailConfirmFor}. Check your inbox and spam folder.`);
-      setResendCooldownSeconds(60);
-    } catch (err) {
-      const friendly = mapAuthError(err, 'register');
-      if (friendly.toLowerCase().includes('too many') || friendly.toLowerCase().includes('wait')) {
-        setResendCooldownSeconds(60);
-      }
-      setErrorMsg(friendly);
-    } finally {
-      setResendingVerification(false);
-    }
-  };
-
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy || submittingRef.current) return;
     setErrorMsg(null);
     setInfoMsg(null);
-    setNeedsEmailConfirmFor(null);
+    setDuplicateAccountDetected(false);
+    setWrongPasswordPrompt(false);
     onClearExternalBanner?.();
+    onClearExternalInfo?.();
 
-    const cleanEmail = email.trim();
+    const cleanEmail = email.trim().toLowerCase();
     const cleanOwner = ownerName.trim();
     const cleanMobile = mobileNumber.trim();
     const cleanBiz = businessName.trim();
     const cleanLocation = businessLocation.trim();
 
-    if (!cleanOwner || !cleanMobile || !cleanBiz || !cleanLocation) {
-      setErrorMsg('Please complete all required business details.');
-      return;
-    }
-    if (cleanMobile.replace(/\D/g, '').length < 10) {
-      setErrorMsg('Please enter a valid 10-digit mobile number.');
+    if (cleanOwner.length < 2) {
+      setErrorMsg('Please enter your full name.');
       return;
     }
     if (!EMAIL_REGEX.test(cleanEmail)) {
@@ -339,6 +323,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setErrorMsg('Password and Confirm Password do not match.');
       return;
     }
+    if (cleanMobile && cleanMobile.replace(/\D/g, '').length < 10) {
+      setErrorMsg('Please enter a valid 10-digit mobile number.');
+      return;
+    }
+
+    if (alreadyRegisteredEmailsRef.current.has(cleanEmail)) {
+      setDuplicateAccountDetected(true);
+      setErrorMsg('An account with this email already exists. Please sign in or reset your password.');
+      return;
+    }
 
     const supabase = getSupabaseBrowserClient();
     if (!supabase) {
@@ -349,32 +343,101 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     submittingRef.current = true;
     setBusy(true);
     try {
+      let registeredViaServer = false;
+      try {
+        await apiFetchJson<{ success?: boolean; user?: { id: string; email: string } }>('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ownerName: cleanOwner,
+            email: cleanEmail,
+            password,
+            mobileNumber: cleanMobile,
+            businessName: cleanBiz,
+            businessType,
+            businessLocation: cleanLocation,
+            preferredLanguage: language,
+          }),
+        });
+        registeredViaServer = true;
+      } catch (regErr) {
+        if (regErr instanceof ApiRequestError) {
+          if (regErr.status === 409 || regErr.code === 'ACCOUNT_ALREADY_EXISTS') {
+            alreadyRegisteredEmailsRef.current.add(cleanEmail);
+            setDuplicateAccountDetected(true);
+            setErrorMsg('An account with this email already exists. Please sign in or reset your password.');
+            return;
+          }
+          if (!(regErr.status === 503 && regErr.code === 'AUTH_ADMIN_NOT_CONFIGURED')) {
+            throw regErr;
+          }
+        } else {
+          throw regErr;
+        }
+      }
+
+      if (registeredViaServer) {
+        const { data: signInData, error: signInErr } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
+        });
+        if (signInErr) throw signInErr;
+        if (!signInData.user || !signInData.session?.access_token) {
+          throw new Error('Account was created, but sign-in did not return an active session. Please sign in.');
+        }
+        onAuthenticated(
+          {
+            id: signInData.user.id,
+            email: signInData.user.email || cleanEmail,
+            fullName: cleanOwner,
+            mobileNumber: cleanMobile,
+            preferredLanguage: language,
+            businessName: cleanBiz || 'My Business',
+            businessType,
+            businessLocation: cleanLocation,
+            mode: 'supabase',
+            authProvider: 'supabase',
+          },
+          signInData.session.access_token
+        );
+        return;
+      }
+
+      // Client-only fallback when server admin registration is unavailable and email confirmation is disabled on Supabase
+      if (diagnostics?.emailConfirmationRequired !== false) {
+        throw new Error(
+          'Email confirmation is enabled on Supabase Auth and server registration is unavailable. Disable Authentication → Providers → Email → Confirm email in your Supabase Dashboard.'
+        );
+      }
+
+      const metadata: Record<string, string> = {
+        full_name: cleanOwner,
+        preferred_language: language,
+      };
+      if (cleanMobile) metadata.mobile_number = cleanMobile;
+      if (cleanBiz) {
+        metadata.business_name = cleanBiz;
+        metadata.business_type = businessType;
+      }
+      if (cleanLocation) metadata.business_location = cleanLocation;
+
       const { data, error } = await supabase.auth.signUp({
         email: cleanEmail,
         password,
         options: {
-          emailRedirectTo: getEmailVerificationRedirectUrl(),
-          data: {
-            full_name: cleanOwner,
-            mobile_number: cleanMobile,
-            business_name: cleanBiz,
-            business_type: businessType,
-            business_location: cleanLocation,
-            preferred_language: language,
-          },
+          data: metadata,
         },
       });
       if (error) throw error;
 
-      // Supabase returns an empty identities array when signing up with an already-registered email while confirmation is on
       if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+        alreadyRegisteredEmailsRef.current.add(cleanEmail);
+        setDuplicateAccountDetected(true);
         setErrorMsg('An account with this email already exists. Please sign in or reset your password.');
-        setView('login');
-        onViewChange?.('login');
         return;
       }
 
-      if (data.user && data.session) {
+      if (data.user && data.session?.access_token) {
         onAuthenticated(
           {
             id: data.user.id,
@@ -382,7 +445,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             fullName: cleanOwner,
             mobileNumber: cleanMobile,
             preferredLanguage: language,
-            businessName: cleanBiz,
+            businessName: cleanBiz || 'My Business',
             businessType,
             businessLocation: cleanLocation,
             mode: 'supabase',
@@ -391,18 +454,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           data.session.access_token
         );
       } else {
-        setInfoMsg(
-          `Account created successfully. Please verify your email. We sent a verification link to ${cleanEmail}. Check your inbox and spam folder before signing in.`
-        );
-        setNeedsEmailConfirmFor(cleanEmail);
-        setResendCooldownSeconds(60);
-        setPassword('');
-        setConfirmPassword('');
-        setView('login');
-        onViewChange?.('login');
+        throw new Error('Account creation did not return an active session. Please sign in with your password.');
       }
     } catch (err) {
-      setErrorMsg(mapAuthError(err, 'register'));
+      const friendly = mapAuthError(err, 'register');
+      if (friendly.toLowerCase().includes('already exists')) {
+        alreadyRegisteredEmailsRef.current.add(cleanEmail);
+        setDuplicateAccountDetected(true);
+      }
+      setErrorMsg(friendly);
     } finally {
       submittingRef.current = false;
       setBusy(false);
@@ -417,7 +477,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     onClearExternalBanner?.();
     onClearExternalInfo?.();
 
-    const cleanEmail = email.trim();
+    const cleanEmail = email.trim().toLowerCase();
     if (!EMAIL_REGEX.test(cleanEmail)) {
       setErrorMsg('Please enter a valid email address.');
       return;
@@ -619,7 +679,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           {/* Right: Auth Card */}
           <div className="lg:col-span-6 vv-surface-3d rounded-3xl p-6 sm:p-8 flex flex-col justify-between">
             <div>
-              <div className="flex items-center justify-between gap-4 mb-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
                 <h2 className="text-xl font-bold text-[#291D14]">
                   {view === 'login'
                     ? t.auth.signInTitle
@@ -629,10 +689,44 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         ? 'Set New Password'
                         : t.auth.forgotTitle}
                 </h2>
+                {(view === 'login' || view === 'register') && (
+                  <div
+                    role="tablist"
+                    aria-label="Authentication mode"
+                    className="inline-flex items-center p-1 bg-[#FFF7E2] border border-amber-300/70 rounded-xl text-xs"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={view === 'login'}
+                      onClick={() => switchView('login')}
+                      className={`px-3 py-1.5 rounded-lg font-semibold transition-all ${
+                        view === 'login'
+                          ? 'vv-amber-glow text-white shadow-xs'
+                          : 'text-[#5C4328] hover:text-[#291D14]'
+                      }`}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={view === 'register'}
+                      onClick={() => switchView('register')}
+                      className={`px-3 py-1.5 rounded-lg font-semibold transition-all ${
+                        view === 'register'
+                          ? 'vv-amber-glow text-white shadow-xs'
+                          : 'text-[#5C4328] hover:text-[#291D14]'
+                      }`}
+                    >
+                      Create Account
+                    </button>
+                  </div>
+                )}
               </div>
 
-              {/* Official Google OAuth Button */}
-              {(view === 'login' || view === 'register') && (
+              {/* Official Google OAuth Button (temporarily hidden when GOOGLE_SIGN_IN_ENABLED is false) */}
+              {GOOGLE_SIGN_IN_ENABLED && (view === 'login' || view === 'register') && (
                 <div className="mb-5">
                   <button
                     type="button"
@@ -678,41 +772,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>{errorMsg}</span>
                   </div>
-                  {needsEmailConfirmFor && (
+                  {duplicateAccountDetected && view === 'register' && (
+                    <div className="ml-6 flex flex-wrap items-center gap-3 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => switchView('login')}
+                        className="px-3 py-1 rounded-lg vv-amber-glow text-white font-semibold text-xs hover:brightness-105"
+                      >
+                        Go to Sign In
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => switchView('forgot')}
+                        className="text-xs font-semibold underline text-red-900 hover:text-red-700"
+                      >
+                        Forgot Password?
+                      </button>
+                    </div>
+                  )}
+                  {wrongPasswordPrompt && view === 'login' && (
                     <button
                       type="button"
-                      onClick={handleResendVerification}
-                      disabled={resendingVerification || resendCooldownSeconds > 0}
-                      className="ml-6 text-xs font-semibold underline text-red-900 hover:text-red-700 disabled:opacity-60"
+                      onClick={() => switchView('forgot')}
+                      className="ml-6 text-xs font-semibold underline text-red-900 hover:text-red-700"
                     >
-                      {resendingVerification
-                        ? 'Sending verification email...'
-                        : resendCooldownSeconds > 0
-                          ? `Resend verification email (${resendCooldownSeconds}s)`
-                          : 'Resend verification email'}
+                      Forgot password? Reset it here
                     </button>
                   )}
                 </div>
               )}
 
-              {!errorMsg && infoMsg && needsEmailConfirmFor && (
-                <div className="mb-4 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={handleResendVerification}
-                    disabled={resendingVerification || resendCooldownSeconds > 0}
-                    className="text-xs font-semibold underline text-[#9A3412] hover:text-[#7C2D12] disabled:opacity-60"
-                  >
-                    {resendingVerification
-                      ? 'Resending verification email...'
-                      : resendCooldownSeconds > 0
-                        ? `Resend verification email available in ${resendCooldownSeconds}s`
-                        : 'Didn’t receive it? Resend verification email'}
-                  </button>
-                </div>
-              )}
-
-              {standalonePromptUrl && (
+              {GOOGLE_SIGN_IN_ENABLED && standalonePromptUrl && (
                 <div className="mb-4 p-3.5 vv-surface-butter border border-amber-400/80 rounded-xl space-y-2.5 text-xs text-[#3B2313]">
                   <div className="font-semibold text-[#9A3412]">
                     {standalonePopupBlocked
@@ -762,7 +852,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               )}
 
               {view === 'login' && (
-                <form onSubmit={handleEmailLogin} className="space-y-3.5">
+                <form key="login-form" onSubmit={handleEmailLogin} className="space-y-3.5">
                   <div>
                     <label className="block text-xs font-medium text-[#4A321F] mb-1">{t.auth.emailLabel}</label>
                     <input
@@ -770,7 +860,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       required
                       autoComplete="email"
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (errorMsg) setErrorMsg(null);
+                        if (wrongPasswordPrompt) setWrongPasswordPrompt(false);
+                      }}
                       placeholder="owner@shop.in"
                       className="w-full px-3.5 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
                     />
@@ -783,7 +877,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         required
                         autoComplete="current-password"
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (errorMsg) setErrorMsg(null);
+                          if (wrongPasswordPrompt) setWrongPasswordPrompt(false);
+                        }}
                         placeholder="••••••••"
                         className="w-full pl-3.5 pr-10 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
                       />
@@ -825,68 +923,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               )}
 
               {view === 'register' && (
-                <form onSubmit={handleRegister} className="space-y-3">
+                <form key="register-form" onSubmit={handleRegister} className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-medium text-[#4A321F] mb-1">Owner Name</label>
+                      <label className="block text-xs font-medium text-[#4A321F] mb-1">Full Name</label>
                       <input
                         type="text"
                         required
+                        autoComplete="name"
                         value={ownerName}
                         onChange={(e) => setOwnerName(e.target.value)}
                         placeholder="Rajesh Sharma"
-                        className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-[#4A321F] mb-1">Mobile Number</label>
-                      <input
-                        type="tel"
-                        required
-                        value={mobileNumber}
-                        onChange={(e) => setMobileNumber(e.target.value)}
-                        placeholder="98XXXXXXXX"
-                        className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
-                      />
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-[#4A321F] mb-1">Business Name</label>
-                      <input
-                        type="text"
-                        required
-                        value={businessName}
-                        onChange={(e) => setBusinessName(e.target.value)}
-                        placeholder="Sharma Kirana Store"
-                        className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-[#4A321F] mb-1">Business Type</label>
-                      <select
-                        value={businessType}
-                        onChange={(e) => setBusinessType(e.target.value)}
-                        className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
-                      >
-                        <option>Kirana &amp; General Store</option>
-                        <option>Grocery &amp; Vegetables</option>
-                        <option>Street Vendor / Stall</option>
-                        <option>Pharmacy / Medical</option>
-                        <option>Hardware &amp; Electronics</option>
-                        <option>Clothing &amp; Retail</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-[#4A321F] mb-1">Business Location</label>
-                      <input
-                        type="text"
-                        required
-                        value={businessLocation}
-                        onChange={(e) => setBusinessLocation(e.target.value)}
-                        placeholder="Pune, Maharashtra"
                         className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
                       />
                     </div>
@@ -897,7 +944,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         required
                         autoComplete="email"
                         value={email}
-                        onChange={(e) => setEmail(e.target.value)}
+                        onChange={(e) => {
+                          setEmail(e.target.value);
+                          if (duplicateAccountDetected) {
+                            setDuplicateAccountDetected(false);
+                            setErrorMsg(null);
+                          }
+                        }}
                         placeholder="owner@shop.in"
                         className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
                       />
@@ -952,6 +1005,61 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     </div>
                   </div>
 
+                  <div className="pt-1 border-t border-amber-300/50 space-y-2.5">
+                    <div className="text-[11px] font-medium text-[#6E4E37]">
+                      Shop Details (optional now — can also be completed right after sign-in)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-[#4A321F] mb-1">Business Name</label>
+                        <input
+                          type="text"
+                          value={businessName}
+                          onChange={(e) => setBusinessName(e.target.value)}
+                          placeholder="Sharma Kirana Store"
+                          className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-[#4A321F] mb-1">Business Type</label>
+                        <select
+                          value={businessType}
+                          onChange={(e) => setBusinessType(e.target.value)}
+                          className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                        >
+                          <option>Kirana &amp; General Store</option>
+                          <option>Grocery &amp; Vegetables</option>
+                          <option>Street Vendor / Stall</option>
+                          <option>Pharmacy / Medical</option>
+                          <option>Hardware &amp; Electronics</option>
+                          <option>Clothing &amp; Retail</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-[#4A321F] mb-1">Business Location</label>
+                        <input
+                          type="text"
+                          value={businessLocation}
+                          onChange={(e) => setBusinessLocation(e.target.value)}
+                          placeholder="Pune, Maharashtra"
+                          className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-[#4A321F] mb-1">Mobile Number</label>
+                        <input
+                          type="tel"
+                          value={mobileNumber}
+                          onChange={(e) => setMobileNumber(e.target.value)}
+                          placeholder="98XXXXXXXX"
+                          className="w-full px-3 py-2 text-sm bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
                   <button
                     type="submit"
                     disabled={busy}
@@ -973,7 +1081,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               )}
 
               {view === 'forgot' && (
-                <form onSubmit={handleForgotPassword} className="space-y-3.5">
+                <form key="forgot-form" onSubmit={handleForgotPassword} className="space-y-3.5">
                   <div>
                     <label className="block text-xs font-medium text-[#4A321F] mb-1">{t.auth.emailLabel}</label>
                     <input
@@ -1007,7 +1115,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               )}
 
               {view === 'recovery' && (
-                <form onSubmit={handleUpdateRecoveredPassword} className="space-y-3.5">
+                <form key="recovery-form" onSubmit={handleUpdateRecoveredPassword} className="space-y-3.5">
                   <p className="text-xs text-[#5C4328]">
                     Choose a new password for your VyapaarVoice account.
                   </p>

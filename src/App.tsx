@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { EmailOtpType, Session } from '@supabase/supabase-js';
+import type { Session } from '@supabase/supabase-js';
 import type {
   AppModuleId,
   AuthUserProfile,
@@ -12,11 +12,17 @@ import { SUPPORTED_LANGUAGES, TRANSLATIONS } from './i18n/translations.ts';
 import { apiFetchJson, ApiRequestError } from './lib/api.ts';
 import {
   buildAppRoutePath,
+  clearIntendedDestination,
+  consumeIntendedDestination,
   getAppBasePath,
   getOAuthCallbackUrl,
+  GOOGLE_SIGN_IN_ENABLED,
   isEmbeddedFrame,
+  isTerminalRefreshTokenError,
+  isTransientAuthNetworkError,
   mapAuthError,
   parseAppRoute,
+  saveIntendedDestination,
 } from './lib/authHelpers.ts';
 import { getSupabaseBrowserClient, initSupabaseRuntimeConfig } from './lib/supabase.ts';
 import {
@@ -70,7 +76,45 @@ function readStoreSlugFromLocation(): string | null {
 type ScreenViewMode = 'landing' | 'auth' | 'workspace';
 type AuthViewMode = 'login' | 'register' | 'forgot' | 'recovery';
 
-const SELECTED_BUSINESS_STORAGE_KEY = 'vv_selected_business_id';
+const SELECTED_BUSINESS_STORAGE_PREFIX = 'vv_selected_business_id';
+
+function getSelectedBusinessStorageKey(userId?: string | null): string | null {
+  return userId ? `${SELECTED_BUSINESS_STORAGE_PREFIX}:${userId}` : null;
+}
+
+const VALID_MODULE_IDS = new Set<AppModuleId>([
+  'overview',
+  'sales',
+  'expenses',
+  'customers',
+  'udhaar',
+  'inventory',
+  'ledger',
+  'pnl',
+  'reports',
+  'voice',
+  'copilot',
+  'insights',
+  'error_detector',
+  'audit',
+  'returns',
+  'invoices',
+  'payments',
+  'orders',
+  'business_card',
+  'storefront',
+  'health_score',
+  'cash_flow',
+  'stock_prediction',
+  'reminders',
+  'feedback',
+  'profile',
+  'settings',
+]);
+
+function isAppModuleId(val: unknown): val is AppModuleId {
+  return typeof val === 'string' && VALID_MODULE_IDS.has(val as AppModuleId);
+}
 
 function replaceRouteUrl(
   route: 'landing' | 'login' | 'signup' | 'forgot-password' | 'reset-password' | 'dashboard',
@@ -172,7 +216,7 @@ function readCallbackParams(): {
     const decoded = (rawError || errorCode || '').replace(/\+/g, ' ').trim();
     errorText = mapAuthError(
       { message: decoded, code: errorCode || undefined },
-      isRecovery ? 'recovery' : oauthParam === 'google' ? 'oauth' : 'verify'
+      isRecovery ? 'recovery' : oauthParam === 'google' ? 'oauth' : 'login'
     );
   }
 
@@ -252,10 +296,7 @@ export function App() {
   const [authChecking, setAuthChecking] = useState(true);
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
 
-  const [requestedBusinessId, setRequestedBusinessId] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null;
-    return window.localStorage.getItem(SELECTED_BUSINESS_STORAGE_KEY);
-  });
+  const [requestedBusinessId, setRequestedBusinessId] = useState<string | null>(null);
 
   const [snapshot, setSnapshot] = useState<BusinessWorkspaceSnapshot | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
@@ -271,7 +312,7 @@ export function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [outboxItems, setOutboxItems] = useState<OfflineMutationItem[]>([]);
 
-  // First-time onboarding (e.g. new Google OAuth user without business metadata yet)
+  // First-time onboarding (e.g. new user without business metadata yet)
   const [needsBusinessSetup, setNeedsBusinessSetup] = useState(false);
   const [setupOwnerName, setSetupOwnerName] = useState('');
   const [setupMobile, setSetupMobile] = useState('');
@@ -287,12 +328,19 @@ export function App() {
   const passwordRecoveryModeRef = useRef(false);
   const manualSignOutRef = useRef(false);
   const authModeRef = useRef<'supabase' | 'demo' | null>(null);
+  const authUserRef = useRef<AuthUserProfile | null>(null);
+  const screenModeRef = useRef<ScreenViewMode>(initialRouteState.screen);
   const languageRef = useRef<LanguageCode>(language);
   const loadedWorkspaceKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     authModeRef.current = authUser?.mode || null;
+    authUserRef.current = authUser;
   }, [authUser]);
+
+  useEffect(() => {
+    screenModeRef.current = screenMode;
+  }, [screenMode]);
 
   useEffect(() => {
     languageRef.current = language;
@@ -439,7 +487,10 @@ export function App() {
         setSnapshot(json.snapshot);
         void saveCachedWorkspaceSnapshot(`${json.snapshot.mode}:${json.snapshot.business.id}`, json.snapshot);
         if (mode === 'supabase' && typeof window !== 'undefined') {
-          window.localStorage.setItem(SELECTED_BUSINESS_STORAGE_KEY, json.snapshot.business.id);
+          const storageKey = getSelectedBusinessStorageKey(authUserRef.current?.id);
+          if (storageKey) {
+            window.localStorage.setItem(storageKey, json.snapshot.business.id);
+          }
         }
         if (
           json.snapshot.business.preferredLanguage &&
@@ -469,24 +520,38 @@ export function App() {
                 await loadWorkspace(mode, refreshRes.data.session.access_token, bizIdOverride, true);
                 return;
               }
-              const refreshErrMsg =
-                refreshRes.error instanceof Error
-                  ? refreshRes.error.message.toLowerCase()
-                  : String((refreshRes.error as { message?: string } | null)?.message || '').toLowerCase();
-              if (refreshErrMsg.includes('failed to fetch') || refreshErrMsg.includes('network')) {
-                setErrorMsg('Network issue while refreshing session. Check your connection and retry.');
+              const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+              if (
+                isOffline ||
+                (refreshRes.error && !isTerminalRefreshTokenError(refreshRes.error)) ||
+                isTransientAuthNetworkError(refreshRes.error)
+              ) {
+                if (fallbackCacheKey) {
+                  const cached = await loadCachedWorkspaceSnapshot(fallbackCacheKey);
+                  if (cached?.snapshot) {
+                    setSnapshot(cached.snapshot);
+                    setErrorMsg('You are offline or reconnecting. Showing your cached shop ledger; changes will sync when online.');
+                    return;
+                  }
+                }
+                setErrorMsg('Network issue while refreshing your session. Check your connection and retry.');
                 return;
               }
             }
             const supabase = getSupabaseBrowserClient();
+            const currentUserId = authUserRef.current?.id;
             manualSignOutRef.current = true;
             try {
               await (supabase?.auth.signOut().catch(() => {}) || Promise.resolve());
             } finally {
-              manualSignOutRef.current = false;
+              window.setTimeout(() => {
+                manualSignOutRef.current = false;
+              }, 250);
             }
             if (typeof window !== 'undefined') {
-              window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_KEY);
+              const storageKey = getSelectedBusinessStorageKey(currentUserId);
+              if (storageKey) window.localStorage.removeItem(storageKey);
+              window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_PREFIX);
             }
             loadedWorkspaceKeyRef.current = null;
             setRequestedBusinessId(null);
@@ -501,8 +566,11 @@ export function App() {
           }
           if (err.status === 403 && bizIdOverride) {
             if (typeof window !== 'undefined') {
-              window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_KEY);
+              const storageKey = getSelectedBusinessStorageKey(authUserRef.current?.id);
+              if (storageKey) window.localStorage.removeItem(storageKey);
+              window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_PREFIX);
             }
+            loadedWorkspaceKeyRef.current = null;
             setRequestedBusinessId(null);
             return;
           }
@@ -549,48 +617,52 @@ export function App() {
     const handlePopState = () => {
       const slug = readStoreSlugFromLocation();
       setPublicStoreSlug(slug);
-      if (!slug && typeof window !== 'undefined') {
-        const parsed = parseAppRoute(window.location.pathname);
-        if (parsed.route === 'landing') {
-          if (!authModeRef.current) {
-            setScreenMode('landing');
-          }
-        } else if (parsed.route === 'login') {
-          if (!authModeRef.current) {
-            setAuthInitialView('login');
-            setScreenMode('auth');
-          }
-        } else if (parsed.route === 'signup') {
-          if (!authModeRef.current) {
-            setAuthInitialView('register');
-            setScreenMode('auth');
-          }
-        } else if (parsed.route === 'forgot-password') {
-          if (!authModeRef.current) {
-            setAuthInitialView('forgot');
-            setScreenMode('auth');
-          }
-        } else if (parsed.route === 'reset-password') {
-          setAuthInitialView('recovery');
-          setScreenMode('auth');
-        } else if (parsed.route === 'dashboard') {
-          if (authModeRef.current) {
-            setScreenMode('workspace');
-          } else {
-            setAuthInitialView('login');
-            setScreenMode('auth');
-            replaceRouteUrl('login');
-          }
-        }
-      }
       const sp = new URLSearchParams(window.location.search);
       const mod = sp.get('module');
       const remId = sp.get('reminderId');
-      if (mod === 'reminders') {
-        setActiveModule('reminders');
+
+      if (!slug && typeof window !== 'undefined') {
+        const parsed = parseAppRoute(window.location.pathname);
+        if (authModeRef.current) {
+          // Keep authenticated users on the dashboard rather than bouncing back to login/signup
+          if (parsed.route === 'reset-password' && passwordRecoveryModeRef.current) {
+            setAuthInitialView('recovery');
+            setScreenMode('auth');
+          } else {
+            setScreenMode('workspace');
+            if (parsed.route !== 'dashboard') {
+              replaceRouteUrl('dashboard', false);
+            }
+          }
+        } else {
+          if (parsed.route === 'landing') {
+            setScreenMode('landing');
+          } else if (parsed.route === 'login') {
+            setAuthInitialView('login');
+            setScreenMode('auth');
+          } else if (parsed.route === 'signup') {
+            setAuthInitialView('register');
+            setScreenMode('auth');
+          } else if (parsed.route === 'forgot-password') {
+            setAuthInitialView('forgot');
+            setScreenMode('auth');
+          } else if (parsed.route === 'reset-password') {
+            setAuthInitialView('recovery');
+            setScreenMode('auth');
+          } else if (parsed.route === 'dashboard') {
+            saveIntendedDestination({
+              module: mod || 'overview',
+              reminderId: remId || undefined,
+            });
+            setAuthInitialView('login');
+            setScreenMode('auth');
+            replaceRouteUrl('login', false);
+          }
+        }
+      }
+      if (isAppModuleId(mod)) {
+        setActiveModule(mod);
         if (remId) setHighlightReminderId(remId);
-      } else if (mod === 'orders') {
-        setActiveModule('orders');
       }
     };
 
@@ -650,6 +722,18 @@ export function App() {
       setScreenMode('auth');
     }
 
+    if (callbackInfo.routeName === 'dashboard' && typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      const mod = sp.get('module');
+      const remId = sp.get('reminderId');
+      if (mod || remId) {
+        saveIntendedDestination({
+          module: mod || 'overview',
+          reminderId: remId || undefined,
+        });
+      }
+    }
+
     let mounted = true;
     let unsubscribeSupabase: (() => void) | null = null;
 
@@ -664,6 +748,16 @@ export function App() {
         return;
       }
       replaceRouteUrl(targetRoute);
+    };
+
+    const restoreIntendedDestination = () => {
+      const dest = consumeIntendedDestination();
+      if (dest?.module && isAppModuleId(dest.module)) {
+        setActiveModule(dest.module);
+      }
+      if (dest?.reminderId) {
+        setHighlightReminderId(dest.reminderId);
+      }
     };
 
     const initAuth = async () => {
@@ -686,19 +780,39 @@ export function App() {
 
         if (session?.user) {
           manualSignOutRef.current = false;
+          const alreadySameUserInWorkspace =
+            authUserRef.current?.mode === 'supabase' &&
+            authUserRef.current.id === session.user.id &&
+            screenModeRef.current === 'workspace';
+
+          if (alreadySameUserInWorkspace) {
+            setAccessToken(session.access_token);
+            if (!readStoreSlugFromLocation()) {
+              cleanUrlToRoute('dashboard');
+            }
+            return;
+          }
+
           const metaLang = session.user.user_metadata?.preferred_language as LanguageCode | undefined;
           const hasExplicitLang = Boolean(metaLang && SUPPORTED_LANGUAGES.some((l) => l.code === metaLang));
           const profile = buildAuthUserFromSessionUser(session.user, languageRef.current);
           if (hasExplicitLang && metaLang) {
             setLanguage(metaLang);
           }
+
+          if (typeof window !== 'undefined') {
+            window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_PREFIX);
+            const userBizKey = getSelectedBusinessStorageKey(session.user.id);
+            const savedBizId = userBizKey ? window.localStorage.getItem(userBizKey) : null;
+            setRequestedBusinessId(savedBizId);
+          }
+
+          restoreIntendedDestination();
+          authUserRef.current = profile;
+          authModeRef.current = profile.mode;
+          screenModeRef.current = 'workspace';
           setAccessToken(session.access_token);
-          setAuthUser((prev) => {
-            if (eventName === 'TOKEN_REFRESHED' && prev?.mode === 'supabase' && prev.id === profile.id) {
-              return prev;
-            }
-            return profile;
-          });
+          setAuthUser(profile);
           setAuthBannerMsg(null);
           setAuthInfoMsg(null);
           setScreenMode('workspace');
@@ -715,17 +829,18 @@ export function App() {
         setAccessToken(null);
         if (eventName === 'SIGNED_OUT') {
           const wasSupabase = authModeRef.current === 'supabase';
+          const wasManual = manualSignOutRef.current;
+          manualSignOutRef.current = false;
           loadedWorkspaceKeyRef.current = null;
           setAuthUser((prev) => (prev?.mode === 'demo' ? prev : null));
           setSnapshot(null);
           setNeedsBusinessSetup(false);
-          if (wasSupabase && !manualSignOutRef.current) {
+          if (wasSupabase && !wasManual) {
             setAuthBannerMsg('Your session has expired. Please sign in again.');
             setAuthInitialView('login');
             setScreenMode('auth');
             cleanUrlToRoute('login');
           }
-          manualSignOutRef.current = false;
         } else {
           setAuthUser((prev) => (prev?.mode === 'demo' ? prev : null));
         }
@@ -746,40 +861,32 @@ export function App() {
         });
         unsubscribeSupabase = () => sub.subscription.unsubscribe();
 
-        // Await GoTrueClient's initialize() directly so any URL/PKCE callback error is preserved
+        // Await GoTrueClient's initialize() directly so any URL callback error is preserved
         // rather than swallowed by getSession().
         const initResult = await supabase.auth.initialize().catch((err) => ({ error: err }));
         if (!mounted) return;
 
-        // Support Supabase custom email templates using ?token_hash=...&type=signup|recovery|email
-        if (callbackInfo.tokenHash && callbackInfo.otpType && !callbackInfo.errorText) {
-          const validOtpTypes: EmailOtpType[] = ['signup', 'recovery', 'email', 'magiclink', 'email_change', 'invite'];
-          const otpType = validOtpTypes.includes(callbackInfo.otpType as EmailOtpType)
-            ? (callbackInfo.otpType as EmailOtpType)
-            : 'email';
+        // Support Supabase password recovery links using ?token_hash=...&type=recovery
+        if (callbackInfo.tokenHash && callbackInfo.otpType === 'recovery' && !callbackInfo.errorText) {
           const { data: otpData, error: otpError } = await supabase.auth.verifyOtp({
             token_hash: callbackInfo.tokenHash,
-            type: otpType,
+            type: 'recovery',
           });
           if (!mounted) return;
           if (otpError) {
-            setAuthBannerMsg(mapAuthError(otpError, otpType === 'recovery' ? 'recovery' : 'verify'));
-            const fallbackView = otpType === 'recovery' ? 'forgot' : 'login';
-            setAuthInitialView(fallbackView);
+            setAuthBannerMsg(mapAuthError(otpError, 'recovery'));
+            setAuthInitialView('forgot');
             setScreenMode('auth');
-            cleanUrlToRoute(otpType === 'recovery' ? 'forgot-password' : 'login');
+            cleanUrlToRoute('forgot-password');
             setAuthChecking(false);
             return;
           }
-          if (otpType === 'recovery') {
-            passwordRecoveryModeRef.current = true;
-          }
+          passwordRecoveryModeRef.current = true;
           if (otpData.session) {
-            applySession(otpData.session, otpType === 'recovery' ? 'PASSWORD_RECOVERY' : 'SIGNED_IN');
+            applySession(otpData.session, 'PASSWORD_RECOVERY');
             setAuthChecking(false);
             return;
           }
-          setAuthInfoMsg('Email verified successfully. Sign in below to access your workspace.');
           setAuthInitialView('login');
           setScreenMode('auth');
           cleanUrlToRoute('login');
@@ -791,24 +898,43 @@ export function App() {
         if (!mounted) return;
 
         if (!callbackInfo.errorText && data.session) {
-          applySession(data.session, callbackInfo.isRecovery ? 'PASSWORD_RECOVERY' : undefined);
+          let activeSession: Session = data.session;
+          const expiresAtMs =
+            typeof activeSession.expires_at === 'number' ? activeSession.expires_at * 1000 : null;
+          const needsProactiveRefresh = Boolean(expiresAtMs && expiresAtMs <= Date.now() + 60_000);
+
+          if (needsProactiveRefresh && !callbackInfo.isRecovery) {
+            const refreshRes = await supabase.auth
+              .refreshSession()
+              .catch((refreshErr) => ({ data: { session: null }, error: refreshErr }));
+            if (!mounted) return;
+            if (refreshRes.data?.session) {
+              activeSession = refreshRes.data.session;
+            } else if (refreshRes.error && isTerminalRefreshTokenError(refreshRes.error)) {
+              manualSignOutRef.current = true;
+              await supabase.auth.signOut().catch(() => {});
+              window.setTimeout(() => {
+                manualSignOutRef.current = false;
+              }, 250);
+              setAuthBannerMsg('Your authentication session has expired. Please sign in again.');
+              setAuthInitialView('login');
+              setScreenMode('auth');
+              cleanUrlToRoute('login');
+              setAuthChecking(false);
+              return;
+            }
+          }
+
+          applySession(activeSession, callbackInfo.isRecovery ? 'PASSWORD_RECOVERY' : undefined);
           setAuthChecking(false);
           return;
         }
 
         const initError = (initResult as { error?: unknown } | null)?.error || error || null;
         if (initError && callbackInfo.hasAuthParams) {
-          const errStr =
-            initError instanceof Error ? initError.message.toLowerCase() : String(initError).toLowerCase();
-          if (
-            pkceCode &&
-            !callbackInfo.isRecovery &&
-            (errStr.includes('code verifier') || errStr.includes('code_verifier') || errStr.includes('pkce'))
-          ) {
-            setAuthBannerMsg(mapAuthError(initError, callbackInfo.isCallbackRoute ? 'oauth' : 'verify'));
-          } else {
-            setAuthBannerMsg(mapAuthError(initError, callbackInfo.isRecovery ? 'recovery' : 'oauth'));
-          }
+          setAuthBannerMsg(
+            mapAuthError(initError, callbackInfo.isRecovery ? 'recovery' : GOOGLE_SIGN_IN_ENABLED ? 'oauth' : 'login')
+          );
           setAuthInitialView(callbackInfo.isRecovery ? 'forgot' : 'login');
           setScreenMode('auth');
           cleanUrlToRoute(callbackInfo.isRecovery ? 'forgot-password' : 'login');
@@ -816,9 +942,6 @@ export function App() {
           return;
         }
 
-        // If ?code= is still present and initialize() skipped exchange (e.g. GoTrue _isPKCECallback
-        // saw no verifier or URL hadn't been consumed yet), run exchangeCodeForSession explicitly once
-        // so either the session establishes cleanly or the exact PKCE error surfaces immediately.
         if (pkceCode && !callbackInfo.errorText) {
           const exchRes = await supabase.auth
             .exchangeCodeForSession(pkceCode)
@@ -829,9 +952,9 @@ export function App() {
             setAuthChecking(false);
             return;
           }
-          const exchErr = exchRes.error || new Error('PKCE code verifier not found in storage.');
+          const exchErr = exchRes.error || new Error('Authentication callback session could not be restored.');
           setAuthBannerMsg(
-            mapAuthError(exchErr, callbackInfo.isRecovery ? 'recovery' : 'oauth')
+            mapAuthError(exchErr, callbackInfo.isRecovery ? 'recovery' : GOOGLE_SIGN_IN_ENABLED ? 'oauth' : 'login')
           );
           setAuthInitialView(callbackInfo.isRecovery ? 'forgot' : 'login');
           setScreenMode('auth');
@@ -841,9 +964,15 @@ export function App() {
         }
       }
 
-      // If opened in a standalone browser tab from an embedded preview (?oauth=google),
-      // trigger Supabase Google OAuth directly in this top-level tab.
-      if (supabase && callbackInfo.autoGoogleOAuth && !isEmbeddedFrame() && !callbackInfo.errorText && !pkceCode) {
+      // Google OAuth standalone launch is skipped while GOOGLE_SIGN_IN_ENABLED is false.
+      if (
+        GOOGLE_SIGN_IN_ENABLED &&
+        supabase &&
+        callbackInfo.autoGoogleOAuth &&
+        !isEmbeddedFrame() &&
+        !callbackInfo.errorText &&
+        !pkceCode
+      ) {
         setAuthInitialView(callbackInfo.requestedAuthView === 'register' ? 'register' : 'login');
         setScreenMode('auth');
         cleanUrlToRoute(callbackInfo.requestedAuthView === 'register' ? 'signup' : 'login');
@@ -871,7 +1000,6 @@ export function App() {
       if (callbackInfo.errorText) {
         cleanUrlToRoute(callbackInfo.isRecovery ? 'forgot-password' : 'login');
       } else if (callbackInfo.isCallbackRoute) {
-        setAuthBannerMsg('Authentication callback did not include a verified session. Please sign in or try again.');
         setAuthInitialView('login');
         setScreenMode('auth');
         cleanUrlToRoute('login');
@@ -882,7 +1010,7 @@ export function App() {
         setScreenMode('auth');
         cleanUrlToRoute('forgot-password');
       } else if (callbackInfo.routeName === 'dashboard') {
-        // Protect /dashboard when unauthenticated
+        // Protect /dashboard when unauthenticated while preserving intended module in sessionStorage
         setAuthInitialView('login');
         setScreenMode('auth');
         cleanUrlToRoute('login');
@@ -1026,18 +1154,24 @@ export function App() {
   };
 
   const handleSignOut = async () => {
+    const currentUserId = authUser?.id;
     manualSignOutRef.current = true;
     passwordRecoveryModeRef.current = false;
+    clearIntendedDestination();
     const supabase = getSupabaseBrowserClient();
     try {
       if (authUser?.mode === 'supabase' && supabase) {
         await supabase.auth.signOut().catch(() => {});
       }
     } finally {
-      manualSignOutRef.current = false;
+      window.setTimeout(() => {
+        manualSignOutRef.current = false;
+      }, 250);
     }
     if (typeof window !== 'undefined') {
-      window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_KEY);
+      const storageKey = getSelectedBusinessStorageKey(currentUserId);
+      if (storageKey) window.localStorage.removeItem(storageKey);
+      window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_PREFIX);
     }
     loadedWorkspaceKeyRef.current = null;
     setRequestedBusinessId(null);
@@ -1112,11 +1246,17 @@ export function App() {
         throw new Error('Business setup succeeded, but workspace data could not be loaded.');
       }
 
+      if (authUser) {
+        loadedWorkspaceKeyRef.current = `${json.snapshot.mode}:${authUser.id}:${json.snapshot.business.id}`;
+      }
       setSnapshot(json.snapshot);
       setNeedsBusinessSetup(false);
       setRequestedBusinessId(json.snapshot.business.id);
       if (typeof window !== 'undefined') {
-        window.localStorage.setItem(SELECTED_BUSINESS_STORAGE_KEY, json.snapshot.business.id);
+        const storageKey = getSelectedBusinessStorageKey(authUser?.id);
+        if (storageKey) {
+          window.localStorage.setItem(storageKey, json.snapshot.business.id);
+        }
       }
       setAuthUser((prev) =>
         prev
@@ -1153,8 +1293,11 @@ export function App() {
 
   if (authChecking) {
     return (
-      <div className="min-h-screen vv-page-canvas flex items-center justify-center text-sm text-[#4A321F]">
-        {t.common.loading}
+      <div className="min-h-screen vv-page-canvas flex items-center justify-center p-6 text-[#4A321F]">
+        <div className="vv-surface-3d rounded-3xl px-6 py-5 flex items-center gap-3.5 text-sm font-medium">
+          <div className="w-5 h-5 rounded-full border-2 border-orange-600 border-t-transparent animate-spin shrink-0" />
+          <span>{t.common.loading}</span>
+        </div>
       </div>
     );
   }
@@ -1218,13 +1361,13 @@ export function App() {
             setAuthUser(profile);
             setActiveModule('overview');
             setScreenMode('workspace');
-            replaceRouteUrl('dashboard');
+            replaceRouteUrl('dashboard', false);
           } else {
             setAuthBannerMsg(null);
             setAuthInfoMsg('Your password has been updated. Sign in with your new password.');
             setAuthInitialView('login');
             setScreenMode('auth');
-            replaceRouteUrl('login');
+            replaceRouteUrl('login', false);
           }
         }}
         onAuthenticated={async (profile, tokenOverride) => {
@@ -1241,12 +1384,41 @@ export function App() {
             const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
             resolvedToken = data.session?.access_token || null;
           }
+
+          if (
+            authUserRef.current?.mode === 'supabase' &&
+            authUserRef.current.id === profile.id &&
+            screenModeRef.current === 'workspace'
+          ) {
+            if (resolvedToken) {
+              setAccessToken(resolvedToken);
+            }
+            replaceRouteUrl('dashboard', false);
+            return;
+          }
+
+          if (typeof window !== 'undefined') {
+            window.localStorage.removeItem(SELECTED_BUSINESS_STORAGE_PREFIX);
+            const storageKey = getSelectedBusinessStorageKey(profile.id);
+            const savedBiz = storageKey ? window.localStorage.getItem(storageKey) : null;
+            setRequestedBusinessId(savedBiz);
+          }
+
+          const dest = consumeIntendedDestination();
+          authUserRef.current = profile;
+          authModeRef.current = profile.mode;
+          screenModeRef.current = 'workspace';
           setAccessToken(resolvedToken);
           setAuthUser(profile);
           setLanguage(profile.preferredLanguage);
-          setActiveModule('overview');
+          if (dest?.module && isAppModuleId(dest.module)) {
+            setActiveModule(dest.module);
+          }
+          if (dest?.reminderId) {
+            setHighlightReminderId(dest.reminderId);
+          }
           setScreenMode('workspace');
-          replaceRouteUrl('dashboard', true);
+          replaceRouteUrl('dashboard', false);
         }}
       />
     );
@@ -1399,7 +1571,10 @@ export function App() {
       onSelectBusiness={(bizId) => {
         setRequestedBusinessId(bizId);
         if (typeof window !== 'undefined') {
-          window.localStorage.setItem(SELECTED_BUSINESS_STORAGE_KEY, bizId);
+          const storageKey = getSelectedBusinessStorageKey(authUser.id);
+          if (storageKey) {
+            window.localStorage.setItem(storageKey, bizId);
+          }
         }
       }}
       onSignOut={handleSignOut}
