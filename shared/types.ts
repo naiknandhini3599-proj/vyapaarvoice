@@ -544,12 +544,21 @@ export interface PublicStorefrontPayload {
 export interface SystemDiagnostics {
   geminiConfigured: boolean;
   speechConfigured?: boolean;
-  firebaseAuthConfigured?: boolean;
   supabaseConfigured: boolean;
   supabaseAdminConfigured: boolean;
   supabaseAuthReachable?: boolean;
   googleAuthEnabled?: boolean;
   supabaseSchemaReady: boolean;
+  activeDatabaseBackend?: 'postgres' | 'mongodb';
+  databaseReady?: boolean;
+  mongodb?: {
+    configured: boolean;
+    connected: boolean;
+    dbName: string;
+    latencyMs?: number;
+    collectionsCount?: number;
+    error?: string;
+  };
   adminSupportConfigured?: boolean;
   localPersistenceEnabled?: boolean;
   pushConfigured?: boolean;
@@ -558,6 +567,7 @@ export interface SystemDiagnostics {
   pushError?: string;
   reminderSchedulerStatus?: 'running' | 'disabled_not_configured' | 'disabled_config_error';
   serviceWorkerExpectedPath?: string;
+  appUrl?: string;
   missingTables?: string[];
   schemaError?: string;
   viteHmrMode: string;
@@ -574,7 +584,7 @@ export interface AuthUserProfile {
   businessType: string;
   businessLocation: string;
   mode: 'supabase' | 'demo';
-  authProvider?: 'firebase' | 'supabase' | 'demo';
+  authProvider?: 'supabase' | 'demo';
 }
 
 export type AppModuleId =

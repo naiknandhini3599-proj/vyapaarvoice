@@ -976,6 +976,7 @@ export interface CreateSaleInput {
   source?: 'voice' | 'manual';
   voiceTranscript?: string;
   notes?: string;
+  idempotencyKey?: string;
   items: {
     productId?: string;
     productName: string;

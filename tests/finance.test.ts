@@ -571,14 +571,88 @@ test('Public storefront ordering reserves stock, completes to sale without doubl
   assert.equal(rejectedSnap.products.find((p) => p.id === prod.id)?.availableStock, 8);
 });
 
-test('authHelpers maps OAuth error scenarios clearly and defaults standalone in non-browser context', async () => {
-  const { getAppBasePath, isEmbeddedFrame, mapAuthError } = await import('../src/lib/authHelpers.ts');
+test('authHelpers canonical URLs, SPA auth routes, and Supabase error mapping work reliably', async () => {
+  const {
+    buildAppRoutePath,
+    getAppBasePath,
+    getCanonicalAppOrigin,
+    getEmailVerificationRedirectUrl,
+    getOAuthCallbackUrl,
+    getPasswordResetRedirectUrl,
+    isEmbeddedFrame,
+    mapAuthError,
+    parseAppRoute,
+    sanitizeOriginUrl,
+    setRuntimeAppUrl,
+  } = await import('../src/lib/authHelpers.ts');
 
   assert.equal(isEmbeddedFrame(), false);
   assert.equal(getAppBasePath(), '/');
 
+  // Reject aistudio.google.com and malformed URLs
+  assert.equal(sanitizeOriginUrl('https://aistudio.google.com/apps/drive/123'), null);
+  assert.equal(sanitizeOriginUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeOriginUrl('https://app.vyapaarvoice.in/auth/callback'), 'https://app.vyapaarvoice.in');
+
+  // Prefer shared/production origin over temporary ais-dev preview URL when running in live browser
+  setRuntimeAppUrl('https://ais-dev-demo-123.asia-northeast1.run.app');
+  assert.equal(
+    getCanonicalAppOrigin('https://ais-pre-demo-123.asia-northeast1.run.app'),
+    'https://ais-pre-demo-123.asia-northeast1.run.app'
+  );
+  // Explicit production APP_URL overrides ais-dev browser origin
+  setRuntimeAppUrl('https://vyapaarvoice.in');
+  assert.equal(
+    getCanonicalAppOrigin('https://ais-dev-demo-123.asia-northeast1.run.app'),
+    'https://vyapaarvoice.in'
+  );
+  assert.equal(getCanonicalAppOrigin(), 'https://vyapaarvoice.in');
+  assert.equal(getOAuthCallbackUrl(), 'https://vyapaarvoice.in/auth/callback');
+  assert.equal(getEmailVerificationRedirectUrl(), 'https://vyapaarvoice.in/auth/callback');
+  assert.equal(getPasswordResetRedirectUrl(), 'https://vyapaarvoice.in/reset-password');
+
+  // Route parsing & building across all canonical auth/dashboard/storefront paths
+  assert.deepEqual(parseAppRoute('/'), { route: 'landing' });
+  assert.deepEqual(parseAppRoute('/login'), { route: 'login' });
+  assert.deepEqual(parseAppRoute('/signup'), { route: 'signup' });
+  assert.deepEqual(parseAppRoute('/forgot-password'), { route: 'forgot-password' });
+  assert.deepEqual(parseAppRoute('/reset-password'), { route: 'reset-password' });
+  assert.deepEqual(parseAppRoute('/auth/callback'), { route: 'auth-callback' });
+  assert.deepEqual(parseAppRoute('/dashboard'), { route: 'dashboard' });
+  assert.deepEqual(parseAppRoute('/store/sharma-kirana-pune'), {
+    route: 'store',
+    storeSlug: 'sharma-kirana-pune',
+  });
+  assert.deepEqual(parseAppRoute('/vyapaar/login', '/vyapaar/'), { route: 'login' });
+
+  assert.equal(buildAppRoutePath('login'), '/login');
+  assert.equal(buildAppRoutePath('signup'), '/signup');
+  assert.equal(buildAppRoutePath('forgot-password'), '/forgot-password');
+  assert.equal(buildAppRoutePath('reset-password'), '/reset-password');
+  assert.equal(buildAppRoutePath('auth-callback'), '/auth/callback');
+  assert.equal(buildAppRoutePath('dashboard'), '/dashboard');
+  assert.equal(buildAppRoutePath('store', 'sharma-kirana-pune'), '/store/sharma-kirana-pune');
+
+  // Supabase Auth error mapping across signup, login, verification, OAuth, rate limits, CAPTCHA, and recovery
+  assert.match(mapAuthError('Invalid login credentials', 'login'), /Incorrect email or password/i);
+  assert.match(mapAuthError('Email not confirmed', 'login'), /verify your email/i);
+  assert.match(mapAuthError('User already registered', 'register'), /already exists/i);
+  assert.match(mapAuthError('Error sending confirmation email', 'register'), /SMTP|email/i);
+  assert.match(
+    mapAuthError({ code: 'over_email_send_rate_limit', message: 'Email rate limit exceeded' }, 'register'),
+    /default mailer|SMTP|emails per hour/i
+  );
+  assert.match(
+    mapAuthError({ code: 'over_request_rate_limit', message: 'Too many requests' }, 'register'),
+    /60 seconds/i
+  );
+  assert.match(mapAuthError('captcha verification process failed', 'register'), /CAPTCHA/i);
+  assert.match(mapAuthError({ code: 'otp_expired', message: 'Email link is invalid or has expired' }, 'verify'), /expired/i);
   assert.match(mapAuthError('access_denied', 'oauth'), /cancelled/i);
-  assert.match(mapAuthError('both auth code and code verifier should be non-empty (PKCE)', 'oauth'), /verification expired/i);
+  assert.match(mapAuthError('both auth code and code verifier should be non-empty (PKCE)', 'oauth'), /PKCE|code verifier/i);
+  assert.match(mapAuthError('invalid_grant: code has expired', 'oauth'), /expired or was already used/i);
+  assert.match(mapAuthError('both auth code and code verifier should be non-empty (PKCE)', 'verify'), /different browser or tab/i);
+  assert.match(mapAuthError('both auth code and code verifier should be non-empty (PKCE)', 'recovery'), /new reset link/i);
   assert.match(mapAuthError('redirect_to URL is not allowed', 'oauth'), /allowlisted/i);
   assert.match(mapAuthError('Unsupported provider: provider is not enabled', 'oauth'), /not enabled/i);
   assert.match(mapAuthError(new Error('Failed to fetch'), 'oauth'), /Network error/i);
@@ -589,52 +663,72 @@ test('authHelpers maps OAuth error scenarios clearly and defaults standalone in 
   secErr.name = 'SecurityError';
   assert.doesNotMatch(mapAuthError(secErr, 'oauth'), /embedded preview frames/i);
 
-  // Firebase Authentication error codes
-  assert.match(mapAuthError({ code: 'auth/popup-closed-by-user', message: 'Firebase: Error' }, 'oauth'), /cancelled/i);
-  assert.match(mapAuthError({ code: 'auth/popup-blocked', message: 'Firebase: Error' }, 'oauth'), /popup/i);
-  assert.match(mapAuthError({ code: 'auth/unauthorized-domain', message: 'Firebase: Error' }, 'oauth'), /Authorized domains/i);
-  assert.match(mapAuthError({ code: 'auth/operation-not-allowed', message: 'Firebase: Error' }, 'oauth'), /not enabled/i);
-  assert.match(mapAuthError({ code: 'auth/network-request-failed', message: 'Firebase: Error' }, 'oauth'), /Network error/i);
-  assert.match(mapAuthError({ code: 'auth/user-disabled', message: 'Firebase: Error' }, 'oauth'), /disabled/i);
-  assert.match(mapAuthError({ code: 'auth/user-token-expired', message: 'Firebase: Error' }, 'oauth'), /expired/i);
+  const { getActiveBrowserOrigin } = await import('../src/lib/authHelpers.ts');
+  assert.equal(getActiveBrowserOrigin('https://ais-dev-abc.asia-northeast1.run.app/login'), 'https://ais-dev-abc.asia-northeast1.run.app');
+  assert.equal(getActiveBrowserOrigin('https://aistudio.google.com/apps/drive/123'), undefined);
 });
 
-test('Server Firebase verifier loads project config, detects Firebase JWTs, and rejects forged/invalid tokens', async () => {
-  const { getFirebaseProjectId, looksLikeFirebaseIdToken, verifyFirebaseIdToken } = await import('../server/firebase.ts');
+test('Server Supabase helper validates canonical APP_URL, rejects AI Studio URLs, handles proxied HMR, and returns 503 when unconfigured', async () => {
+  const {
+    isViteHmrDisabled,
+    resolveAuthenticatedUser,
+    resolveCanonicalAppUrl,
+    sanitizeConfiguredAppUrl,
+    WorkspaceServiceError,
+  } = await import('../server/supabase.ts');
 
-  const projectId = getFirebaseProjectId();
-  assert.ok(projectId && projectId.length > 0);
+  assert.equal(sanitizeConfiguredAppUrl('https://aistudio.google.com/apps/drive/abc'), null);
+  assert.equal(sanitizeConfiguredAppUrl('https://ais-pre-xyz.asia-northeast1.run.app/'), 'https://ais-pre-xyz.asia-northeast1.run.app');
 
-  const fakeFirebasePayload = Buffer.from(
-    JSON.stringify({
-      iss: `https://securetoken.google.com/${projectId}`,
-      aud: projectId,
-      sub: 'firebase-uid-123',
-      exp: Math.floor(Date.now() / 1000) + 3600,
-    })
-  ).toString('base64url');
-  const fakeHeader = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
-  const forgedFirebaseJwt = `${fakeHeader}.${fakeFirebasePayload}.invalidsignature`;
+  const origAppUrl = process.env.APP_URL;
+  const origDisableHmr = process.env.DISABLE_HMR;
+  const origEnableHmr = process.env.ENABLE_HMR;
+  const origSupaUrl = process.env.SUPABASE_URL;
+  const origSupaAnon = process.env.SUPABASE_ANON_KEY;
+  const origSupaSvc = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const origViteSupaUrl = process.env.VITE_SUPABASE_URL;
+  const origViteSupaAnon = process.env.VITE_SUPABASE_ANON_KEY;
+  try {
+    process.env.APP_URL = 'https://ais-dev-abc.asia-northeast1.run.app';
+    delete process.env.DISABLE_HMR;
+    delete process.env.ENABLE_HMR;
+    assert.equal(resolveCanonicalAppUrl(), 'https://ais-dev-abc.asia-northeast1.run.app');
+    assert.equal(isViteHmrDisabled(), true);
 
-  const nonFirebasePayload = Buffer.from(
-    JSON.stringify({
-      iss: 'https://example.supabase.co/auth/v1',
-      aud: 'authenticated',
-      sub: 'supabase-uid-123',
-    })
-  ).toString('base64url');
-  const nonFirebaseJwt = `${fakeHeader}.${nonFirebasePayload}.sig`;
+    process.env.APP_URL = 'https://aistudio.google.com/apps/123';
+    assert.equal(resolveCanonicalAppUrl(), '');
 
-  assert.equal(looksLikeFirebaseIdToken(forgedFirebaseJwt), true);
-  assert.equal(looksLikeFirebaseIdToken(nonFirebaseJwt), false);
-
-  const emptyRes = await verifyFirebaseIdToken('');
-  assert.equal(emptyRes.decoded, null);
-  assert.equal(emptyRes.errorCode, 'MISSING_TOKEN');
-
-  const forgedRes = await verifyFirebaseIdToken(forgedFirebaseJwt);
-  assert.equal(forgedRes.decoded, null);
-  assert.ok(forgedRes.errorCode === 'INVALID_FIREBASE_TOKEN' || forgedRes.errorCode === 'FIREBASE_TOKEN_EXPIRED');
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_ANON_KEY;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    delete process.env.VITE_SUPABASE_URL;
+    delete process.env.VITE_SUPABASE_ANON_KEY;
+    await assert.rejects(
+      () =>
+        resolveAuthenticatedUser({
+          headers: { authorization: 'Bearer test-jwt-token' },
+        } as unknown as import('express').Request),
+      (err: unknown) =>
+        err instanceof WorkspaceServiceError && err.statusCode === 503 && err.code === 'AUTH_NOT_CONFIGURED'
+    );
+  } finally {
+    if (origAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = origAppUrl;
+    if (origDisableHmr === undefined) delete process.env.DISABLE_HMR;
+    else process.env.DISABLE_HMR = origDisableHmr;
+    if (origEnableHmr === undefined) delete process.env.ENABLE_HMR;
+    else process.env.ENABLE_HMR = origEnableHmr;
+    if (origSupaUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = origSupaUrl;
+    if (origSupaAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = origSupaAnon;
+    if (origSupaSvc === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = origSupaSvc;
+    if (origViteSupaUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = origViteSupaUrl;
+    if (origViteSupaAnon === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = origViteSupaAnon;
+  }
 });
 
 test('VAPID configuration validation handles valid, missing, malformed, mismatched, and quoted keys safely', async () => {

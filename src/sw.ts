@@ -51,9 +51,6 @@ registerRoute(
     url.pathname.endsWith('/sw.js') ||
     url.pathname.endsWith('/dev-sw.js') ||
     url.hostname.endsWith('.supabase.co') ||
-    url.hostname.endsWith('.firebaseapp.com') ||
-    url.hostname === 'identitytoolkit.googleapis.com' ||
-    url.hostname === 'securetoken.googleapis.com' ||
     url.hostname === 'generativelanguage.googleapis.com',
   new NetworkOnly()
 );

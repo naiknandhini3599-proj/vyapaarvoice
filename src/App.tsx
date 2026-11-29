@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Session } from '@supabase/supabase-js';
-import type { User as FirebaseUser } from 'firebase/auth';
+import type { EmailOtpType, Session } from '@supabase/supabase-js';
 import type {
   AppModuleId,
   AuthUserProfile,
@@ -11,18 +10,14 @@ import type {
 } from '../shared/types.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from './i18n/translations.ts';
 import { apiFetchJson, ApiRequestError } from './lib/api.ts';
-import { getAppBasePath, isEmbeddedFrame, mapAuthError } from './lib/authHelpers.ts';
 import {
-  clearPendingFirebaseRedirect,
-  consumeFirebaseRedirectResult,
-  firebaseSignOut,
-  getFirebaseAuthClient,
-  getFreshFirebaseIdToken,
-  initFirebaseRuntimeConfig,
-  isFirebaseClientConfigured,
-  signInWithFirebaseGoogle,
-  subscribeFirebaseIdToken,
-} from './lib/firebaseAuth.ts';
+  buildAppRoutePath,
+  getAppBasePath,
+  getOAuthCallbackUrl,
+  isEmbeddedFrame,
+  mapAuthError,
+  parseAppRoute,
+} from './lib/authHelpers.ts';
 import { getSupabaseBrowserClient, initSupabaseRuntimeConfig } from './lib/supabase.ts';
 import {
   listOutboxItems,
@@ -64,35 +59,60 @@ import { CardStorefrontOpsView } from './components/views/CardStorefrontOpsView.
 
 function readStoreSlugFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
-  const pathMatch = window.location.pathname.match(/^\/store\/([^/?#]+)/);
-  if (pathMatch?.[1]) {
-    try {
-      return decodeURIComponent(pathMatch[1]);
-    } catch {
-      return pathMatch[1];
-    }
+  const route = parseAppRoute(window.location.pathname);
+  if (route.route === 'store' && route.storeSlug) {
+    return route.storeSlug;
   }
   const sp = new URLSearchParams(window.location.search);
   return sp.get('store');
 }
 
 type ScreenViewMode = 'landing' | 'auth' | 'workspace';
+type AuthViewMode = 'login' | 'register' | 'forgot' | 'recovery';
 
 const SELECTED_BUSINESS_STORAGE_KEY = 'vv_selected_business_id';
 
+function replaceRouteUrl(
+  route: 'landing' | 'login' | 'signup' | 'forgot-password' | 'reset-password' | 'dashboard',
+  push = false
+) {
+  if (typeof window === 'undefined') return;
+  const targetPath = buildAppRoutePath(route);
+  const currentFull = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  if (currentFull !== targetPath) {
+    if (push) {
+      window.history.pushState({}, '', targetPath);
+    } else {
+      window.history.replaceState({}, '', targetPath);
+    }
+  }
+}
+
 function readCallbackParams(): {
+  routeName: ReturnType<typeof parseAppRoute>['route'];
   isCallbackRoute: boolean;
+  isResetRoute: boolean;
   hasAuthParams: boolean;
   isRecovery: boolean;
+  pkceCode: string | null;
+  tokenHash: string | null;
+  otpType: string | null;
+  hasHashAccessToken: boolean;
   autoGoogleOAuth: boolean;
-  requestedAuthView: 'login' | 'register';
+  requestedAuthView: AuthViewMode;
   errorText: string | null;
 } {
   if (typeof window === 'undefined') {
     return {
+      routeName: 'landing',
       isCallbackRoute: false,
+      isResetRoute: false,
       hasAuthParams: false,
       isRecovery: false,
+      pkceCode: null,
+      tokenHash: null,
+      otpType: null,
+      hasHashAccessToken: false,
       autoGoogleOAuth: false,
       requestedAuthView: 'login',
       errorText: null,
@@ -102,10 +122,9 @@ function readCallbackParams(): {
   const hashRaw = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash;
   const hashParams = new URLSearchParams(hashRaw);
 
-  const basePrefix = getAppBasePath() === '/' ? '' : getAppBasePath().slice(0, -1);
-  const isCallbackRoute =
-    window.location.pathname === '/auth/callback' ||
-    (Boolean(basePrefix) && window.location.pathname === `${basePrefix}/auth/callback`);
+  const parsedRoute = parseAppRoute(window.location.pathname);
+  const isCallbackRoute = parsedRoute.route === 'auth-callback';
+  const isResetRoute = parsedRoute.route === 'reset-password';
 
   const rawError =
     searchParams.get('error_description') ||
@@ -113,16 +132,23 @@ function readCallbackParams(): {
     searchParams.get('error') ||
     hashParams.get('error');
 
+  const errorCode = searchParams.get('error_code') || hashParams.get('error_code');
   const typeParam = searchParams.get('type') || hashParams.get('type');
+  const pkceCode = searchParams.get('code');
+  const tokenHash = searchParams.get('token_hash');
   const oauthParam = searchParams.get('oauth');
   const authViewParam = searchParams.get('auth');
+  const hasHashAccessToken = hashParams.has('access_token');
+
+  const isRecovery = isResetRoute || typeParam === 'recovery';
 
   const hasAuthParams =
     isCallbackRoute ||
-    searchParams.has('code') ||
+    Boolean(pkceCode) ||
+    Boolean(tokenHash) ||
     searchParams.has('error') ||
     searchParams.has('error_description') ||
-    hashParams.has('access_token') ||
+    hasHashAccessToken ||
     hashParams.has('error') ||
     hashParams.has('error_description') ||
     typeParam === 'recovery' ||
@@ -130,18 +156,38 @@ function readCallbackParams(): {
     authViewParam === 'login' ||
     authViewParam === 'register';
 
+  let requestedAuthView: AuthViewMode = 'login';
+  if (isResetRoute || typeParam === 'recovery') {
+    requestedAuthView = 'recovery';
+  } else if (parsedRoute.route === 'signup' || authViewParam === 'register') {
+    requestedAuthView = 'register';
+  } else if (parsedRoute.route === 'forgot-password') {
+    requestedAuthView = 'forgot';
+  } else if (parsedRoute.route === 'login' || authViewParam === 'login') {
+    requestedAuthView = 'login';
+  }
+
   let errorText: string | null = null;
-  if (rawError) {
-    const decoded = rawError.replace(/\+/g, ' ').trim();
-    errorText = mapAuthError(decoded, 'oauth');
+  if (rawError || errorCode) {
+    const decoded = (rawError || errorCode || '').replace(/\+/g, ' ').trim();
+    errorText = mapAuthError(
+      { message: decoded, code: errorCode || undefined },
+      isRecovery ? 'recovery' : oauthParam === 'google' ? 'oauth' : 'verify'
+    );
   }
 
   return {
+    routeName: parsedRoute.route,
     isCallbackRoute,
+    isResetRoute,
     hasAuthParams,
-    isRecovery: typeParam === 'recovery',
+    isRecovery,
+    pkceCode,
+    tokenHash,
+    otpType: typeParam,
+    hasHashAccessToken,
     autoGoogleOAuth: oauthParam === 'google',
-    requestedAuthView: authViewParam === 'register' ? 'register' : 'login',
+    requestedAuthView,
     errorText,
   };
 }
@@ -168,29 +214,25 @@ function buildAuthUserFromSessionUser(
   };
 }
 
-function buildAuthUserFromFirebaseUser(
-  fbUser: FirebaseUser,
-  fallbackLang: LanguageCode = 'en'
-): AuthUserProfile {
-  return {
-    id: fbUser.uid,
-    email: fbUser.email || '',
-    fullName: fbUser.displayName || fbUser.email?.split('@')[0] || 'Shop Owner',
-    mobileNumber: fbUser.phoneNumber || '',
-    preferredLanguage: fallbackLang,
-    businessName: 'My Business',
-    businessType: 'Kirana & General Store',
-    businessLocation: '',
-    mode: 'supabase',
-    authProvider: 'firebase',
-  };
+function getInitialScreenAndAuthView(): { screen: ScreenViewMode; authView: AuthViewMode } {
+  if (typeof window === 'undefined') return { screen: 'landing', authView: 'login' };
+  const parsed = parseAppRoute(window.location.pathname);
+  if (parsed.route === 'signup') return { screen: 'auth', authView: 'register' };
+  if (parsed.route === 'forgot-password') return { screen: 'auth', authView: 'forgot' };
+  if (parsed.route === 'reset-password') return { screen: 'auth', authView: 'recovery' };
+  if (parsed.route === 'login' || parsed.route === 'dashboard' || parsed.route === 'auth-callback') {
+    return { screen: 'auth', authView: 'login' };
+  }
+  return { screen: 'landing', authView: 'login' };
 }
 
 export function App() {
+  const initialRouteState = useMemo(() => getInitialScreenAndAuthView(), []);
   const [language, setLanguage] = useState<LanguageCode>('en');
-  const [screenMode, setScreenMode] = useState<ScreenViewMode>('landing');
-  const [authInitialView, setAuthInitialView] = useState<'login' | 'register' | 'recovery'>('login');
+  const [screenMode, setScreenMode] = useState<ScreenViewMode>(initialRouteState.screen);
+  const [authInitialView, setAuthInitialView] = useState<AuthViewMode>(initialRouteState.authView);
   const [authBannerMsg, setAuthBannerMsg] = useState<string | null>(null);
+  const [authInfoMsg, setAuthInfoMsg] = useState<string | null>(null);
   const [activeModule, setActiveModule] = useState<AppModuleId>(() => {
     if (typeof window === 'undefined') return 'overview';
     const sp = new URLSearchParams(window.location.search);
@@ -245,13 +287,11 @@ export function App() {
   const passwordRecoveryModeRef = useRef(false);
   const manualSignOutRef = useRef(false);
   const authModeRef = useRef<'supabase' | 'demo' | null>(null);
-  const authProviderRef = useRef<'firebase' | 'supabase' | 'demo' | null>(null);
   const languageRef = useRef<LanguageCode>(language);
   const loadedWorkspaceKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     authModeRef.current = authUser?.mode || null;
-    authProviderRef.current = authUser?.authProvider || (authUser?.mode === 'demo' ? 'demo' : null);
   }, [authUser]);
 
   useEffect(() => {
@@ -409,22 +449,39 @@ export function App() {
         }
       } catch (err) {
         if (err instanceof ApiRequestError) {
-          if (err.status === 401 && mode === 'supabase') {
-            if (authProviderRef.current === 'firebase' && !retriedFreshToken) {
-              const refreshedToken = await getFreshFirebaseIdToken(true);
-              if (refreshedToken) {
-                setAccessToken(refreshedToken);
-                await loadWorkspace(mode, refreshedToken, bizIdOverride, true);
+          if (
+            err.status === 401 &&
+            mode === 'supabase' &&
+            err.code !== 'AUTH_NOT_CONFIGURED' &&
+            err.code !== 'AUTH_UPSTREAM_UNAVAILABLE'
+          ) {
+            if (!retriedFreshToken) {
+              const supabase = getSupabaseBrowserClient();
+              const refreshRes = (await supabase?.auth.refreshSession().catch((refreshErr) => ({
+                data: { session: null },
+                error: refreshErr,
+              }))) || {
+                data: { session: null },
+                error: null,
+              };
+              if (refreshRes.data?.session?.access_token) {
+                setAccessToken(refreshRes.data.session.access_token);
+                await loadWorkspace(mode, refreshRes.data.session.access_token, bizIdOverride, true);
+                return;
+              }
+              const refreshErrMsg =
+                refreshRes.error instanceof Error
+                  ? refreshRes.error.message.toLowerCase()
+                  : String((refreshRes.error as { message?: string } | null)?.message || '').toLowerCase();
+              if (refreshErrMsg.includes('failed to fetch') || refreshErrMsg.includes('network')) {
+                setErrorMsg('Network issue while refreshing session. Check your connection and retry.');
                 return;
               }
             }
             const supabase = getSupabaseBrowserClient();
             manualSignOutRef.current = true;
             try {
-              await Promise.all([
-                firebaseSignOut().catch(() => {}),
-                supabase?.auth.signOut().catch(() => {}) || Promise.resolve(),
-              ]);
+              await (supabase?.auth.signOut().catch(() => {}) || Promise.resolve());
             } finally {
               manualSignOutRef.current = false;
             }
@@ -439,6 +496,7 @@ export function App() {
             setAuthBannerMsg('Your session expired or is no longer valid. Please sign in again.');
             setAuthInitialView('login');
             setScreenMode('auth');
+            replaceRouteUrl('login');
             return;
           }
           if (err.status === 403 && bizIdOverride) {
@@ -489,7 +547,42 @@ export function App() {
     if (typeof window === 'undefined') return;
 
     const handlePopState = () => {
-      setPublicStoreSlug(readStoreSlugFromLocation());
+      const slug = readStoreSlugFromLocation();
+      setPublicStoreSlug(slug);
+      if (!slug && typeof window !== 'undefined') {
+        const parsed = parseAppRoute(window.location.pathname);
+        if (parsed.route === 'landing') {
+          if (!authModeRef.current) {
+            setScreenMode('landing');
+          }
+        } else if (parsed.route === 'login') {
+          if (!authModeRef.current) {
+            setAuthInitialView('login');
+            setScreenMode('auth');
+          }
+        } else if (parsed.route === 'signup') {
+          if (!authModeRef.current) {
+            setAuthInitialView('register');
+            setScreenMode('auth');
+          }
+        } else if (parsed.route === 'forgot-password') {
+          if (!authModeRef.current) {
+            setAuthInitialView('forgot');
+            setScreenMode('auth');
+          }
+        } else if (parsed.route === 'reset-password') {
+          setAuthInitialView('recovery');
+          setScreenMode('auth');
+        } else if (parsed.route === 'dashboard') {
+          if (authModeRef.current) {
+            setScreenMode('workspace');
+          } else {
+            setAuthInitialView('login');
+            setScreenMode('auth');
+            replaceRouteUrl('login');
+          }
+        }
+      }
       const sp = new URLSearchParams(window.location.search);
       const mod = sp.get('module');
       const remId = sp.get('reminderId');
@@ -545,7 +638,7 @@ export function App() {
     void refreshOutboxList();
   }, [refreshOutboxList]);
 
-  // Unified Firebase Google Auth + Supabase session restoration, redirect handling & password recovery
+  // Supabase session restoration, email verification / OAuth callback handling & password recovery
   useEffect(() => {
     const callbackInfo = readCallbackParams();
     if (callbackInfo.isRecovery) {
@@ -553,91 +646,29 @@ export function App() {
     }
     if (callbackInfo.errorText) {
       setAuthBannerMsg(callbackInfo.errorText);
-      setAuthInitialView('login');
+      setAuthInitialView(callbackInfo.isRecovery ? 'forgot' : 'login');
       setScreenMode('auth');
     }
 
     let mounted = true;
     let unsubscribeSupabase: (() => void) | null = null;
-    let unsubscribeFirebase: (() => void) | null = null;
 
-    const cleanCallbackUrl = () => {
-      if (!callbackInfo.hasAuthParams || typeof window === 'undefined') return;
+    const cleanUrlToRoute = (
+      targetRoute: 'landing' | 'login' | 'signup' | 'forgot-password' | 'reset-password' | 'dashboard'
+    ) => {
+      if (typeof window === 'undefined') return;
       const sp = new URLSearchParams(window.location.search);
       const storeParam = sp.get('store');
-      const basePath = getAppBasePath();
-      const nextUrl = storeParam ? `${basePath}?store=${encodeURIComponent(storeParam)}` : basePath;
-      window.history.replaceState({}, '', nextUrl);
-    };
-
-    const applyFirebaseUser = async (fbUser: FirebaseUser): Promise<boolean> => {
-      const idToken = await fbUser.getIdToken().catch(() => null);
-      if (!mounted || !idToken) return false;
-      manualSignOutRef.current = false;
-      const profile = buildAuthUserFromFirebaseUser(fbUser, languageRef.current);
-      setAccessToken(idToken);
-      setAuthUser((prev) => {
-        if (prev?.authProvider === 'firebase' && prev.id === profile.id) {
-          return prev;
-        }
-        return profile;
-      });
-      setAuthBannerMsg(null);
-      setScreenMode('workspace');
-      return true;
+      if (storeParam) {
+        window.history.replaceState({}, '', `${getAppBasePath()}?store=${encodeURIComponent(storeParam)}`);
+        return;
+      }
+      replaceRouteUrl(targetRoute);
     };
 
     const initAuth = async () => {
-      await Promise.all([initFirebaseRuntimeConfig(), initSupabaseRuntimeConfig()]);
+      await initSupabaseRuntimeConfig();
       if (!mounted) return;
-
-      const redirectOutcome = await consumeFirebaseRedirectResult();
-      if (!mounted) return;
-
-      const firebaseAuth = getFirebaseAuthClient();
-      if (firebaseAuth) {
-        unsubscribeFirebase = subscribeFirebaseIdToken(async (fbUser) => {
-          if (!mounted) return;
-          if (fbUser) {
-            await applyFirebaseUser(fbUser);
-            cleanCallbackUrl();
-            setAuthChecking(false);
-            return;
-          }
-          if (authProviderRef.current === 'firebase') {
-            loadedWorkspaceKeyRef.current = null;
-            setAccessToken(null);
-            setAuthUser(null);
-            setSnapshot(null);
-            setNeedsBusinessSetup(false);
-            if (!manualSignOutRef.current) {
-              setAuthBannerMsg('Your session has expired. Please sign in again.');
-              setAuthInitialView('login');
-              setScreenMode('auth');
-            }
-            manualSignOutRef.current = false;
-          }
-        });
-      }
-
-      const activeFbUser = redirectOutcome.user || firebaseAuth?.currentUser || null;
-      if (activeFbUser && !callbackInfo.errorText) {
-        const applied = await applyFirebaseUser(activeFbUser);
-        if (applied) {
-          cleanCallbackUrl();
-          setAuthChecking(false);
-          return;
-        }
-      }
-
-      if (redirectOutcome.error) {
-        setAuthBannerMsg(mapAuthError(redirectOutcome.error, 'oauth'));
-        setAuthInitialView('login');
-        setScreenMode('auth');
-        cleanCallbackUrl();
-        setAuthChecking(false);
-        return;
-      }
 
       const supabase = getSupabaseBrowserClient();
       const applySession = (session: Session | null, eventName?: string) => {
@@ -649,6 +680,7 @@ export function App() {
           loadedWorkspaceKeyRef.current = null;
           setAuthInitialView('recovery');
           setScreenMode('auth');
+          cleanUrlToRoute('reset-password');
           return;
         }
 
@@ -668,12 +700,15 @@ export function App() {
             return profile;
           });
           setAuthBannerMsg(null);
+          setAuthInfoMsg(null);
           setScreenMode('workspace');
+          if (!readStoreSlugFromLocation()) {
+            cleanUrlToRoute('dashboard');
+          }
           return;
         }
 
-        // Ignore empty Supabase session notifications when the active session is Firebase or Demo Mode
-        if (authProviderRef.current === 'firebase' || authModeRef.current === 'demo') {
+        if (authModeRef.current === 'demo') {
           return;
         }
 
@@ -688,6 +723,7 @@ export function App() {
             setAuthBannerMsg('Your session has expired. Please sign in again.');
             setAuthInitialView('login');
             setScreenMode('auth');
+            cleanUrlToRoute('login');
           }
           manualSignOutRef.current = false;
         } else {
@@ -695,9 +731,7 @@ export function App() {
         }
       };
 
-      const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-      const pkceCode = searchParams?.get('code');
-      let pkceResolved = !pkceCode;
+      const pkceCode = callbackInfo.pkceCode;
 
       if (supabase) {
         const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
@@ -709,48 +743,119 @@ export function App() {
             return;
           }
           applySession(session, event);
-          if (pkceCode && (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session) {
-            pkceResolved = true;
-            cleanCallbackUrl();
-            setAuthChecking(false);
-          }
         });
         unsubscribeSupabase = () => sub.subscription.unsubscribe();
 
-        const { data, error } = await supabase.auth.getSession();
+        // Await GoTrueClient's initialize() directly so any URL/PKCE callback error is preserved
+        // rather than swallowed by getSession().
+        const initResult = await supabase.auth.initialize().catch((err) => ({ error: err }));
         if (!mounted) return;
-        if (error && callbackInfo.hasAuthParams) {
-          setAuthBannerMsg(mapAuthError(error, 'oauth'));
+
+        // Support Supabase custom email templates using ?token_hash=...&type=signup|recovery|email
+        if (callbackInfo.tokenHash && callbackInfo.otpType && !callbackInfo.errorText) {
+          const validOtpTypes: EmailOtpType[] = ['signup', 'recovery', 'email', 'magiclink', 'email_change', 'invite'];
+          const otpType = validOtpTypes.includes(callbackInfo.otpType as EmailOtpType)
+            ? (callbackInfo.otpType as EmailOtpType)
+            : 'email';
+          const { data: otpData, error: otpError } = await supabase.auth.verifyOtp({
+            token_hash: callbackInfo.tokenHash,
+            type: otpType,
+          });
+          if (!mounted) return;
+          if (otpError) {
+            setAuthBannerMsg(mapAuthError(otpError, otpType === 'recovery' ? 'recovery' : 'verify'));
+            const fallbackView = otpType === 'recovery' ? 'forgot' : 'login';
+            setAuthInitialView(fallbackView);
+            setScreenMode('auth');
+            cleanUrlToRoute(otpType === 'recovery' ? 'forgot-password' : 'login');
+            setAuthChecking(false);
+            return;
+          }
+          if (otpType === 'recovery') {
+            passwordRecoveryModeRef.current = true;
+          }
+          if (otpData.session) {
+            applySession(otpData.session, otpType === 'recovery' ? 'PASSWORD_RECOVERY' : 'SIGNED_IN');
+            setAuthChecking(false);
+            return;
+          }
+          setAuthInfoMsg('Email verified successfully. Sign in below to access your workspace.');
           setAuthInitialView('login');
           setScreenMode('auth');
+          cleanUrlToRoute('login');
+          setAuthChecking(false);
+          return;
         }
+
+        const { data, error } = await supabase.auth.getSession();
+        if (!mounted) return;
+
         if (!callbackInfo.errorText && data.session) {
-          applySession(data.session);
-          pkceResolved = true;
-          cleanCallbackUrl();
+          applySession(data.session, callbackInfo.isRecovery ? 'PASSWORD_RECOVERY' : undefined);
+          setAuthChecking(false);
+          return;
+        }
+
+        const initError = (initResult as { error?: unknown } | null)?.error || error || null;
+        if (initError && callbackInfo.hasAuthParams) {
+          const errStr =
+            initError instanceof Error ? initError.message.toLowerCase() : String(initError).toLowerCase();
+          if (
+            pkceCode &&
+            !callbackInfo.isRecovery &&
+            (errStr.includes('code verifier') || errStr.includes('code_verifier') || errStr.includes('pkce'))
+          ) {
+            setAuthBannerMsg(mapAuthError(initError, callbackInfo.isCallbackRoute ? 'oauth' : 'verify'));
+          } else {
+            setAuthBannerMsg(mapAuthError(initError, callbackInfo.isRecovery ? 'recovery' : 'oauth'));
+          }
+          setAuthInitialView(callbackInfo.isRecovery ? 'forgot' : 'login');
+          setScreenMode('auth');
+          cleanUrlToRoute(callbackInfo.isRecovery ? 'forgot-password' : 'login');
+          setAuthChecking(false);
+          return;
+        }
+
+        // If ?code= is still present and initialize() skipped exchange (e.g. GoTrue _isPKCECallback
+        // saw no verifier or URL hadn't been consumed yet), run exchangeCodeForSession explicitly once
+        // so either the session establishes cleanly or the exact PKCE error surfaces immediately.
+        if (pkceCode && !callbackInfo.errorText) {
+          const exchRes = await supabase.auth
+            .exchangeCodeForSession(pkceCode)
+            .catch((exchErr) => ({ data: { session: null }, error: exchErr }));
+          if (!mounted) return;
+          if (exchRes.data?.session) {
+            applySession(exchRes.data.session, callbackInfo.isRecovery ? 'PASSWORD_RECOVERY' : 'SIGNED_IN');
+            setAuthChecking(false);
+            return;
+          }
+          const exchErr = exchRes.error || new Error('PKCE code verifier not found in storage.');
+          setAuthBannerMsg(
+            mapAuthError(exchErr, callbackInfo.isRecovery ? 'recovery' : 'oauth')
+          );
+          setAuthInitialView(callbackInfo.isRecovery ? 'forgot' : 'login');
+          setScreenMode('auth');
+          cleanUrlToRoute(callbackInfo.isRecovery ? 'forgot-password' : 'login');
           setAuthChecking(false);
           return;
         }
       }
 
       // If opened in a standalone browser tab from an embedded preview (?oauth=google),
-      // launch Firebase Google Sign-In directly in this top-level browser tab.
-      if (callbackInfo.autoGoogleOAuth && !isEmbeddedFrame() && !callbackInfo.errorText && !pkceCode) {
-        cleanCallbackUrl();
-        setAuthInitialView(callbackInfo.requestedAuthView);
+      // trigger Supabase Google OAuth directly in this top-level tab.
+      if (supabase && callbackInfo.autoGoogleOAuth && !isEmbeddedFrame() && !callbackInfo.errorText && !pkceCode) {
+        setAuthInitialView(callbackInfo.requestedAuthView === 'register' ? 'register' : 'login');
         setScreenMode('auth');
-        if (!isFirebaseClientConfigured()) {
-          setAuthBannerMsg('Google Sign-In requires Firebase Authentication configuration.');
-          setAuthChecking(false);
-          return;
-        }
+        cleanUrlToRoute(callbackInfo.requestedAuthView === 'register' ? 'signup' : 'login');
         try {
-          const res = await signInWithFirebaseGoogle({ preferRedirect: true });
-          if (res.mode === 'popup' && res.user && mounted) {
-            await applyFirebaseUser(res.user);
-            setAuthChecking(false);
-            return;
-          }
+          const { error: oauthErr } = await supabase.auth.signInWithOAuth({
+            provider: 'google',
+            options: {
+              redirectTo: getOAuthCallbackUrl(),
+              queryParams: { access_type: 'offline', prompt: 'select_account' },
+            },
+          });
+          if (oauthErr) throw oauthErr;
           window.setTimeout(() => {
             if (mounted) setAuthChecking(false);
           }, 4000);
@@ -763,37 +868,35 @@ export function App() {
         }
       }
 
-      if (supabase && !pkceResolved && pkceCode) {
-        window.setTimeout(async () => {
-          if (!mounted || pkceResolved) return;
-          const retry = await supabase.auth.getSession().catch(() => ({ data: { session: null }, error: null }));
-          if (!mounted) return;
-          if (retry.data.session) {
-            applySession(retry.data.session);
-            pkceResolved = true;
-          } else if (!callbackInfo.errorText) {
-            setAuthBannerMsg(
-              mapAuthError(retry.error || 'Authentication callback verification expired or did not complete.', 'oauth')
-            );
-            setAuthInitialView('login');
-            setScreenMode('auth');
-          }
-          cleanCallbackUrl();
-          setAuthChecking(false);
-        }, 1800);
-        return;
-      }
-
-      if (callbackInfo.isCallbackRoute && !callbackInfo.errorText) {
-        setAuthBannerMsg('Google Sign-In did not return a verified session. Please try Continue with Google again.');
+      if (callbackInfo.errorText) {
+        cleanUrlToRoute(callbackInfo.isRecovery ? 'forgot-password' : 'login');
+      } else if (callbackInfo.isCallbackRoute) {
+        setAuthBannerMsg('Authentication callback did not include a verified session. Please sign in or try again.');
         setAuthInitialView('login');
         setScreenMode('auth');
-      } else if (callbackInfo.requestedAuthView && callbackInfo.hasAuthParams && !callbackInfo.isCallbackRoute) {
-        setAuthInitialView(callbackInfo.requestedAuthView);
+        cleanUrlToRoute('login');
+      } else if (callbackInfo.isResetRoute) {
+        passwordRecoveryModeRef.current = false;
+        setAuthBannerMsg('Open the password reset link from your email, or request a new reset link below.');
+        setAuthInitialView('forgot');
+        setScreenMode('auth');
+        cleanUrlToRoute('forgot-password');
+      } else if (callbackInfo.routeName === 'dashboard') {
+        // Protect /dashboard when unauthenticated
+        setAuthInitialView('login');
+        setScreenMode('auth');
+        cleanUrlToRoute('login');
+      } else if (callbackInfo.routeName === 'signup' || callbackInfo.requestedAuthView === 'register') {
+        setAuthInitialView('register');
+        setScreenMode('auth');
+      } else if (callbackInfo.routeName === 'forgot-password') {
+        setAuthInitialView('forgot');
+        setScreenMode('auth');
+      } else if (callbackInfo.routeName === 'login' || callbackInfo.hasAuthParams) {
+        setAuthInitialView('login');
         setScreenMode('auth');
       }
 
-      cleanCallbackUrl();
       setAuthChecking(false);
     };
 
@@ -802,7 +905,6 @@ export function App() {
     return () => {
       mounted = false;
       unsubscribeSupabase?.();
-      unsubscribeFirebase?.();
     };
   }, []);
 
@@ -882,7 +984,7 @@ export function App() {
     setLanguage(newLang);
     if (!authUser) return;
     const supabase = getSupabaseBrowserClient();
-    if (supabase && authUser.mode === 'supabase' && authUser.authProvider !== 'firebase') {
+    if (supabase && authUser.mode === 'supabase') {
       await supabase.auth.updateUser({ data: { preferred_language: newLang } }).catch(() => {});
     }
     if (snapshot) {
@@ -904,6 +1006,7 @@ export function App() {
     setSchemaNotReady(false);
     setErrorMsg(null);
     setAuthBannerMsg(null);
+    setAuthInfoMsg(null);
     setAuthUser({
       id: 'demo-preview',
       email: 'demo@vyapaarvoice.local',
@@ -919,19 +1022,16 @@ export function App() {
     setAccessToken(null);
     setActiveModule('overview');
     setScreenMode('workspace');
+    replaceRouteUrl('dashboard', true);
   };
 
   const handleSignOut = async () => {
     manualSignOutRef.current = true;
     passwordRecoveryModeRef.current = false;
-    clearPendingFirebaseRedirect();
     const supabase = getSupabaseBrowserClient();
     try {
-      if (authUser?.mode === 'supabase') {
-        await Promise.all([
-          firebaseSignOut().catch(() => {}),
-          supabase ? supabase.auth.signOut().catch(() => {}) : Promise.resolve(),
-        ]);
+      if (authUser?.mode === 'supabase' && supabase) {
+        await supabase.auth.signOut().catch(() => {});
       }
     } finally {
       manualSignOutRef.current = false;
@@ -948,9 +1048,11 @@ export function App() {
     setSchemaNotReady(false);
     setErrorMsg(null);
     setAuthBannerMsg(null);
+    setAuthInfoMsg(null);
     setActiveModule('overview');
     setAuthInitialView('login');
     setScreenMode('auth');
+    replaceRouteUrl('login', true);
   };
 
   const handleCompleteBusinessSetup = async (e: React.FormEvent) => {
@@ -975,7 +1077,7 @@ export function App() {
     setSetupBusy(true);
     try {
       const supabase = getSupabaseBrowserClient();
-      if (supabase && authUser?.authProvider !== 'firebase') {
+      if (supabase) {
         await supabase.auth
           .updateUser({
             data: {
@@ -1037,12 +1139,12 @@ export function App() {
 
   const handleOpenPublicStore = (slug: string) => {
     setPublicStoreSlug(slug);
-    window.history.pushState({}, '', `/store/${encodeURIComponent(slug)}`);
+    window.history.pushState({}, '', buildAppRoutePath('store', slug));
   };
 
   const handleExitPublicStore = () => {
     setPublicStoreSlug(null);
-    window.history.pushState({}, '', '/');
+    replaceRouteUrl(authUser ? 'dashboard' : 'landing', true);
   };
 
   if (publicStoreSlug) {
@@ -1064,13 +1166,17 @@ export function App() {
         onLanguageChange={handleLanguageChange}
         onGetStarted={() => {
           setAuthBannerMsg(null);
+          setAuthInfoMsg(null);
           setAuthInitialView('register');
           setScreenMode('auth');
+          replaceRouteUrl('signup', true);
         }}
         onSignIn={() => {
           setAuthBannerMsg(null);
+          setAuthInfoMsg(null);
           setAuthInitialView('login');
           setScreenMode('auth');
+          replaceRouteUrl('login', true);
         }}
         onExploreDemo={handleEnterDemoMode}
       />
@@ -1085,11 +1191,22 @@ export function App() {
         diagnostics={diagnostics}
         initialView={authInitialView}
         externalBannerMsg={authBannerMsg}
+        externalInfoMsg={authInfoMsg}
         onClearExternalBanner={() => setAuthBannerMsg(null)}
+        onClearExternalInfo={() => setAuthInfoMsg(null)}
+        onViewChange={(nextView) => {
+          setAuthInitialView(nextView);
+          if (nextView === 'register') replaceRouteUrl('signup', true);
+          else if (nextView === 'forgot') replaceRouteUrl('forgot-password', true);
+          else if (nextView === 'recovery') replaceRouteUrl('reset-password', true);
+          else replaceRouteUrl('login', true);
+        }}
         onBackToLanding={() => {
           passwordRecoveryModeRef.current = false;
           setAuthBannerMsg(null);
+          setAuthInfoMsg(null);
           setScreenMode('landing');
+          replaceRouteUrl('landing', true);
         }}
         onRecoveryComplete={async () => {
           passwordRecoveryModeRef.current = false;
@@ -1101,10 +1218,13 @@ export function App() {
             setAuthUser(profile);
             setActiveModule('overview');
             setScreenMode('workspace');
+            replaceRouteUrl('dashboard');
           } else {
             setAuthBannerMsg(null);
+            setAuthInfoMsg('Your password has been updated. Sign in with your new password.');
             setAuthInitialView('login');
             setScreenMode('auth');
+            replaceRouteUrl('login');
           }
         }}
         onAuthenticated={async (profile, tokenOverride) => {
@@ -1114,10 +1234,8 @@ export function App() {
           }
           passwordRecoveryModeRef.current = false;
           setAuthBannerMsg(null);
+          setAuthInfoMsg(null);
           let resolvedToken = tokenOverride || null;
-          if (!resolvedToken && profile.authProvider === 'firebase') {
-            resolvedToken = await getFreshFirebaseIdToken();
-          }
           if (!resolvedToken) {
             const supabase = getSupabaseBrowserClient();
             const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
@@ -1128,6 +1246,7 @@ export function App() {
           setLanguage(profile.preferredLanguage);
           setActiveModule('overview');
           setScreenMode('workspace');
+          replaceRouteUrl('dashboard', true);
         }}
       />
     );

@@ -1139,6 +1139,7 @@ export async function dbRecordSalesReturn(
     returnedQuantity: number;
     refundMode: 'Cash' | 'UPI' | 'CreditAdjustment';
     reason: string;
+    idempotencyKey?: string;
   },
   requestedBusinessId?: string
 ) {
@@ -1269,6 +1270,7 @@ export async function dbCreateExpense(
     expenseDate?: string;
     notes?: string;
     source?: 'voice' | 'manual';
+    idempotencyKey?: string;
   },
   requestedBusinessId?: string
 ) {
@@ -1353,6 +1355,7 @@ export async function dbRecordCredit(
     note?: string;
     source?: 'voice' | 'manual';
     createSale?: boolean;
+    idempotencyKey?: string;
   },
   requestedBusinessId?: string
 ) {
@@ -1417,6 +1420,7 @@ export async function dbRecordPayment(
     referenceNumber?: string;
     note?: string;
     source?: 'voice' | 'manual';
+    idempotencyKey?: string;
   },
   requestedBusinessId?: string
 ) {

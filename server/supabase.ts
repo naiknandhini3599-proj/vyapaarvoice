@@ -1,12 +1,8 @@
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
 import type { Request } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
 import type { SystemDiagnostics } from '../shared/types.ts';
-import {
-  isFirebaseAuthConfigured,
-  looksLikeFirebaseIdToken,
-  verifyFirebaseIdToken,
-} from './firebase.ts';
+import { getDatabaseBackendSafe } from './db/backend.ts';
+import { checkMongoHealth, type MongoHealthStatus } from './db/mongodb.ts';
 import { getPushDiagnostics } from './push.ts';
 
 export function getServerSupabaseConfig() {
@@ -14,6 +10,50 @@ export function getServerSupabaseConfig() {
   const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   return { url, anonKey, serviceRoleKey };
+}
+
+export function sanitizeConfiguredAppUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^['"]|['"]$/g, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (/(^|\.)aistudio\.google\.com$/i.test(parsed.hostname)) return null;
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveCanonicalAppUrl(req?: Request): string {
+  const configured =
+    sanitizeConfiguredAppUrl(process.env.PUBLIC_APP_URL) ||
+    sanitizeConfiguredAppUrl(process.env.APP_URL) ||
+    sanitizeConfiguredAppUrl(process.env.VITE_APP_URL);
+  if (configured) return configured;
+
+  if (req) {
+    const forwardedHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+    const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+    if (forwardedHost) {
+      const candidate = sanitizeConfiguredAppUrl(`${forwardedProto}://${forwardedHost}`);
+      if (candidate) return candidate;
+    }
+  }
+  return '';
+}
+
+export function isViteHmrDisabled(): boolean {
+  const isProxiedPreviewEnv = Boolean(
+    process.env.K_SERVICE ||
+      process.env.CLOUD_RUN_JOB ||
+      /ais-(?:dev|pre)-[^/]+\.run\.app/i.test(process.env.APP_URL || '')
+  );
+  return (
+    process.env.DISABLE_HMR === 'true' ||
+    (isProxiedPreviewEnv && process.env.ENABLE_HMR !== 'true')
+  );
 }
 
 let cachedAdmin: SupabaseClient | null = null;
@@ -48,6 +88,27 @@ export function getSupabaseAdminClient(): SupabaseClient | null {
   return cachedAdmin;
 }
 
+export interface VerifiedSupabaseResult {
+  user: User | null;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+function isRetryableAuthFetchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; status?: number; message?: string };
+  if (e.name === 'AuthRetryableFetchError') return true;
+  if (typeof e.status === 'number' && e.status >= 500) return true;
+  const msg = (e.message || '').toLowerCase();
+  return (
+    msg.includes('fetch failed') ||
+    msg.includes('network') ||
+    msg.includes('timeout') ||
+    msg.includes('econnrefused') ||
+    msg.includes('enotfound')
+  );
+}
+
 export async function verifySupabaseUser(req: Request): Promise<User | null> {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
@@ -56,167 +117,50 @@ export async function verifySupabaseUser(req: Request): Promise<User | null> {
   const token = authHeader.slice(7).trim();
   if (!token) return null;
 
-  const admin = getSupabaseAdminClient();
-  if (!admin) {
-    const { url, anonKey } = getServerSupabaseConfig();
-    if (!url || !anonKey) return null;
-    const anonClient = createClient(url, anonKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const { data, error } = await anonClient.auth.getUser(token);
-    if (error || !data.user) return null;
-    return data.user;
-  }
-
-  const { data, error } = await admin.auth.getUser(token);
-  if (error || !data.user) return null;
-  return data.user;
-}
-
-const firebaseToSupabaseUserCache = new Map<string, { user: User; expiresAt: number }>();
-const FIREBASE_USER_CACHE_TTL_MS = 5 * 60 * 1000;
-
-async function findSupabaseUserForFirebase(
-  admin: SupabaseClient,
-  firebaseUid: string,
-  verifiedEmail: string | null
-): Promise<User | null> {
-  let page = 1;
-  const perPage = 200;
-  let emailMatchedUser: User | null = null;
-
-  while (page <= 25) {
-    const { data, error } = await admin.auth.admin.listUsers({ page, perPage });
-    if (error) {
-      throw new WorkspaceServiceError(
-        503,
-        'SUPABASE_AUTH_LOOKUP_FAILED',
-        `Unable to verify business account mapping in Supabase: ${error.message}`
-      );
-    }
-    const users = data?.users || [];
-    for (const candidate of users) {
-      const appMeta = (candidate.app_metadata || {}) as Record<string, unknown>;
-      const userMeta = (candidate.user_metadata || {}) as Record<string, unknown>;
-      if (appMeta.firebase_uid === firebaseUid || userMeta.firebase_uid === firebaseUid) {
-        return candidate;
-      }
-      if (verifiedEmail && candidate.email?.toLowerCase() === verifiedEmail && !emailMatchedUser) {
-        emailMatchedUser = candidate;
-      }
-    }
-    if (users.length < perPage) break;
-    page += 1;
-  }
-
-  return emailMatchedUser;
-}
-
-async function resolveSupabaseUserForFirebase(decoded: DecodedIdToken): Promise<User> {
-  const cached = firebaseToSupabaseUserCache.get(decoded.uid);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.user;
-  }
-
-  const admin = getSupabaseAdminClient();
-  if (!admin) {
+  const { url, anonKey, serviceRoleKey } = getServerSupabaseConfig();
+  if (!url || (!serviceRoleKey && !anonKey)) {
     throw new WorkspaceServiceError(
       503,
-      'SUPABASE_ADMIN_NOT_CONFIGURED',
-      'Supabase server service-role access is not configured (SUPABASE_SERVICE_ROLE_KEY missing). Configure it to load your business workspace.'
+      'AUTH_NOT_CONFIGURED',
+      'Supabase server authentication is not configured (SUPABASE_URL / SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY missing).'
     );
   }
 
-  const verifiedEmail =
-    typeof decoded.email === 'string' && decoded.email.trim() && decoded.email_verified === true
-      ? decoded.email.trim().toLowerCase()
-      : null;
-
-  if (!verifiedEmail) {
-    throw new WorkspaceServiceError(
-      403,
-      'VERIFIED_EMAIL_REQUIRED',
-      'Google Sign-In must provide a verified email address to access your VyapaarVoice ledger.'
-    );
-  }
-
-  const displayName =
-    (typeof decoded.name === 'string' && decoded.name.trim()) ||
-    verifiedEmail.split('@')[0] ||
-    'Shop Owner';
-  const avatarUrl = typeof decoded.picture === 'string' ? decoded.picture : '';
-
-  let matchedUser = await findSupabaseUserForFirebase(admin, decoded.uid, verifiedEmail);
-
-  if (matchedUser) {
-    const appMeta = (matchedUser.app_metadata || {}) as Record<string, unknown>;
-    const userMeta = (matchedUser.user_metadata || {}) as Record<string, unknown>;
-    if (appMeta.firebase_uid !== decoded.uid || (!userMeta.full_name && displayName)) {
-      const { data: updated } = await admin.auth.admin.updateUserById(matchedUser.id, {
-        app_metadata: {
-          ...appMeta,
-          firebase_uid: decoded.uid,
-        },
-        user_metadata: {
-          ...userMeta,
-          firebase_uid: decoded.uid,
-          full_name: userMeta.full_name || displayName,
-          avatar_url: userMeta.avatar_url || avatarUrl,
-        },
-      });
-      if (updated?.user) {
-        matchedUser = updated.user;
-      }
-    }
-    firebaseToSupabaseUserCache.set(decoded.uid, {
-      user: matchedUser,
-      expiresAt: Date.now() + FIREBASE_USER_CACHE_TTL_MS,
+  const client =
+    getSupabaseAdminClient() ||
+    createClient(url, anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
     });
-    return matchedUser;
-  }
 
-  const { data: created, error: createErr } = await admin.auth.admin.createUser({
-    email: verifiedEmail,
-    email_confirm: true,
-    app_metadata: {
-      firebase_uid: decoded.uid,
-      auth_provider: 'firebase_google',
-    },
-    user_metadata: {
-      full_name: displayName,
-      avatar_url: avatarUrl,
-      firebase_uid: decoded.uid,
-      auth_provider: 'firebase_google',
-    },
-  });
-
-  if (createErr || !created?.user) {
-    // Handle concurrent creation race by re-checking existing account
-    const retryExisting = await findSupabaseUserForFirebase(admin, decoded.uid, verifiedEmail);
-    if (retryExisting) {
-      firebaseToSupabaseUserCache.set(decoded.uid, {
-        user: retryExisting,
-        expiresAt: Date.now() + FIREBASE_USER_CACHE_TTL_MS,
-      });
-      return retryExisting;
+  try {
+    const { data, error } = await client.auth.getUser(token);
+    if (error) {
+      if (isRetryableAuthFetchError(error)) {
+        throw new WorkspaceServiceError(
+          503,
+          'AUTH_UPSTREAM_UNAVAILABLE',
+          'Unable to reach Supabase authentication service right now. Please try again in a moment.'
+        );
+      }
+      return null;
     }
-    throw new WorkspaceServiceError(
-      500,
-      'USER_PROVISION_FAILED',
-      `Unable to link your Google account to your business profile: ${createErr?.message || 'Unknown error'}`
-    );
+    return data.user || null;
+  } catch (err) {
+    if (err instanceof WorkspaceServiceError) throw err;
+    if (isRetryableAuthFetchError(err)) {
+      throw new WorkspaceServiceError(
+        503,
+        'AUTH_UPSTREAM_UNAVAILABLE',
+        'Unable to reach Supabase authentication service right now. Please try again in a moment.'
+      );
+    }
+    throw err;
   }
-
-  firebaseToSupabaseUserCache.set(decoded.uid, {
-    user: created.user,
-    expiresAt: Date.now() + FIREBASE_USER_CACHE_TTL_MS,
-  });
-  return created.user;
 }
 
 export interface ResolvedAuthResult {
   user: User | null;
-  provider?: 'firebase' | 'supabase';
+  provider?: 'supabase';
   errorCode?: string;
   errorMessage?: string;
 }
@@ -229,20 +173,6 @@ export async function resolveAuthenticatedUser(req: Request): Promise<ResolvedAu
   const token = authHeader.slice(7).trim();
   if (!token) {
     return { user: null, errorCode: 'INVALID_SESSION', errorMessage: 'Authentication token is empty.' };
-  }
-
-  if (looksLikeFirebaseIdToken(token)) {
-    const verification = await verifyFirebaseIdToken(token);
-    if (!verification.decoded) {
-      return {
-        user: null,
-        provider: 'firebase',
-        errorCode: verification.errorCode || 'INVALID_FIREBASE_TOKEN',
-        errorMessage: verification.errorMessage || 'Invalid or expired Firebase authentication token.',
-      };
-    }
-    const mappedUser = await resolveSupabaseUserForFirebase(verification.decoded);
-    return { user: mappedUser, provider: 'firebase' };
   }
 
   const supabaseUser = await verifySupabaseUser(req);
@@ -327,16 +257,48 @@ async function checkSupabaseAuthStatus(
   }
 }
 
-export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
+export interface DiagnosticsOverrides {
+  dbBackendRaw?: string;
+  checkPostgresSchema?: () => Promise<{ ready: boolean; missingTables: string[]; error?: string }>;
+  checkMongo?: () => Promise<MongoHealthStatus>;
+  checkSupabaseAuth?: (url: string, anonKey: string) => Promise<{ reachable: boolean; googleEnabled?: boolean }>;
+}
+
+export async function getSystemDiagnostics(overrides?: DiagnosticsOverrides): Promise<SystemDiagnostics> {
   const { url, anonKey, serviceRoleKey } = getServerSupabaseConfig();
-  const [schemaStatus, authStatus] = await Promise.all([
-    url && serviceRoleKey
-      ? checkSupabaseSchemaReady()
-      : Promise.resolve({ ready: false, missingTables: [...REQUIRED_TABLES], error: undefined }),
-    checkSupabaseAuthStatus(url, anonKey),
-  ]);
+  const backendState = getDatabaseBackendSafe(overrides?.dbBackendRaw);
+
+  const authCheckFn = overrides?.checkSupabaseAuth ?? checkSupabaseAuthStatus;
+  const authStatusPromise = authCheckFn(url, anonKey);
+
+  let dbReady = false;
+  let missingTables: string[] = [];
+  let schemaError: string | undefined;
+  let mongoHealth: MongoHealthStatus | undefined;
+
+  if (backendState.error) {
+    dbReady = false;
+    missingTables = [];
+    schemaError = backendState.error.message;
+  } else if (backendState.backend === 'mongodb') {
+    const checkMongoFn = overrides?.checkMongo ?? checkMongoHealth;
+    mongoHealth = await checkMongoFn();
+    dbReady = mongoHealth.connected;
+    missingTables = [];
+    schemaError = mongoHealth.error;
+  } else {
+    const schemaCheckFn = overrides?.checkPostgresSchema ?? checkSupabaseSchemaReady;
+    const schemaStatus =
+      url && serviceRoleKey
+        ? await schemaCheckFn()
+        : { ready: false, missingTables: [...REQUIRED_TABLES], error: undefined };
+    dbReady = schemaStatus.ready;
+    missingTables = schemaStatus.missingTables;
+    schemaError = schemaStatus.error;
+  }
+
+  const authStatus = await authStatusPromise;
   const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
-  const firebaseAuthConfigured = isFirebaseAuthConfigured();
   const adminSupportConfigured = Boolean(
     process.env.ADMIN_EMAILS?.trim() || process.env.ADMIN_SUPPORT_PASSCODE?.trim()
   );
@@ -344,16 +306,24 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
     process.env.LOCAL_PERSISTENCE !== 'false' &&
     Boolean(process.env.DATA_DIR?.trim() || process.env.NODE_ENV === 'production');
   const pushDiag = getPushDiagnostics();
+  const viteHmrMode =
+    process.env.NODE_ENV === 'production'
+      ? 'production-disabled'
+      : isViteHmrDisabled()
+        ? 'disabled'
+        : 'http-server-same-origin';
 
   return {
     geminiConfigured: geminiReady,
     speechConfigured: geminiReady,
-    firebaseAuthConfigured,
     supabaseConfigured: Boolean(url && anonKey),
     supabaseAdminConfigured: Boolean(url && serviceRoleKey),
     supabaseAuthReachable: authStatus.reachable,
-    googleAuthEnabled: firebaseAuthConfigured || authStatus.googleEnabled,
-    supabaseSchemaReady: schemaStatus.ready,
+    googleAuthEnabled: authStatus.googleEnabled,
+    supabaseSchemaReady: dbReady,
+    activeDatabaseBackend: backendState.backend,
+    databaseReady: dbReady,
+    ...(mongoHealth ? { mongodb: mongoHealth } : {}),
     adminSupportConfigured,
     localPersistenceEnabled,
     pushConfigured: pushDiag.configured,
@@ -362,9 +332,10 @@ export async function getSystemDiagnostics(): Promise<SystemDiagnostics> {
     pushError: pushDiag.error,
     reminderSchedulerStatus: pushDiag.schedulerStatus,
     serviceWorkerExpectedPath: '/sw.js',
-    missingTables: schemaStatus.missingTables,
-    schemaError: schemaStatus.error,
-    viteHmrMode: 'http-server-same-origin',
+    appUrl: resolveCanonicalAppUrl() || undefined,
+    missingTables,
+    schemaError,
+    viteHmrMode,
     supportedLanguages: ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'],
   };
 }

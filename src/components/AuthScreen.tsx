@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -14,24 +14,33 @@ import {
 } from 'lucide-react';
 import type { AuthUserProfile, LanguageCode, SystemDiagnostics } from '../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from '../i18n/translations.ts';
-import { getOAuthCallbackUrl, getStandaloneGoogleLaunchUrl, isEmbeddedFrame, mapAuthError } from '../lib/authHelpers.ts';
-import { isFirebaseClientConfigured, signInWithFirebaseGoogle } from '../lib/firebaseAuth.ts';
+import {
+  getEmailVerificationRedirectUrl,
+  getOAuthCallbackUrl,
+  getPasswordResetRedirectUrl,
+  getStandaloneGoogleLaunchUrl,
+  isEmbeddedFrame,
+  mapAuthError,
+} from '../lib/authHelpers.ts';
 import { getSupabaseBrowserClient, isSupabaseClientConfigured } from '../lib/supabase.ts';
 import { VyapaarLogo } from './VyapaarLogo.tsx';
+
+export type AuthView = 'login' | 'register' | 'forgot' | 'recovery';
 
 interface AuthScreenProps {
   language: LanguageCode;
   onLanguageChange: (lang: LanguageCode) => void;
   diagnostics: SystemDiagnostics | null;
-  initialView?: 'login' | 'register' | 'recovery';
+  initialView?: AuthView;
   externalBannerMsg?: string | null;
+  externalInfoMsg?: string | null;
   onClearExternalBanner?: () => void;
+  onClearExternalInfo?: () => void;
+  onViewChange?: (view: AuthView) => void;
   onBackToLanding: () => void;
   onAuthenticated: (profile: AuthUserProfile, tokenOverride?: string) => void;
   onRecoveryComplete?: () => void;
 }
-
-type AuthView = 'login' | 'register' | 'forgot' | 'recovery';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -41,7 +50,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   diagnostics,
   initialView = 'login',
   externalBannerMsg,
+  externalInfoMsg,
   onClearExternalBanner,
+  onClearExternalInfo,
+  onViewChange,
   onBackToLanding,
   onAuthenticated,
   onRecoveryComplete,
@@ -61,7 +73,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [businessLocation, setBusinessLocation] = useState('');
 
   const [busy, setBusy] = useState(false);
+  const submittingRef = useRef(false);
   const [resendingVerification, setResendingVerification] = useState(false);
+  const [resendCooldownSeconds, setResendCooldownSeconds] = useState(0);
   const [needsEmailConfirmFor, setNeedsEmailConfirmFor] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -71,7 +85,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const t = TRANSLATIONS[language];
   const supabaseReady = isSupabaseClientConfigured();
-  const firebaseReady = isFirebaseClientConfigured();
+
+  useEffect(() => {
+    if (resendCooldownSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldownSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldownSeconds]);
 
   useEffect(() => {
     setView(initialView);
@@ -84,6 +105,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   }, [externalBannerMsg]);
 
   useEffect(() => {
+    if (externalInfoMsg) {
+      setInfoMsg(externalInfoMsg);
+    }
+  }, [externalInfoMsg]);
+
+  useEffect(() => {
     if (typeof window === 'undefined') return;
     const handlePageShow = (event: PageTransitionEvent) => {
       if (event.persisted) {
@@ -92,6 +119,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     };
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
+        submittingRef.current = false;
         setBusy(false);
       }
     };
@@ -110,24 +138,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setStandalonePromptUrl(null);
     setStandalonePopupBlocked(false);
     setNeedsEmailConfirmFor(null);
+    setResendCooldownSeconds(0);
     onClearExternalBanner?.();
+    onClearExternalInfo?.();
+    onViewChange?.(next);
   };
 
-  const getCallbackUrl = (extraQuery = '') => getOAuthCallbackUrl(extraQuery);
-
   const handleGoogleSignIn = async () => {
-    if (busy) return;
+    if (busy || submittingRef.current) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setStandalonePromptUrl(null);
     setStandalonePopupBlocked(false);
     setNeedsEmailConfirmFor(null);
     onClearExternalBanner?.();
+    onClearExternalInfo?.();
+
+    const supabase = getSupabaseBrowserClient();
+    if (!supabase) {
+      setErrorMsg('Google Sign-In requires Supabase Authentication configuration.');
+      return;
+    }
 
     const framed = isEmbeddedFrame();
     if (framed) {
-      // Inside an embedded preview iframe, Google blocks OAuth framing and partitioned storage isolates auth state.
-      // Open the deployed application URL in a standalone browser tab where Firebase Google Sign-In runs natively.
+      // Inside an embedded preview iframe, Google Accounts blocks framing (X-Frame-Options).
+      // Launch the standalone top-level tab where Supabase Google OAuth runs natively.
       const standaloneUrl = getStandaloneGoogleLaunchUrl(view === 'register' ? 'register' : 'login');
       if (!standaloneUrl) {
         setErrorMsg('Could not resolve standalone application URL.');
@@ -151,7 +187,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (opened && !opened.closed) {
         setStandalonePopupBlocked(false);
         setInfoMsg(
-          'VyapaarVoice opened in a new standalone browser tab to complete Google Sign-In securely. Finish signing in there and continue in that tab.'
+          'VyapaarVoice opened in a new standalone browser tab to complete Google Sign-In securely. Continue in that tab.'
         );
       } else {
         setStandalonePopupBlocked(true);
@@ -159,43 +195,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
-    if (!isFirebaseClientConfigured()) {
-      setErrorMsg('Google Sign-In requires Firebase Authentication configuration.');
-      return;
-    }
-
+    submittingRef.current = true;
     setBusy(true);
     try {
-      const result = await signInWithFirebaseGoogle();
-      if (result.mode === 'popup' && result.user) {
-        const idToken = await result.user.getIdToken();
-        onAuthenticated(
-          {
-            id: result.user.uid,
-            email: result.user.email || '',
-            fullName: result.user.displayName || result.user.email?.split('@')[0] || 'Shop Owner',
-            mobileNumber: result.user.phoneNumber || '',
-            preferredLanguage: language,
-            businessName: 'My Business',
-            businessType: 'Kirana & General Store',
-            businessLocation: '',
-            mode: 'supabase',
-            authProvider: 'firebase',
+      const redirectTo = getOAuthCallbackUrl();
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo,
+          queryParams: {
+            access_type: 'offline',
+            prompt: 'select_account',
           },
-          idToken
-        );
-        return;
-      }
-      // Redirect mode initiated: keep loading spinner visible while browser redirects to Google
+        },
+      });
+      if (error) throw error;
+      // Keep spinner active while browser navigates to Google OAuth
     } catch (err) {
       setErrorMsg(mapAuthError(err, 'oauth'));
+      submittingRef.current = false;
       setBusy(false);
     }
   };
 
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || submittingRef.current) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setNeedsEmailConfirmFor(null);
@@ -217,6 +242,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    submittingRef.current = true;
     setBusy(true);
     try {
       const { data, error } = await supabase.auth.signInWithPassword({
@@ -246,12 +272,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
       setErrorMsg(friendly);
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   };
 
   const handleResendVerification = async () => {
-    if (!needsEmailConfirmFor || resendingVerification) return;
+    if (!needsEmailConfirmFor || resendingVerification || resendCooldownSeconds > 0) return;
     const supabase = getSupabaseBrowserClient();
     if (!supabase) return;
     setResendingVerification(true);
@@ -261,14 +288,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         type: 'signup',
         email: needsEmailConfirmFor,
         options: {
-          emailRedirectTo: getCallbackUrl(),
+          emailRedirectTo: getEmailVerificationRedirectUrl(),
         },
       });
       if (error) throw error;
       setInfoMsg(`Verification email re-sent to ${needsEmailConfirmFor}. Check your inbox and spam folder.`);
-      setNeedsEmailConfirmFor(null);
+      setResendCooldownSeconds(60);
     } catch (err) {
-      setErrorMsg(mapAuthError(err, 'register'));
+      const friendly = mapAuthError(err, 'register');
+      if (friendly.toLowerCase().includes('too many') || friendly.toLowerCase().includes('wait')) {
+        setResendCooldownSeconds(60);
+      }
+      setErrorMsg(friendly);
     } finally {
       setResendingVerification(false);
     }
@@ -276,7 +307,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || submittingRef.current) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setNeedsEmailConfirmFor(null);
@@ -315,13 +346,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    submittingRef.current = true;
     setBusy(true);
     try {
       const { data, error } = await supabase.auth.signUp({
         email: cleanEmail,
         password,
         options: {
-          emailRedirectTo: getCallbackUrl(),
+          emailRedirectTo: getEmailVerificationRedirectUrl(),
           data: {
             full_name: cleanOwner,
             mobile_number: cleanMobile,
@@ -338,43 +370,52 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
         setErrorMsg('An account with this email already exists. Please sign in or reset your password.');
         setView('login');
+        onViewChange?.('login');
         return;
       }
 
       if (data.user && data.session) {
-        onAuthenticated({
-          id: data.user.id,
-          email: data.user.email || cleanEmail,
-          fullName: cleanOwner,
-          mobileNumber: cleanMobile,
-          preferredLanguage: language,
-          businessName: cleanBiz,
-          businessType,
-          businessLocation: cleanLocation,
-          mode: 'supabase',
-          authProvider: 'supabase',
-        });
+        onAuthenticated(
+          {
+            id: data.user.id,
+            email: data.user.email || cleanEmail,
+            fullName: cleanOwner,
+            mobileNumber: cleanMobile,
+            preferredLanguage: language,
+            businessName: cleanBiz,
+            businessType,
+            businessLocation: cleanLocation,
+            mode: 'supabase',
+            authProvider: 'supabase',
+          },
+          data.session.access_token
+        );
       } else {
         setInfoMsg(
-          `Account created for ${cleanEmail}. Check your inbox and open the verification link before signing in.`
+          `Account created successfully. Please verify your email. We sent a verification link to ${cleanEmail}. Check your inbox and spam folder before signing in.`
         );
+        setNeedsEmailConfirmFor(cleanEmail);
+        setResendCooldownSeconds(60);
         setPassword('');
         setConfirmPassword('');
         setView('login');
+        onViewChange?.('login');
       }
     } catch (err) {
       setErrorMsg(mapAuthError(err, 'register'));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   };
 
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || submittingRef.current) return;
     setErrorMsg(null);
     setInfoMsg(null);
     onClearExternalBanner?.();
+    onClearExternalInfo?.();
 
     const cleanEmail = email.trim();
     if (!EMAIL_REGEX.test(cleanEmail)) {
@@ -388,25 +429,31 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    submittingRef.current = true;
     setBusy(true);
     try {
       const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-        redirectTo: getCallbackUrl('?type=recovery'),
+        redirectTo: getPasswordResetRedirectUrl(),
       });
       if (error) throw error;
-      setInfoMsg(`Password reset instructions have been sent to ${cleanEmail}. Open the link in your email to set a new password.`);
+      setInfoMsg(
+        `Password reset instructions have been sent to ${cleanEmail}. Open the link in your email to set a new password.`
+      );
     } catch (err) {
       setErrorMsg(mapAuthError(err, 'forgot'));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   };
 
   const handleUpdateRecoveredPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || submittingRef.current) return;
     setErrorMsg(null);
     setInfoMsg(null);
+    onClearExternalBanner?.();
+    onClearExternalInfo?.();
 
     if (password.length < 6) {
       setErrorMsg('New password must be at least 6 characters long.');
@@ -423,8 +470,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    submittingRef.current = true;
     setBusy(true);
     try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (!sessionData.session) {
+        setErrorMsg('Your password reset session has expired or is missing. Request a new password reset link.');
+        return;
+      }
       const { error } = await supabase.auth.updateUser({ password });
       if (error) throw error;
       setPassword('');
@@ -434,10 +487,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         onRecoveryComplete();
       } else {
         setView('login');
+        onViewChange?.('login');
       }
     } catch (err) {
       setErrorMsg(mapAuthError(err, 'recovery'));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   };
@@ -533,8 +588,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               <div className="space-y-1.5 text-[#432818]">
                 <div className="flex items-center justify-between">
                   <span>Account Authentication</span>
-                  <span className={firebaseReady || supabaseReady ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'}>
-                    {firebaseReady || supabaseReady ? 'Ready' : 'Setup Needed'}
+                  <span className={supabaseReady ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'}>
+                    {supabaseReady ? 'Ready' : 'Setup Needed'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -627,12 +682,33 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     <button
                       type="button"
                       onClick={handleResendVerification}
-                      disabled={resendingVerification}
+                      disabled={resendingVerification || resendCooldownSeconds > 0}
                       className="ml-6 text-xs font-semibold underline text-red-900 hover:text-red-700 disabled:opacity-60"
                     >
-                      {resendingVerification ? 'Sending verification email...' : 'Resend verification email'}
+                      {resendingVerification
+                        ? 'Sending verification email...'
+                        : resendCooldownSeconds > 0
+                          ? `Resend verification email (${resendCooldownSeconds}s)`
+                          : 'Resend verification email'}
                     </button>
                   )}
+                </div>
+              )}
+
+              {!errorMsg && infoMsg && needsEmailConfirmFor && (
+                <div className="mb-4 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleResendVerification}
+                    disabled={resendingVerification || resendCooldownSeconds > 0}
+                    className="text-xs font-semibold underline text-[#9A3412] hover:text-[#7C2D12] disabled:opacity-60"
+                  >
+                    {resendingVerification
+                      ? 'Resending verification email...'
+                      : resendCooldownSeconds > 0
+                        ? `Resend verification email available in ${resendCooldownSeconds}s`
+                        : 'Didn’t receive it? Resend verification email'}
+                  </button>
                 </div>
               )}
 

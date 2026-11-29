@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { setRuntimeAppUrl } from './authHelpers.ts';
 
 let runtimeSupabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
 let runtimeSupabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
@@ -10,15 +11,21 @@ export function isSupabaseClientConfigured(): boolean {
 }
 
 export async function initSupabaseRuntimeConfig(): Promise<void> {
-  if (isSupabaseClientConfigured()) return;
   if (configInitPromise) return configInitPromise;
 
   configInitPromise = (async () => {
     try {
       const res = await fetch('/api/public-config', { cache: 'no-store' });
       if (!res.ok) return;
-      const cfg = (await res.json()) as { supabaseUrl?: string; supabaseAnonKey?: string };
-      if (cfg.supabaseUrl && cfg.supabaseAnonKey) {
+      const cfg = (await res.json()) as {
+        appUrl?: string;
+        supabaseUrl?: string;
+        supabaseAnonKey?: string;
+      };
+      if (cfg.appUrl) {
+        setRuntimeAppUrl(cfg.appUrl);
+      }
+      if (!isSupabaseClientConfigured() && cfg.supabaseUrl && cfg.supabaseAnonKey) {
         runtimeSupabaseUrl = cfg.supabaseUrl.trim();
         runtimeSupabaseAnonKey = cfg.supabaseAnonKey.trim();
       }
@@ -44,4 +51,3 @@ export function getSupabaseBrowserClient(): SupabaseClient | null {
   }
   return cachedClient;
 }
-

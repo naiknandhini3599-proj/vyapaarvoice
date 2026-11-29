@@ -37,6 +37,15 @@ function normalizeBasePath(raw?: string): string {
 const appBase = normalizeBasePath(process.env.VITE_BASE_PATH || process.env.BASE_PATH);
 const enableDevPwa = process.env.VITE_PWA_DEV === "true";
 
+const isProxiedPreviewEnv = Boolean(
+  process.env.K_SERVICE ||
+    process.env.CLOUD_RUN_JOB ||
+    /ais-(?:dev|pre)-[^/]+\.run\.app/i.test(process.env.APP_URL || "")
+);
+const hmrDisabled =
+  process.env.DISABLE_HMR === "true" ||
+  (isProxiedPreviewEnv && process.env.ENABLE_HMR !== "true");
+
 export default defineConfig(({ command }) => {
   const isBuild = command === "build";
   return {
@@ -104,7 +113,7 @@ export default defineConfig(({ command }) => {
       host: "0.0.0.0",
       port: 3000,
       allowedHosts: true,
-      hmr: process.env.DISABLE_HMR === "true" ? false : undefined,
+      hmr: hmrDisabled ? false : undefined,
       watch: {
         ignored: ["**/data/**", "**/.git/**", "**/vyapaarvoice-local-state.json*"],
       },
