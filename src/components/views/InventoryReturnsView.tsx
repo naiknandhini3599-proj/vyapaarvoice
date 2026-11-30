@@ -19,6 +19,7 @@ import {
   Printer,
   RotateCcw,
   ScanLine,
+  Sparkles,
   Table2,
   Trash2,
   Upload,
@@ -30,8 +31,13 @@ import type {
   BulkProductImportRow,
   BusinessWorkspaceSnapshot,
   ParsedBillResult,
+  ProductImageSource,
   ProductRecord,
 } from '../../../shared/types.ts';
+import {
+  PRODUCT_IMAGE_LIBRARY,
+  suggestLibraryProductImage,
+} from '../../../shared/productImageCatalog.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
 import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
@@ -236,11 +242,19 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [prodMin, setProdMin] = useState('5');
   const [prodDesc, setProdDesc] = useState('');
   const [prodImageUrl, setProdImageUrl] = useState('');
+  const [prodImageSource, setProdImageSource] = useState<ProductImageSource>('placeholder');
   const [prodAdditionalImages, setProdAdditionalImages] = useState<string[]>([]);
   const [prodShowInStorefront, setProdShowInStorefront] = useState(true);
   const [prodAvailableForOrdering, setProdAvailableForOrdering] = useState(true);
   const [imageUploading, setImageUploading] = useState(false);
   const [galleryUploading, setGalleryUploading] = useState(false);
+  const [showLibraryPicker, setShowLibraryPicker] = useState(false);
+  const [aiAssistBusy, setAiAssistBusy] = useState(false);
+  const [assistHint, setAssistHint] = useState<string | null>(null);
+
+  const suggestedLibraryItem = prodName.trim()
+    ? suggestLibraryProductImage(prodName, prodCategory)
+    : null;
 
   // Smart Inventory Import states
   const [showSmartImport, setShowSmartImport] = useState(false);
@@ -337,9 +351,12 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setProdMin(String(p.minStockLevel));
     setProdDesc(p.description || '');
     setProdImageUrl(p.imageUrl || '');
+    setProdImageSource(p.imageSource || (p.imageUrl ? 'uploaded' : 'placeholder'));
     setProdAdditionalImages(Array.isArray(p.additionalImages) ? p.additionalImages.slice(0, 5) : []);
     setProdShowInStorefront(p.showInStorefront !== false);
     setProdAvailableForOrdering(p.availableForOrdering !== false);
+    setShowLibraryPicker(false);
+    setAssistHint(null);
     setError(null);
   };
 
@@ -359,9 +376,12 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setProdMin('5');
     setProdDesc('');
     setProdImageUrl('');
+    setProdImageSource('placeholder');
     setProdAdditionalImages([]);
     setProdShowInStorefront(true);
     setProdAvailableForOrdering(true);
+    setShowLibraryPicker(false);
+    setAssistHint(null);
   };
 
   const uploadProductImageFile = async (file: File): Promise<string> => {
@@ -422,6 +442,8 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       const previousUrl = prodImageUrl;
       const url = await uploadProductImageFile(file);
       setProdImageUrl(url);
+      setProdImageSource('uploaded');
+      setAssistHint(null);
       if (previousUrl && previousUrl !== url) {
         void cleanupRemovedStorageAsset(previousUrl);
       }
@@ -430,6 +452,48 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       setError(err instanceof Error ? err.message : 'Unable to upload selected photo.');
     } finally {
       setImageUploading(false);
+    }
+  };
+
+  const handleRequestAiImageAssist = async () => {
+    if (!prodName.trim()) {
+      setError('Enter the Product Name first to generate an illustrative preview.');
+      return;
+    }
+    setError(null);
+    setAiAssistBusy(true);
+    try {
+      const res = await apiFetchJson<{
+        suggestedImageUrl: string;
+        imageSource: ProductImageSource;
+        label?: string;
+        aiGenerated?: boolean;
+        disclaimer?: string;
+      }>('/api/products/image-assist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({
+          productName: prodName.trim(),
+          category: prodCategory.trim(),
+          useAi: true,
+        }),
+      });
+      if (res.suggestedImageUrl) {
+        const previousUrl = prodImageUrl;
+        setProdImageUrl(res.suggestedImageUrl);
+        setProdImageSource(res.imageSource || 'library');
+        setAssistHint(
+          res.disclaimer ||
+            'Illustrative preview selected. Replace with an actual product photo anytime.'
+        );
+        if (previousUrl && previousUrl !== res.suggestedImageUrl) {
+          void cleanupRemovedStorageAsset(previousUrl);
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to generate product preview.');
+    } finally {
+      setAiAssistBusy(false);
     }
   };
 
@@ -494,6 +558,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
           minStockLevel: Number(prodMin) || 5,
           description: prodDesc.trim() || undefined,
           imageUrl: prodImageUrl.trim() || undefined,
+          imageSource: prodImageUrl.trim() ? prodImageSource : 'placeholder',
           additionalImages: prodAdditionalImages,
           showInStorefront: prodShowInStorefront,
           availableForOrdering: prodAvailableForOrdering,
@@ -1828,10 +1893,21 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-1 items-start">
-            <div className="lg:col-span-5 space-y-2">
-              <label className="block text-xs font-medium text-stone-700">
-                Primary Product Photo (Upload JPEG/PNG/WebP &le; 2MB or HTTPS URL)
-              </label>
+            <div className="lg:col-span-5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-stone-700">
+                  Primary Product Photo or Store Illustration
+                </label>
+                {prodImageUrl && (
+                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-100 text-[#9A3412]">
+                    {prodImageSource === 'uploaded'
+                      ? 'Uploaded / Custom'
+                      : prodImageSource === 'ai_illustration'
+                        ? 'AI Illustrative Preview'
+                        : 'Store Library Illustration'}
+                  </span>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-2">
                 <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-semibold rounded-xl cursor-pointer whitespace-nowrap shrink-0">
                   {imageUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
@@ -1844,11 +1920,37 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                     className="hidden"
                   />
                 </label>
+                <button
+                  type="button"
+                  onClick={() => setShowLibraryPicker((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 hover:bg-amber-50 text-[#291D14] text-xs font-semibold rounded-xl whitespace-nowrap shrink-0"
+                >
+                  <Package className="w-3.5 h-3.5 text-orange-600" />
+                  <span>{showLibraryPicker ? 'Hide Library' : 'Library (16)'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={aiAssistBusy}
+                  onClick={() => void handleRequestAiImageAssist()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 hover:bg-amber-50 text-[#9A3412] text-xs font-semibold rounded-xl whitespace-nowrap shrink-0 disabled:opacity-60"
+                  title="Optional illustrative preview when no product photo is handy"
+                >
+                  {aiAssistBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-orange-600" />}
+                  <span>{aiAssistBusy ? 'Generating...' : 'AI Preview'}</span>
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
                 <input
                   type="text"
                   value={prodImageUrl}
-                  onChange={(e) => setProdImageUrl(e.target.value)}
-                  placeholder="https://... or uploaded file URL"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setProdImageUrl(val);
+                    if (!val.trim()) setProdImageSource('placeholder');
+                    else if (val.trim().startsWith('/product-library/')) setProdImageSource('library');
+                    else setProdImageSource('uploaded');
+                  }}
+                  placeholder="https://... or select photo / store illustration"
                   className="flex-1 min-w-[150px] px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
                 />
                 {isSafeImageSrc(prodImageUrl) && (
@@ -1857,13 +1959,15 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                       src={prodImageUrl}
                       alt="Product preview"
                       referrerPolicy="no-referrer"
-                      className="w-9 h-9 rounded-lg object-cover border border-amber-300"
+                      className="w-10 h-10 rounded-lg object-cover border border-amber-300 bg-white"
                     />
                     <button
                       type="button"
                       onClick={() => {
                         const oldUrl = prodImageUrl;
                         setProdImageUrl('');
+                        setProdImageSource('placeholder');
+                        setAssistHint(null);
                         void cleanupRemovedStorageAsset(oldUrl);
                       }}
                       className="p-1.5 text-stone-500 hover:text-red-600 rounded-lg"
@@ -1874,6 +1978,85 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                   </div>
                 )}
               </div>
+
+              {suggestedLibraryItem && !prodImageUrl && (
+                <div className="p-2.5 bg-amber-50/90 border border-amber-300/70 rounded-xl flex items-center justify-between gap-2.5 text-xs">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={suggestedLibraryItem.imageUrl}
+                      alt={suggestedLibraryItem.label}
+                      className="w-9 h-9 rounded-lg border border-amber-200 bg-white shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[#291D14] truncate">
+                        Suggested: {suggestedLibraryItem.label}
+                      </div>
+                      <div className="text-[10px] text-[#6E4E37]">Illustrative store graphic · Free &amp; offline-safe</div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProdImageUrl(suggestedLibraryItem.imageUrl);
+                      setProdImageSource('library');
+                      setAssistHint('Illustrative library graphic attached. Upload an actual shop photo anytime.');
+                    }}
+                    className="px-2.5 py-1.5 text-[11px] font-semibold vv-amber-glow text-white rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    Use Suggested
+                  </button>
+                </div>
+              )}
+
+              {assistHint && (
+                <div className="text-[11px] text-[#6E4E37] bg-amber-50/70 border border-amber-200/80 rounded-lg px-2.5 py-1.5">
+                  {assistHint}
+                </div>
+              )}
+
+              {showLibraryPicker && (
+                <div className="p-3 bg-[#FFFDF5] border border-amber-300 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-[#7C2D12]">
+                    <span>Select Store Product Illustration ({PRODUCT_IMAGE_LIBRARY.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowLibraryPicker(false)}
+                      className="text-stone-500 hover:text-stone-900"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-4 gap-2 max-h-56 overflow-y-auto pr-1">
+                    {PRODUCT_IMAGE_LIBRARY.map((item) => {
+                      const active = prodImageUrl === item.imageUrl;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            const oldUrl = prodImageUrl;
+                            setProdImageUrl(item.imageUrl);
+                            setProdImageSource('library');
+                            setShowLibraryPicker(false);
+                            setAssistHint(`Selected "${item.label}" illustrative preview.`);
+                            if (oldUrl && oldUrl !== item.imageUrl) {
+                              void cleanupRemovedStorageAsset(oldUrl);
+                            }
+                          }}
+                          className={`p-1.5 rounded-xl border text-center flex flex-col items-center gap-1 transition-colors ${
+                            active
+                              ? 'border-orange-600 bg-amber-100/80'
+                              : 'border-amber-200 hover:bg-amber-50 bg-white'
+                          }`}
+                        >
+                          <img src={item.imageUrl} alt={item.label} className="w-10 h-10 object-contain" />
+                          <span className="text-[10px] font-medium text-[#291D14] line-clamp-1">{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="lg:col-span-4 space-y-2">
@@ -2055,6 +2238,11 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span>{p.name}</span>
                                 {p.brand && <span className="text-stone-500 font-normal">({p.brand})</span>}
+                                {hasValidThumb && (p.imageSource === 'library' || p.imageSource === 'ai_illustration') && (
+                                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-100 text-[#9A3412]">
+                                    {p.imageSource === 'ai_illustration' ? 'AI Preview' : 'Library'}
+                                  </span>
+                                )}
                                 {isLow && p.isActive !== false && (
                                   <span className="text-orange-700 font-semibold text-[11px]">· Low Stock</span>
                                 )}

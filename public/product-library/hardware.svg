@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Hardware and Electricals illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFF7ED"/>
+      <stop offset="100%" stop-color="#E7E5E4"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="28" fill="url(#bg)"/>
+  <ellipse cx="120" cy="196" rx="62" ry="11" fill="#57534E" opacity="0.22"/>
+  <rect x="64" y="70" width="112" height="114" rx="16" fill="#44403C" stroke="#1C1917" stroke-width="4"/>
+  <path d="M120 88 C102 88 92 100 92 114 C92 126 104 134 106 144 L134 144 C136 134 148 126 148 114 C148 100 138 88 120 88 Z" fill="#FACC15" stroke="#EA580C" stroke-width="3"/>
+  <rect x="108" y="146" width="24" height="12" rx="3" fill="#D6D3D1"/>
+  <text x="120" y="175" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" font-weight="700" fill="#FEF3C7">ELECTRICALS</text>
+</svg>

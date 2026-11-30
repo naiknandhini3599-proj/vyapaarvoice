@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Cooking Oil and Ghee illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="100%" stop-color="#FDE68A"/>
+    </linearGradient>
+    <linearGradient id="oil" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="28" fill="url(#bg)"/>
+  <ellipse cx="120" cy="200" rx="56" ry="11" fill="#B45309" opacity="0.22"/>
+  <rect x="103" y="42" width="34" height="18" rx="4" fill="#DC2626" stroke="#7C2D12" stroke-width="3.5"/>
+  <path d="M98 60 L142 60 L158 92 L158 186 C158 193 152 196 144 196 L96 196 C88 196 82 193 82 186 L82 92 Z" fill="url(#oil)" stroke="#7C2D12" stroke-width="4" stroke-linejoin="round"/>
+  <rect x="92" y="106" width="56" height="52" rx="8" fill="#FFFDF5" stroke="#B45309" stroke-width="2.5"/>
+  <path d="M120 116 C112 128 110 135 120 146 C130 135 128 128 120 116 Z" fill="#F59E0B"/>
+  <text x="120" y="178" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFDF5">COOKING OIL</text>
+</svg>

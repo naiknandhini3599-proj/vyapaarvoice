@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Wheat Flour and Atta illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFF8E6"/>
+      <stop offset="100%" stop-color="#FCDFA6"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="28" fill="url(#bg)"/>
+  <ellipse cx="120" cy="198" rx="60" ry="11" fill="#C28135" opacity="0.25"/>
+  <rect x="74" y="48" width="92" height="142" rx="14" fill="#FFFDF4" stroke="#92400E" stroke-width="4"/>
+  <rect x="74" y="48" width="92" height="24" rx="8" fill="#EA580C"/>
+  <circle cx="120" cy="122" r="28" fill="#FEF3C7" stroke="#D97706" stroke-width="3"/>
+  <path d="M120 100 L120 144 M110 108 L120 116 L130 108 M108 122 L120 130 L132 122" fill="none" stroke="#B45309" stroke-width="3" stroke-linecap="round"/>
+  <text x="120" y="176" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" font-weight="700" fill="#7C2D12">WHEAT ATTA</text>
+</svg>

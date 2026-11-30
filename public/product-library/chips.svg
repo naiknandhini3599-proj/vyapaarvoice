@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Chips and Namkeen illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="100%" stop-color="#FDE08B"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="28" fill="url(#bg)"/>
+  <ellipse cx="120" cy="198" rx="58" ry="11" fill="#B45309" opacity="0.22"/>
+  <path d="M74 54 L166 54 L158 184 L82 184 Z" fill="#F97316" stroke="#7C2D12" stroke-width="4" stroke-linejoin="round"/>
+  <rect x="74" y="48" width="92" height="14" rx="4" fill="#EA580C" stroke="#7C2D12" stroke-width="3.5"/>
+  <rect x="82" y="176" width="76" height="14" rx="4" fill="#EA580C" stroke="#7C2D12" stroke-width="3.5"/>
+  <circle cx="120" cy="116" r="28" fill="#FEF08A" stroke="#B45309" stroke-width="3"/>
+  <ellipse cx="114" cy="112" rx="11" ry="8" transform="rotate(-15 114 112)" fill="#FACC15" stroke="#B45309" stroke-width="2"/>
+  <ellipse cx="128" cy="122" rx="10" ry="7" transform="rotate(20 128 122)" fill="#FBBF24" stroke="#B45309" stroke-width="2"/>
+  <text x="120" y="164" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" font-weight="700" fill="#FFFDF5">SNACKS &amp; CHIPS</text>
+</svg>

@@ -1,8 +1,9 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { setRuntimeAppUrl } from './authHelpers.ts';
 
-let runtimeSupabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
-let runtimeSupabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
+const metaEnv = (import.meta as unknown as { env?: { VITE_SUPABASE_URL?: string; VITE_SUPABASE_ANON_KEY?: string } }).env;
+let runtimeSupabaseUrl = metaEnv?.VITE_SUPABASE_URL?.trim() || '';
+let runtimeSupabaseAnonKey = metaEnv?.VITE_SUPABASE_ANON_KEY?.trim() || '';
 let configInitPromise: Promise<void> | null = null;
 let cachedClient: SupabaseClient | null = null;
 

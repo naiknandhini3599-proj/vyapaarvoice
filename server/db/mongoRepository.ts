@@ -197,25 +197,138 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     const now = nowIso();
 
     const profilesCol = col(db, MONGO_COLLECTIONS.profiles);
-    const existing = await profilesCol.findOne({ supabaseUserId }, sessionOpts(session));
+    const existing = await profilesCol.findOne(
+      { $or: [{ supabaseUserId }, { id: supabaseUserId }] },
+      sessionOpts(session)
+    );
     if (!existing) {
-      await profilesCol.insertOne(
-        {
-          id: supabaseUserId,
+      try {
+        await profilesCol.updateOne(
+          { supabaseUserId },
+          {
+            $setOnInsert: {
+              id: supabaseUserId,
+              supabaseUserId,
+              fullName,
+              email: user.email || '',
+              mobileNumber: mobile,
+              preferredLanguage: prefLang,
+              avatarUrl: typeof meta.avatar_url === 'string' ? meta.avatar_url : null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          { upsert: true, ...(sessionOpts(session) || {}) }
+        );
+      } catch (err) {
+        const dup = await profilesCol.findOne(
+          { $or: [{ supabaseUserId }, { id: supabaseUserId }] },
+          sessionOpts(session)
+        );
+        if (!dup) throw err;
+      }
+    }
+
+    return {
+      fullName: existing && typeof existing.fullName === 'string' && existing.fullName.trim() ? existing.fullName.trim() : fullName,
+      mobile: existing && typeof existing.mobileNumber === 'string' ? existing.mobileNumber.trim() : mobile,
+      prefLang:
+        existing && SUPPORTED_LANGUAGES.includes(String(existing.preferredLanguage) as LanguageCode)
+          ? (String(existing.preferredLanguage) as LanguageCode)
+          : prefLang,
+      meta,
+    };
+  }
+
+  const userProvisioningTails = new Map<string, Promise<void>>();
+
+  async function withUserProvisioningLock<T>(supabaseUserId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = userProvisioningTails.get(supabaseUserId) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => current, () => current);
+    userProvisioningTails.set(supabaseUserId, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (userProvisioningTails.get(supabaseUserId) === chained) {
+        userProvisioningTails.delete(supabaseUserId);
+      }
+    }
+  }
+
+  function isMongoDuplicateKeyError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const code = (err as { code?: unknown }).code;
+    if (code === 11000) return true;
+    const msg = err instanceof Error ? err.message : String(err);
+    return /E11000/i.test(msg);
+  }
+
+  async function ensureOwnerMembershipAndCard(
+    db: Db,
+    businessId: string,
+    supabaseUserId: string,
+    params: {
+      ownerName: string;
+      mobileNumber: string;
+      businessName: string;
+      businessLocation: string;
+      slug: string;
+    },
+    session?: ClientSession
+  ): Promise<void> {
+    const now = nowIso();
+    await col(db, MONGO_COLLECTIONS.business_members).updateOne(
+      { businessId, supabaseUserId },
+      {
+        $setOnInsert: {
+          id: newId(),
+          businessId,
           supabaseUserId,
-          fullName,
-          email: user.email || '',
-          mobileNumber: mobile,
-          preferredLanguage: prefLang,
-          avatarUrl: typeof meta.avatar_url === 'string' ? meta.avatar_url : null,
+          role: 'owner',
+          status: 'active',
+          createdAt: now,
+        },
+      },
+      { upsert: true, ...(sessionOpts(session) || {}) }
+    );
+
+    await col(db, MONGO_COLLECTIONS.business_cards).updateOne(
+      { businessId },
+      {
+        $setOnInsert: {
+          id: newId(),
+          businessId,
+          templateId: 'golden-3d',
+          primaryColor: '#EA580C',
+          accentColor: '#F59E0B',
+          tagline: `Welcome to ${params.businessName.trim()}`,
+          description: '',
+          openingHours: '9:00 AM - 9:00 PM',
+          address: params.businessLocation.trim(),
+          contactNumber: params.mobileNumber.trim(),
+          whatsappNumber: params.mobileNumber.trim(),
+          shopkeeperName: params.ownerName.trim(),
+          logoUrl: '',
+          websiteUrl: '',
+          categories: [],
+          isPublished: false,
+          isTemporarilyUnavailable: false,
+          deliveryFee: 0,
+          publicSlug: params.slug,
+          allowPickup: true,
+          allowDelivery: true,
           createdAt: now,
           updatedAt: now,
         },
-        sessionOpts(session)
-      );
-    }
-
-    return { fullName, mobile, prefLang, meta };
+      },
+      { upsert: true, ...(sessionOpts(session) || {}) }
+    );
   }
 
   async function createBusinessForUser(
@@ -232,72 +345,76 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     session?: ClientSession
   ): Promise<string> {
     const supabaseUserId = assertPlainString(user.id, 'user id');
-    const businessId = newId();
-    const slug = makeSlug(params.businessName, supabaseUserId);
+    const bizCol = col(db, MONGO_COLLECTIONS.businesses);
+    let businessId = newId();
+    let slug = makeSlug(params.businessName, supabaseUserId);
     const now = nowIso();
 
-    await col(db, MONGO_COLLECTIONS.businesses).insertOne(
+    const buildBusinessDoc = (id: string, bizSlug: string) => ({
+      id,
+      ownerSupabaseUserId: supabaseUserId,
+      name: params.businessName.trim(),
+      ownerName: params.ownerName.trim(),
+      businessType: params.businessType.trim() || 'Kirana & General Store',
+      location: params.businessLocation.trim(),
+      address: '',
+      phone: params.mobileNumber.trim(),
+      whatsappNumber: params.mobileNumber.trim(),
+      logoUrl: '',
+      currency: 'INR',
+      preferredLanguage: params.preferredLanguage,
+      gstRegistered: false,
+      gstin: null,
+      slug: bizSlug,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    try {
+      await bizCol.insertOne(buildBusinessDoc(businessId, slug), sessionOpts(session));
+    } catch (err) {
+      if (!isMongoDuplicateKeyError(err) || session) {
+        throw err;
+      }
+      const existingOwned = await bizCol.findOne(
+        { ownerSupabaseUserId: supabaseUserId },
+        sessionOpts(session)
+      );
+      if (existingOwned?.id) {
+        const existingId = String(existingOwned.id);
+        await ensureOwnerMembershipAndCard(
+          db,
+          existingId,
+          supabaseUserId,
+          {
+            ownerName: params.ownerName,
+            mobileNumber: params.mobileNumber,
+            businessName: params.businessName,
+            businessLocation: params.businessLocation,
+            slug: String(existingOwned.slug || slug),
+          },
+          session
+        );
+        return existingId;
+      }
+      // Cross-user slug collision: retry once with a unique random suffix
+      businessId = newId();
+      slug = makeSlug(params.businessName, `${supabaseUserId.slice(0, 6)}-${randomBytes(3).toString('hex')}`);
+      await bizCol.insertOne(buildBusinessDoc(businessId, slug), sessionOpts(session));
+    }
+
+    await ensureOwnerMembershipAndCard(
+      db,
+      businessId,
+      supabaseUserId,
       {
-        id: businessId,
-        ownerSupabaseUserId: supabaseUserId,
-        name: params.businessName.trim(),
-        ownerName: params.ownerName.trim(),
-        businessType: params.businessType.trim() || 'Kirana & General Store',
-        location: params.businessLocation.trim(),
-        address: '',
-        phone: params.mobileNumber.trim(),
-        whatsappNumber: params.mobileNumber.trim(),
-        logoUrl: '',
-        currency: 'INR',
-        preferredLanguage: params.preferredLanguage,
-        gstRegistered: false,
-        gstin: null,
+        ownerName: params.ownerName,
+        mobileNumber: params.mobileNumber,
+        businessName: params.businessName,
+        businessLocation: params.businessLocation,
         slug,
-        createdAt: now,
-        updatedAt: now,
       },
-      sessionOpts(session)
-    );
-
-    await col(db, MONGO_COLLECTIONS.business_members).insertOne(
-      {
-        id: newId(),
-        businessId,
-        supabaseUserId,
-        role: 'owner',
-        status: 'active',
-        createdAt: now,
-      },
-      sessionOpts(session)
-    );
-
-    await col(db, MONGO_COLLECTIONS.business_cards).insertOne(
-      {
-        id: newId(),
-        businessId,
-        templateId: 'golden-3d',
-        primaryColor: '#EA580C',
-        accentColor: '#F59E0B',
-        tagline: `Welcome to ${params.businessName.trim()}`,
-        description: '',
-        openingHours: '9:00 AM - 9:00 PM',
-        address: params.businessLocation.trim(),
-        contactNumber: params.mobileNumber.trim(),
-        whatsappNumber: params.mobileNumber.trim(),
-        shopkeeperName: params.ownerName.trim(),
-        logoUrl: '',
-        websiteUrl: '',
-        categories: [],
-        isPublished: false,
-        isTemporarilyUnavailable: false,
-        deliveryFee: 0,
-        publicSlug: slug,
-        allowPickup: true,
-        allowDelivery: true,
-        createdAt: now,
-        updatedAt: now,
-      },
-      sessionOpts(session)
+      session
     );
 
     return businessId;
@@ -320,7 +437,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     const membershipsCol = col(db, MONGO_COLLECTIONS.business_members);
     const bizCol = col(db, MONGO_COLLECTIONS.businesses);
 
-    let memList = await membershipsCol
+    const memList = await membershipsCol
       .find({ supabaseUserId }, sessionOpts(session))
       .toArray();
 
@@ -328,29 +445,41 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     const activeMemberships: Document[] = memList.filter((m) => m.status !== 'suspended');
 
     if (memList.length === 0) {
-      const ownedList = await bizCol
-        .find({ ownerSupabaseUserId: supabaseUserId }, sessionOpts(session))
-        .toArray();
-
-      if (ownedList.length > 0) {
-        const now = nowIso();
-        for (const b of ownedList) {
-          const doc = {
-            id: newId(),
-            businessId: String(b.id),
-            supabaseUserId,
-            role: 'owner' as BusinessRole,
-            status: 'active',
-            createdAt: now,
-          };
-          await membershipsCol.updateOne(
-            { businessId: String(b.id), supabaseUserId },
-            { $setOnInsert: doc },
-            { upsert: true, ...(sessionOpts(session) || {}) }
-          );
-          activeMemberships.push(doc);
+      const provisionOwnedOrCreate = async () => {
+        const recheckedMemberships = await membershipsCol
+          .find({ supabaseUserId }, sessionOpts(session))
+          .toArray();
+        const activeRechecked = recheckedMemberships.filter((m) => m.status !== 'suspended');
+        if (recheckedMemberships.length > 0) {
+          activeMemberships.push(...activeRechecked);
+          return;
         }
-      } else {
+
+        const ownedList = await bizCol
+          .find({ ownerSupabaseUserId: supabaseUserId }, sessionOpts(session))
+          .toArray();
+
+        if (ownedList.length > 0) {
+          const now = nowIso();
+          for (const b of ownedList) {
+            const doc = {
+              id: newId(),
+              businessId: String(b.id),
+              supabaseUserId,
+              role: 'owner' as BusinessRole,
+              status: 'active',
+              createdAt: now,
+            };
+            await membershipsCol.updateOne(
+              { businessId: String(b.id), supabaseUserId },
+              { $setOnInsert: doc },
+              { upsert: true, ...(sessionOpts(session) || {}) }
+            );
+            activeMemberships.push(doc);
+          }
+          return;
+        }
+
         const metaBizName = String(meta.business_name || '').trim();
         if (!metaBizName) {
           throw new BusinessOnboardingRequiredError({
@@ -360,6 +489,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
             email: user.email || '',
           });
         }
+
         const createdId = await createBusinessForUser(
           db,
           user,
@@ -379,6 +509,12 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           role: 'owner',
           status: 'active',
         });
+      };
+
+      if (session) {
+        await provisionOwnedOrCreate();
+      } else {
+        await withUserProvisioningLock(supabaseUserId, provisionOwnedOrCreate);
       }
     }
 
@@ -639,6 +775,11 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       isActive: p.isActive !== false,
       description: typeof p.description === 'string' ? p.description : '',
       imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
+      imageSource: (typeof p.imageSource === 'string'
+        ? p.imageSource
+        : p.imageUrl
+          ? 'uploaded'
+          : 'placeholder') as ProductRecord['imageSource'],
       additionalImages: Array.isArray(p.additionalImages)
         ? p.additionalImages.filter((x): x is string => typeof x === 'string')
         : [],
@@ -814,7 +955,10 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           whatsappNumber: String(cardRow.whatsappNumber || business.whatsappNumber || ''),
           shopkeeperName: String(cardRow.shopkeeperName || business.ownerName || ''),
           logoUrl: String(cardRow.logoUrl || business.logoUrl || ''),
+          coverImageUrl: typeof cardRow.coverImageUrl === 'string' ? cardRow.coverImageUrl : '',
           websiteUrl: String(cardRow.websiteUrl || ''),
+          instagramUrl: typeof cardRow.instagramUrl === 'string' ? cardRow.instagramUrl : '',
+          facebookUrl: typeof cardRow.facebookUrl === 'string' ? cardRow.facebookUrl : '',
           categories: Array.isArray(cardRow.categories) ? cardRow.categories.map(String) : [],
           isPublished: Boolean(cardRow.isPublished),
           isTemporarilyUnavailable: Boolean(cardRow.isTemporarilyUnavailable),
@@ -836,7 +980,10 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           whatsappNumber: business.whatsappNumber || '',
           shopkeeperName: business.ownerName || '',
           logoUrl: business.logoUrl || '',
+          coverImageUrl: '',
           websiteUrl: '',
+          instagramUrl: '',
+          facebookUrl: '',
           categories: [],
           isPublished: false,
           isTemporarilyUnavailable: false,
@@ -1963,6 +2110,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         minStockLevel?: number;
         description?: string;
         imageUrl?: string;
+        imageSource?: 'uploaded' | 'library' | 'ai_illustration' | 'placeholder';
         additionalImages?: string[];
         showInStorefront?: boolean;
         availableForOrdering?: boolean;
@@ -2025,6 +2173,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           if (input.minStockLevel !== undefined) updates.minStockLevel = roundQty(input.minStockLevel);
           if (input.description !== undefined) updates.description = input.description.trim();
           if (input.imageUrl !== undefined) updates.imageUrl = input.imageUrl.trim();
+          if (input.imageSource !== undefined) updates.imageSource = input.imageSource;
           if (Array.isArray(input.additionalImages)) {
             updates.additionalImages = input.additionalImages.filter(Boolean).slice(0, 5);
           }
@@ -2083,6 +2232,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               isActive: input.isActive !== false,
               description: input.description?.trim() || '',
               imageUrl: input.imageUrl?.trim() || '',
+              imageSource: input.imageSource || (input.imageUrl?.trim() ? 'uploaded' : 'placeholder'),
               additionalImages: Array.isArray(input.additionalImages)
                 ? input.additionalImages.filter(Boolean).slice(0, 5)
                 : [],
@@ -2421,7 +2571,10 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       if (patch.whatsappNumber !== undefined) payload.whatsappNumber = patch.whatsappNumber;
       if (patch.shopkeeperName !== undefined) payload.shopkeeperName = patch.shopkeeperName;
       if (patch.logoUrl !== undefined) payload.logoUrl = patch.logoUrl;
+      if (patch.coverImageUrl !== undefined) payload.coverImageUrl = patch.coverImageUrl;
       if (patch.websiteUrl !== undefined) payload.websiteUrl = patch.websiteUrl;
+      if (patch.instagramUrl !== undefined) payload.instagramUrl = patch.instagramUrl;
+      if (patch.facebookUrl !== undefined) payload.facebookUrl = patch.facebookUrl;
       if (Array.isArray(patch.categories)) payload.categories = patch.categories;
       if (typeof patch.isPublished === 'boolean') payload.isPublished = patch.isPublished;
       if (typeof patch.isTemporarilyUnavailable === 'boolean') {
@@ -2450,7 +2603,10 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           whatsappNumber: biz.whatsappNumber || '',
           shopkeeperName: biz.ownerName || '',
           logoUrl: biz.logoUrl || '',
+          coverImageUrl: '',
           websiteUrl: '',
+          instagramUrl: '',
+          facebookUrl: '',
           categories: [],
           isPublished: false,
           isTemporarilyUnavailable: false,
@@ -2675,7 +2831,10 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           whatsappNumber: String(card.whatsappNumber || biz.whatsappNumber || ''),
           shopkeeperName: String(card.shopkeeperName || biz.ownerName || ''),
           logoUrl: String(card.logoUrl || biz.logoUrl || ''),
+          coverImageUrl: typeof card.coverImageUrl === 'string' ? card.coverImageUrl : '',
           websiteUrl: String(card.websiteUrl || ''),
+          instagramUrl: typeof card.instagramUrl === 'string' ? card.instagramUrl : '',
+          facebookUrl: typeof card.facebookUrl === 'string' ? card.facebookUrl : '',
           categories: Array.isArray(card.categories) ? card.categories.map(String) : [],
           isPublished: true,
           isTemporarilyUnavailable: false,
@@ -2695,6 +2854,11 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               brand: typeof p.brand === 'string' ? p.brand : '',
               description: typeof p.description === 'string' ? p.description : '',
               imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
+              imageSource: (typeof p.imageSource === 'string'
+                ? p.imageSource
+                : p.imageUrl
+                  ? 'uploaded'
+                  : 'placeholder') as ProductRecord['imageSource'],
               additionalImages: Array.isArray(p.additionalImages)
                 ? p.additionalImages.filter((x): x is string => typeof x === 'string')
                 : [],

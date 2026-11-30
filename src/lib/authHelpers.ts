@@ -1,4 +1,114 @@
+export const GOOGLE_SIGN_IN_ENABLED = false;
+
 let runtimeAppUrl = '';
+
+export function isTemporaryPreviewOrigin(rawUrl?: string | null): boolean {
+  if (!rawUrl || !rawUrl.trim()) return true;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1') return true;
+    if (/(^|\.)aistudio\.google\.com$/i.test(host)) return true;
+    if (/^ais-dev-/i.test(host)) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+const INTENDED_DEST_STORAGE_KEY = 'vv_intended_destination';
+
+export interface IntendedDestination {
+  module: string;
+  reminderId?: string;
+}
+
+export function saveIntendedDestination(dest: IntendedDestination): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    const cleanModule = String(dest.module || '').trim();
+    if (!cleanModule) return;
+    const payload: IntendedDestination = dest.reminderId
+      ? { module: cleanModule, reminderId: String(dest.reminderId) }
+      : { module: cleanModule };
+    window.sessionStorage.setItem(INTENDED_DEST_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function consumeIntendedDestination(): IntendedDestination | null {
+  if (typeof window === 'undefined' || !window.sessionStorage) return null;
+  try {
+    const raw = window.sessionStorage.getItem(INTENDED_DEST_STORAGE_KEY);
+    window.sessionStorage.removeItem(INTENDED_DEST_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<IntendedDestination> | null;
+    if (!parsed || typeof parsed.module !== 'string' || !parsed.module.trim()) return null;
+    return parsed.reminderId
+      ? { module: parsed.module.trim(), reminderId: String(parsed.reminderId) }
+      : { module: parsed.module.trim() };
+  } catch {
+    try {
+      window.sessionStorage.removeItem(INTENDED_DEST_STORAGE_KEY);
+    } catch {
+      // Ignore cleanup error
+    }
+    return null;
+  }
+}
+
+export function clearIntendedDestination(): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    window.sessionStorage.removeItem(INTENDED_DEST_STORAGE_KEY);
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function isTransientAuthNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { status?: unknown; code?: unknown; name?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code.toLowerCase() : '';
+  const name = typeof e.name === 'string' ? e.name.toLowerCase() : '';
+  const status = typeof e.status === 'number' ? e.status : undefined;
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+
+  if (code === 'invalid_grant' || code === 'refresh_token_not_found') return false;
+  if (status !== undefined && status >= 400 && status < 500) return false;
+
+  if (name === 'authretryablefetcherror') return true;
+  if (status === 0 || (status !== undefined && status >= 500)) return true;
+  if (
+    msg.includes('failed to fetch') ||
+    msg.includes('network') ||
+    msg.includes('timeout') ||
+    msg.includes('econnrefused') ||
+    msg.includes('enotfound') ||
+    msg.includes('load failed')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isTerminalRefreshTokenError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (isTransientAuthNetworkError(err)) return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code.toLowerCase() : '';
+  const msg = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+  if (code === 'refresh_token_not_found' || code === 'invalid_grant') return true;
+  if (
+    msg.includes('invalid refresh token') ||
+    msg.includes('refresh_token_not_found') ||
+    msg.includes('invalid_grant')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function sanitizeOriginUrl(raw?: string | null): string | null {
   if (!raw) return null;
@@ -202,7 +312,7 @@ export function mapAuthError(
     lower.includes('token has expired') ||
     lower.includes('expired or invalid')
   ) {
-    return 'This verification or password reset link has expired or has already been used. Please request a new one.';
+    return 'This password reset link has expired or has already been used. Please request a new one.';
   }
   if (
     lower.includes('refresh_token_not_found') ||
@@ -212,13 +322,21 @@ export function mapAuthError(
   ) {
     return 'Your authentication session has expired. Please sign in again.';
   }
-  if (lower.includes('invalid login credentials')) {
+  if (lower.includes('invalid login credentials') || errCode === 'invalid_credentials') {
     return 'Incorrect email or password. Please check your credentials and try again.';
   }
-  if (lower.includes('email not confirmed')) {
-    return 'Please verify your email address using the confirmation link sent to your inbox before signing in.';
+  if (lower.includes('email not confirmed') || errCode === 'email_not_confirmed') {
+    return 'This legacy account is unconfirmed in Supabase Auth. Disable "Confirm email" in Supabase Auth settings or confirm the user in Supabase Dashboard before signing in.';
   }
-  if (lower.includes('user already registered') || lower.includes('already been registered')) {
+  if (
+    errCode === 'user_already_exists' ||
+    errCode === 'email_exists' ||
+    lower.includes('user already registered') ||
+    lower.includes('already been registered')
+  ) {
+    if (context === 'login') {
+      return 'Incorrect email or password. Please check your credentials and try again.';
+    }
     return 'An account with this email already exists. Please sign in or reset your password.';
   }
   if (lower.includes('password should be at least') || errCode === 'weak_password') {
@@ -236,10 +354,10 @@ export function mapAuthError(
     lower.includes('error sending magic link') ||
     lower.includes('smtp')
   ) {
-    return 'Unable to send email right now. Please check Supabase Auth email / SMTP configuration and try again.';
+    return 'Unable to send password reset email right now. Please check Supabase Auth SMTP configuration and try again.';
   }
   if (lower.includes('provider is not enabled') || lower.includes('unsupported provider')) {
-    return 'Google Sign-In is not enabled in Supabase Authentication → Providers → Google yet.';
+    return 'Sign-in provider is not enabled in Supabase Authentication settings.';
   }
   if (
     lower.includes('redirect_uri') ||
@@ -247,14 +365,14 @@ export function mapAuthError(
     lower.includes('redirect_to') ||
     lower.includes('not allowed')
   ) {
-    return 'Redirect URL is not allowlisted in Supabase Auth. Add your site URL, /auth/callback, and /reset-password under Supabase Dashboard → Authentication → URL Configuration.';
+    return 'Redirect URL is not allowlisted in Supabase Auth. Add your site URL and /reset-password under Supabase Dashboard → Authentication → URL Configuration.';
   }
   if (
     errCode === 'over_email_send_rate_limit' ||
     lower.includes('over_email_send_rate_limit') ||
     lower.includes('email rate limit exceeded')
   ) {
-    return 'Too many verification or recovery emails were requested. Supabase limits emails per hour on the default mailer—please wait a few minutes (or configure custom SMTP in Supabase Auth) and try again.';
+    return 'Too many recovery emails were requested. Supabase limits emails per hour on the default mailer—please wait a few minutes (or configure custom SMTP in Supabase Auth) and try again.';
   }
   if (lower.includes('captcha')) {
     return 'Security verification (CAPTCHA) failed. Please refresh the page and try again.';
@@ -267,19 +385,13 @@ export function mapAuthError(
     if (context === 'recovery') {
       return 'This password reset link could not be verified in this browser session. Please request a new reset link below.';
     }
-    if (context === 'verify') {
-      return 'Your email verification link was opened in a different browser or tab. If your email is verified, please sign in below with your email and password.';
-    }
-    return 'Google Sign-In could not find the browser PKCE verification state (code verifier), likely because the tab, storage, or site address changed during sign-in. Please click Continue with Google again in one tab.';
+    return 'Could not verify the browser session state for this link. Please try signing in with your email and password.';
   }
   if (lower.includes('pkce') || lower.includes('bad_oauth_callback') || lower.includes('invalid_grant')) {
     if (context === 'recovery') {
       return 'This password reset link could not be verified in this browser session. Please request a new reset link below.';
     }
-    if (context === 'verify') {
-      return 'Your email verification link expired or was opened in a different browser. If your email is verified, please sign in below with your email and password.';
-    }
-    return 'Google Sign-In authorization expired or was already used before returning to VyapaarVoice. Please try Continue with Google again.';
+    return 'Your sign-in session expired or became invalid. Please sign in again with your email and password.';
   }
   if (
     lower.includes('access_denied') ||
@@ -287,7 +399,7 @@ export function mapAuthError(
     lower.includes('canceled') ||
     lower.includes('user denied')
   ) {
-    return 'Google Sign-In was cancelled before completion. You can try again anytime.';
+    return 'Sign-in was cancelled before completion. You can try again anytime.';
   }
   if (
     errCode === 'over_request_rate_limit' ||
@@ -303,7 +415,7 @@ export function mapAuthError(
     lower.includes('load failed') ||
     lower.includes('timeout')
   ) {
-    return 'Network error while contacting Supabase authentication servers. Check your internet connection and try again.';
+    return 'Network error while contacting authentication servers. Check your internet connection and try again.';
   }
   if (
     context === 'oauth' &&
@@ -313,10 +425,10 @@ export function mapAuthError(
       lower.includes('permission to navigate') ||
       lower.includes('x-frame-options'))
   ) {
-    return 'Google blocks sign-in inside embedded preview frames. Complete Google Sign-In in the standalone tab.';
+    return 'Embedded frames blocked external authentication navigation.';
   }
   if (context === 'oauth' && (lower.includes('oauth') || lower.includes('google') || lower.includes('external code'))) {
-    return `Google authentication failed: ${raw}`;
+    return `Authentication failed: ${raw}`;
   }
   return raw;
 }

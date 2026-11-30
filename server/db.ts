@@ -453,6 +453,11 @@ export async function fetchWorkspaceSnapshot(
     isActive: p.is_active !== false,
     description: typeof p.description === 'string' ? p.description : '',
     imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+    imageSource: (typeof p.image_source === 'string'
+      ? p.image_source
+      : p.image_url
+        ? 'uploaded'
+        : 'placeholder') as ProductRecord['imageSource'],
     additionalImages: Array.isArray(p.additional_images) ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string') : [],
     showInStorefront: p.show_in_storefront !== false,
     availableForOrdering: p.available_for_ordering !== false,
@@ -609,7 +614,10 @@ export async function fetchWorkspaceSnapshot(
         whatsappNumber: cardRow.whatsapp_number || business.whatsappNumber || '',
         shopkeeperName: cardRow.shopkeeper_name || business.ownerName || '',
         logoUrl: cardRow.logo_url || business.logoUrl || '',
+        coverImageUrl: typeof cardRow.cover_image_url === 'string' ? cardRow.cover_image_url : '',
         websiteUrl: cardRow.website_url || '',
+        instagramUrl: typeof cardRow.instagram_url === 'string' ? cardRow.instagram_url : '',
+        facebookUrl: typeof cardRow.facebook_url === 'string' ? cardRow.facebook_url : '',
         categories: Array.isArray(cardRow.categories) ? cardRow.categories : [],
         isPublished: Boolean(cardRow.is_published),
         isTemporarilyUnavailable: Boolean(cardRow.is_temporarily_unavailable),
@@ -631,7 +639,10 @@ export async function fetchWorkspaceSnapshot(
         whatsappNumber: business.whatsappNumber || '',
         shopkeeperName: business.ownerName || '',
         logoUrl: business.logoUrl || '',
+        coverImageUrl: '',
         websiteUrl: '',
+        instagramUrl: '',
+        facebookUrl: '',
         categories: [],
         isPublished: false,
         isTemporarilyUnavailable: false,
@@ -1518,6 +1529,7 @@ export async function dbUpsertProduct(
     minStockLevel?: number;
     description?: string;
     imageUrl?: string;
+    imageSource?: 'uploaded' | 'library' | 'ai_illustration' | 'placeholder';
     additionalImages?: string[];
     showInStorefront?: boolean;
     availableForOrdering?: boolean;
@@ -1576,6 +1588,7 @@ export async function dbUpsertProduct(
     if (input.minStockLevel !== undefined) updates.min_stock_level = roundQty(input.minStockLevel);
     if (input.description !== undefined) updates.description = input.description.trim();
     if (input.imageUrl !== undefined) updates.image_url = input.imageUrl.trim();
+    if (input.imageSource !== undefined) updates.image_source = input.imageSource;
     if (Array.isArray(input.additionalImages)) updates.additional_images = input.additionalImages.slice(0, 5);
     if (typeof input.showInStorefront === 'boolean') updates.show_in_storefront = input.showInStorefront;
     if (typeof input.availableForOrdering === 'boolean') updates.available_for_ordering = input.availableForOrdering;
@@ -1583,6 +1596,7 @@ export async function dbUpsertProduct(
 
     let { error } = await admin.from('products').update(updates).eq('id', existing.id);
     if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+      delete updates.image_source;
       delete updates.original_price;
       delete updates.additional_images;
       delete updates.available_for_ordering;
@@ -1631,6 +1645,7 @@ export async function dbUpsertProduct(
       is_active: input.isActive !== false,
       description: input.description?.trim() || '',
       image_url: input.imageUrl?.trim() || '',
+      image_source: input.imageSource || (input.imageUrl?.trim() ? 'uploaded' : 'placeholder'),
       additional_images: Array.isArray(input.additionalImages) ? input.additionalImages.slice(0, 5) : [],
       show_in_storefront: input.showInStorefront !== false,
       available_for_ordering: input.availableForOrdering !== false,
@@ -1641,6 +1656,7 @@ export async function dbUpsertProduct(
       .select('*')
       .single();
     if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+      delete insertRow.image_source;
       delete insertRow.original_price;
       delete insertRow.additional_images;
       delete insertRow.available_for_ordering;
@@ -1910,7 +1926,10 @@ export async function dbUpsertBusinessCard(
   if (patch.whatsappNumber !== undefined) payload.whatsapp_number = patch.whatsappNumber;
   if (patch.shopkeeperName !== undefined) payload.shopkeeper_name = patch.shopkeeperName;
   if (patch.logoUrl !== undefined) payload.logo_url = patch.logoUrl;
+  if (patch.coverImageUrl !== undefined) payload.cover_image_url = patch.coverImageUrl;
   if (patch.websiteUrl !== undefined) payload.website_url = patch.websiteUrl;
+  if (patch.instagramUrl !== undefined) payload.instagram_url = patch.instagramUrl;
+  if (patch.facebookUrl !== undefined) payload.facebook_url = patch.facebookUrl;
   if (Array.isArray(patch.categories)) payload.categories = patch.categories;
   if (typeof patch.isPublished === 'boolean') payload.is_published = patch.isPublished;
   if (typeof patch.isTemporarilyUnavailable === 'boolean') {
@@ -1923,6 +1942,12 @@ export async function dbUpsertBusinessCard(
   if (typeof patch.allowDelivery === 'boolean') payload.allow_delivery = patch.allowDelivery;
 
   let { error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' });
+  if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+    delete payload.cover_image_url;
+    delete payload.instagram_url;
+    delete payload.facebook_url;
+    ({ error } = await admin.from('business_cards').upsert(payload, { onConflict: 'business_id' }));
+  }
   if (error && /column .* does not exist|schema cache/i.test(error.message)) {
     delete payload.whatsapp_number;
     delete payload.shopkeeper_name;
@@ -2179,7 +2204,10 @@ export async function dbFetchPublicStorefront(
       whatsappNumber: card.whatsapp_number || biz.whatsapp_number || '',
       shopkeeperName: card.shopkeeper_name || biz.owner_name || '',
       logoUrl: card.logo_url || biz.logo_url || '',
+      coverImageUrl: typeof card.cover_image_url === 'string' ? card.cover_image_url : '',
       websiteUrl: card.website_url || '',
+      instagramUrl: typeof card.instagram_url === 'string' ? card.instagram_url : '',
+      facebookUrl: typeof card.facebook_url === 'string' ? card.facebook_url : '',
       categories: Array.isArray(card.categories) ? card.categories : [],
       isPublished: true,
       isTemporarilyUnavailable: false,
@@ -2199,6 +2227,11 @@ export async function dbFetchPublicStorefront(
           brand: typeof p.brand === 'string' ? p.brand : '',
           description: typeof p.description === 'string' ? p.description : '',
           imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+          imageSource: (typeof p.image_source === 'string'
+            ? p.image_source
+            : p.image_url
+              ? 'uploaded'
+              : 'placeholder') as ProductRecord['imageSource'],
           additionalImages: Array.isArray(p.additional_images)
             ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string')
             : [],

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Cold Drinks and Juices illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFF7ED"/>
+      <stop offset="100%" stop-color="#FED7AA"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="28" fill="url(#bg)"/>
+  <ellipse cx="120" cy="198" rx="48" ry="10" fill="#9A3412" opacity="0.22"/>
+  <rect x="106" y="40" width="28" height="16" rx="4" fill="#DC2626" stroke="#7C2D12" stroke-width="3"/>
+  <path d="M104 56 L136 56 L148 92 L148 188 C148 193 142 196 136 196 L104 196 C98 196 92 193 92 188 L92 92 Z" fill="#F97316" stroke="#7C2D12" stroke-width="4" stroke-linejoin="round"/>
+  <rect x="92" y="108" width="56" height="44" fill="#FFFBEB"/>
+  <circle cx="120" cy="130" r="14" fill="#FACC15" stroke="#EA580C" stroke-width="2.5"/>
+  <text x="120" y="176" text-anchor="middle" font-family="system-ui, sans-serif" font-size="11" font-weight="700" fill="#FFFBEB">BEVERAGES</text>
+</svg>

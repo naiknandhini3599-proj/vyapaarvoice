@@ -20,10 +20,12 @@ import {
   getSupabaseAdminClient,
   getSystemDiagnostics,
   isViteHmrDisabled,
+  registerSupabaseUserWithoutEmail,
   resolveAuthenticatedUser,
   resolveCanonicalAppUrl,
   WorkspaceServiceError,
 } from './supabase.ts';
+import { PRODUCT_IMAGE_LIBRARY, suggestLibraryProductImage } from '../shared/productImageCatalog.ts';
 import {
   createDemoUndoSnapshot,
   demoAdjustStock,
@@ -121,6 +123,7 @@ import {
   designBusinessCardWithGemini,
   generateBusinessInsightsWithGemini,
   generateDailyBriefingWithGemini,
+  generateProductIllustrationWithGemini,
   parseBulkInventoryVoiceWithGemini,
   parsePurchaseBillWithGemini,
   parseVoiceCommandWithGemini,
@@ -190,6 +193,7 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
 export interface CreateAppOptions {
   db?: Partial<DbRepository>;
   resolveAuth?: typeof resolveAuthenticatedUser;
+  registerUser?: typeof registerSupabaseUserWithoutEmail;
   getDiagnostics?: () => Promise<SystemDiagnostics>;
   isDbConfigured?: () => boolean;
   mountApi404?: boolean;
@@ -216,6 +220,7 @@ export function createApp(options: CreateAppOptions = {}) {
     ...(options.db || {}),
   };
   const resolveAuthFn = options.resolveAuth ?? resolveAuthenticatedUser;
+  const registerUserFn = options.registerUser ?? registerSupabaseUserWithoutEmail;
   const getDiagnosticsFn = options.getDiagnostics ?? (() => getSystemDiagnostics());
   const isDbConfiguredFn = options.isDbConfigured ?? (() => isActiveDatabaseConfigured());
   const rootDir = options.rootDir ?? DEFAULT_ROOT_DIR;
@@ -531,13 +536,51 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
+  // Email + Password Registration without Verification Emails (uses Supabase Admin createUser with email_confirm: true)
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        ownerName?: string;
+        email?: string;
+        password?: string;
+        mobileNumber?: string;
+        businessName?: string;
+        businessType?: string;
+        businessLocation?: string;
+        preferredLanguage?: string;
+      };
+      const result = await registerUserFn({
+        ownerName: String(body.ownerName || ''),
+        email: String(body.email || ''),
+        password: String(body.password || ''),
+        mobileNumber: body.mobileNumber ? String(body.mobileNumber) : '',
+        businessName: body.businessName ? String(body.businessName) : '',
+        businessType: body.businessType ? String(body.businessType) : 'Kirana & General Store',
+        businessLocation: body.businessLocation ? String(body.businessLocation) : '',
+        preferredLanguage: body.preferredLanguage ? String(body.preferredLanguage) : 'en',
+      });
+      res.status(201).json({
+        user: {
+          id: result.user.id,
+          email: result.user.email,
+        },
+      });
+    } catch (err) {
+      sendRouteError(res, err, 400, 'Failed to register user account.');
+    }
+  });
+
   app.get('/api/setup/schema-sql', (_req, res) => {
     try {
       const sql1Path = path.join(rootDir, 'supabase', 'migrations', '001_initial_schema.sql');
       const sql2Path = path.join(rootDir, 'supabase', 'migrations', '002_storefront_orders_storage.sql');
+      const sql3Path = path.join(rootDir, 'supabase', 'migrations', '003_card_cover_socials_image_source.sql');
       let sql = fs.readFileSync(sql1Path, 'utf8');
       if (fs.existsSync(sql2Path)) {
         sql += `\n\n-- ======================================================\n-- Migration 002: Storefront Orders & Storage\n-- ======================================================\n\n${fs.readFileSync(sql2Path, 'utf8')}`;
+      }
+      if (fs.existsSync(sql3Path)) {
+        sql += `\n\n-- ======================================================\n-- Migration 003: Card Cover, Social Links & Product Image Source\n-- ======================================================\n\n${fs.readFileSync(sql3Path, 'utf8')}`;
       }
       res.json({ sql });
     } catch (err) {
@@ -551,12 +594,12 @@ export function createApp(options: CreateAppOptions = {}) {
       const ctx = await resolveContext(req, res);
       if (!ctx) return;
       const body = req.body as {
-        kind?: 'product' | 'logo';
+        kind?: 'product' | 'logo' | 'cover';
         mimeType?: string;
         fileBase64?: string;
         fileName?: string;
       };
-      const kind = body.kind === 'logo' ? 'logo' : 'product';
+      const kind = body.kind === 'logo' ? 'logo' : body.kind === 'cover' ? 'cover' : 'product';
       const rawMime = String(body.mimeType || '').trim().toLowerCase();
       const rawB64 = String(body.fileBase64 || '').trim();
       const dataUrlMatch = /^data:([^;]+);base64,(.+)$/i.exec(rawB64);
@@ -598,7 +641,7 @@ export function createApp(options: CreateAppOptions = {}) {
       if (ctx.mode === 'supabase') {
         const admin = getSupabaseAdminClient();
         if (admin) {
-          const bucket = kind === 'logo' ? 'business-logos' : 'product-images';
+          const bucket = kind === 'logo' || kind === 'cover' ? 'business-logos' : 'product-images';
           const objectPath = `${safeBizId}/${generatedName}`;
           try {
             const { error: upErr } = await admin.storage.from(bucket).upload(objectPath, buffer, {
@@ -1246,6 +1289,7 @@ export function createApp(options: CreateAppOptions = {}) {
         minStockLevel,
         description,
         imageUrl,
+        imageSource,
         additionalImages,
         showInStorefront,
         availableForOrdering,
@@ -1266,6 +1310,7 @@ export function createApp(options: CreateAppOptions = {}) {
         minStockLevel?: number;
         description?: string;
         imageUrl?: string;
+        imageSource?: 'uploaded' | 'library' | 'ai_illustration' | 'placeholder';
         additionalImages?: string[];
         showInStorefront?: boolean;
         availableForOrdering?: boolean;
@@ -1276,6 +1321,18 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(400).json({ error: 'Product name and non-negative stock quantity are required.' });
         return;
       }
+      const cleanImageUrl = imageUrl !== undefined ? sanitizeOptionalUrl(imageUrl) ?? '' : undefined;
+      const validImageSources = new Set(['uploaded', 'library', 'ai_illustration', 'placeholder']);
+      const cleanImageSource =
+        imageSource && validImageSources.has(imageSource)
+          ? imageSource
+          : cleanImageUrl !== undefined
+            ? cleanImageUrl
+              ? cleanImageUrl.startsWith('/product-library/')
+                ? ('library' as const)
+                : ('uploaded' as const)
+              : ('placeholder' as const)
+            : undefined;
       const payload = {
         id,
         name,
@@ -1290,7 +1347,8 @@ export function createApp(options: CreateAppOptions = {}) {
         availableStock: Number(availableStock),
         minStockLevel: minStockLevel !== undefined ? Number(minStockLevel) : undefined,
         description: description?.trim() || undefined,
-        imageUrl: imageUrl !== undefined ? sanitizeOptionalUrl(imageUrl) ?? '' : undefined,
+        imageUrl: cleanImageUrl,
+        imageSource: cleanImageSource,
         additionalImages: sanitizeAdditionalImages(additionalImages),
         showInStorefront: typeof showInStorefront === 'boolean' ? showInStorefront : undefined,
         availableForOrdering: typeof availableForOrdering === 'boolean' ? availableForOrdering : undefined,
@@ -1304,6 +1362,56 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to save product.');
+    }
+  });
+
+  // Automatic Product-Image Assistance (curated library match + optional non-blocking Gemini illustration)
+  app.post('/api/products/image-assist', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const body = (req.body || {}) as {
+        productName?: string;
+        category?: string;
+        useAi?: boolean;
+      };
+      const productName = String(body.productName || '').trim();
+      const category = String(body.category || '').trim();
+      if (!productName) {
+        res.status(400).json({ error: 'Product name is required to suggest an image.' });
+        return;
+      }
+
+      const suggestion = suggestLibraryProductImage(productName, category);
+      let aiPreview: { imageUrl: string; modelUsed: string; imageSource: 'ai_illustration' } | null = null;
+      let aiNotice: string | undefined;
+
+      if (body.useAi) {
+        const generated = await generateProductIllustrationWithGemini(productName, category);
+        if (generated) {
+          aiPreview = {
+            imageUrl: generated.imageUrl,
+            modelUsed: generated.modelUsed,
+            imageSource: 'ai_illustration',
+          };
+        } else {
+          aiNotice =
+            'Optional AI illustration preview is currently unavailable; using curated store illustration instead.';
+        }
+      }
+
+      res.json({
+        suggestion: {
+          ...suggestion,
+          imageSource: 'library' as const,
+        },
+        library: PRODUCT_IMAGE_LIBRARY,
+        aiPreview,
+        aiNotice,
+        disclaimer: 'Illustrative preview image — upload an actual product photo anytime for real packaging.',
+      });
+    } catch (err) {
+      sendRouteError(res, err, 400, 'Unable to suggest product image.');
     }
   });
 
@@ -1768,10 +1876,27 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       const ctx = await resolveContext(req, res);
       if (!ctx) return;
+      const body = (req.body || {}) as Record<string, unknown>;
+      const sanitizedPatch = { ...body } as Record<string, unknown>;
+      if (typeof body.logoUrl === 'string') {
+        sanitizedPatch.logoUrl = sanitizeOptionalUrl(body.logoUrl) ?? '';
+      }
+      if (typeof body.coverImageUrl === 'string') {
+        sanitizedPatch.coverImageUrl = sanitizeOptionalUrl(body.coverImageUrl) ?? '';
+      }
+      if (typeof body.websiteUrl === 'string') {
+        sanitizedPatch.websiteUrl = body.websiteUrl.trim() ? sanitizeOptionalUrl(body.websiteUrl) ?? '' : '';
+      }
+      if (typeof body.instagramUrl === 'string') {
+        sanitizedPatch.instagramUrl = body.instagramUrl.trim() ? sanitizeOptionalUrl(body.instagramUrl) ?? '' : '';
+      }
+      if (typeof body.facebookUrl === 'string') {
+        sanitizedPatch.facebookUrl = body.facebookUrl.trim() ? sanitizeOptionalUrl(body.facebookUrl) ?? '' : '';
+      }
       const snapshot =
         ctx.mode === 'demo'
-          ? demoUpsertBusinessCard(req.body)
-          : await db.dbUpsertBusinessCard(ctx.user, req.body, ctx.businessId);
+          ? demoUpsertBusinessCard(sanitizedPatch)
+          : await db.dbUpsertBusinessCard(ctx.user, sanitizedPatch, ctx.businessId);
       res.json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to update digital business card.');

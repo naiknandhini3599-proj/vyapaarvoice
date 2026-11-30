@@ -932,6 +932,9 @@ export function getDemoPublicStorefront(
       whatsappNumber: demoState.businessCard.whatsappNumber || demoState.business.whatsappNumber || '',
       shopkeeperName: demoState.businessCard.shopkeeperName || demoState.business.ownerName,
       logoUrl: demoState.businessCard.logoUrl || demoState.business.logoUrl || '',
+      coverImageUrl: demoState.businessCard.coverImageUrl || '',
+      instagramUrl: demoState.businessCard.instagramUrl || '',
+      facebookUrl: demoState.businessCard.facebookUrl || '',
       deliveryFee: Math.max(0, roundCurrency(Number(demoState.businessCard.deliveryFee || 0))),
       isTemporarilyUnavailable: false,
       allowPickup: demoState.businessCard.allowPickup !== false,
@@ -946,6 +949,7 @@ export function getDemoPublicStorefront(
         brand: p.brand || '',
         description: p.description || '',
         imageUrl: p.imageUrl || '',
+        imageSource: p.imageSource || (p.imageUrl ? 'uploaded' : 'placeholder'),
         additionalImages: Array.isArray(p.additionalImages) ? p.additionalImages : [],
         category: p.category,
         unit: p.unit,
@@ -1658,6 +1662,7 @@ export function demoUpsertProduct(input: {
   minStockLevel?: number;
   description?: string;
   imageUrl?: string;
+  imageSource?: 'uploaded' | 'library' | 'ai_illustration' | 'placeholder';
   additionalImages?: string[];
   showInStorefront?: boolean;
   availableForOrdering?: boolean;
@@ -1709,6 +1714,7 @@ export function demoUpsertProduct(input: {
     if (input.minStockLevel !== undefined) existing.minStockLevel = roundQty(input.minStockLevel);
     if (input.description !== undefined) existing.description = input.description.trim();
     if (input.imageUrl !== undefined) existing.imageUrl = input.imageUrl.trim();
+    if (input.imageSource !== undefined) existing.imageSource = input.imageSource;
     if (Array.isArray(input.additionalImages)) {
       existing.additionalImages = input.additionalImages.filter(Boolean).slice(0, 5);
     }
@@ -1757,6 +1763,7 @@ export function demoUpsertProduct(input: {
     isActive: input.isActive !== false,
     description: input.description?.trim() || '',
     imageUrl: input.imageUrl?.trim() || '',
+    imageSource: input.imageSource || (input.imageUrl?.trim() ? 'uploaded' : 'placeholder'),
     additionalImages: Array.isArray(input.additionalImages) ? input.additionalImages.filter(Boolean).slice(0, 5) : [],
     showInStorefront: input.showInStorefront !== false,
     availableForOrdering: input.availableForOrdering !== false,

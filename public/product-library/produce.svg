@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Fresh Vegetables and Fruits illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F0FDF4"/>
+      <stop offset="100%" stop-color="#DCFCE7"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="28" fill="url(#bg)"/>
+  <ellipse cx="120" cy="194" rx="68" ry="12" fill="#15803D" opacity="0.18"/>
+  <path d="M52 132 L188 132 L172 186 L68 186 Z" fill="#D97706" stroke="#78350F" stroke-width="4" stroke-linejoin="round"/>
+  <circle cx="92" cy="116" r="24" fill="#EF4444" stroke="#991B1B" stroke-width="3.5"/>
+  <path d="M92 92 C92 80 104 78 106 86" fill="none" stroke="#15803D" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="144" cy="118" r="22" fill="#22C55E" stroke="#166534" stroke-width="3.5"/>
+  <ellipse cx="118" cy="124" rx="20" ry="16" fill="#FACC15" stroke="#A16207" stroke-width="3"/>
+  <text x="120" y="166" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" font-weight="700" fill="#FFFDF5">FRESH PRODUCE</text>
+</svg>

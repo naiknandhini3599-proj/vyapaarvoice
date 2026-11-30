@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Toor Dal and Pulses illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFF8E1"/>
+      <stop offset="100%" stop-color="#FDE09B"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="28" fill="url(#bg)"/>
+  <ellipse cx="120" cy="192" rx="66" ry="12" fill="#B45309" opacity="0.22"/>
+  <path d="M56 128 C56 174 88 188 120 188 C152 188 184 174 184 128 Z" fill="#C2410C" stroke="#7C2D12" stroke-width="4"/>
+  <ellipse cx="120" cy="126" rx="64" ry="18" fill="#F59E0B" stroke="#7C2D12" stroke-width="4"/>
+  <circle cx="96" cy="124" r="6" fill="#FEF08A"/>
+  <circle cx="114" cy="119" r="6" fill="#FDE047"/>
+  <circle cx="132" cy="122" r="6" fill="#FEF08A"/>
+  <circle cx="146" cy="128" r="6" fill="#FDE047"/>
+  <circle cx="108" cy="130" r="6" fill="#FDE047"/>
+  <circle cx="125" cy="132" r="6" fill="#FEF08A"/>
+  <text x="120" y="84" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#7C2D12">DAL &amp; PULSES</text>
+</svg>

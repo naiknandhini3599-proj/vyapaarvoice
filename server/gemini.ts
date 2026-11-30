@@ -738,3 +738,47 @@ Return JSON { items: [...] } with name, brand, category, unit (kg, ltr, pkt, pcs
   );
   return Array.isArray(parsed.items) ? parsed.items : [];
 }
+
+export async function generateProductIllustrationWithGemini(
+  productName: string,
+  category?: string
+): Promise<{ imageUrl: string; modelUsed: string } | null> {
+  const cleanName = (productName || '').trim();
+  if (!cleanName || !process.env.GEMINI_API_KEY?.trim()) {
+    return null;
+  }
+  try {
+    const ai = getAiClient();
+    const catHint = category?.trim() ? ` (${category.trim()})` : '';
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.1-flash-lite-image',
+      contents: {
+        parts: [
+          {
+            text: `Clean flat studio product illustration of ${cleanName}${catHint} for an Indian neighborhood grocery/retail digital catalog, centered on a soft warm cream background, no text overlays, sharp simple packaging silhouette.`,
+          },
+        ],
+      },
+      config: {
+        imageConfig: {
+          aspectRatio: '1:1',
+        },
+      },
+    });
+    for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+      if (part.inlineData?.data) {
+        const mime = part.inlineData.mimeType || 'image/png';
+        if (/^image\/(png|jpeg|jpg|webp)$/i.test(mime)) {
+          return {
+            imageUrl: `data:${mime};base64,${part.inlineData.data}`,
+            modelUsed: 'gemini-3.1-flash-lite-image',
+          };
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+

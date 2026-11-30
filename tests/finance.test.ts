@@ -633,13 +633,14 @@ test('authHelpers canonical URLs, SPA auth routes, and Supabase error mapping wo
   assert.equal(buildAppRoutePath('dashboard'), '/dashboard');
   assert.equal(buildAppRoutePath('store', 'sharma-kirana-pune'), '/store/sharma-kirana-pune');
 
-  // Supabase Auth error mapping across signup, login, verification, OAuth, rate limits, CAPTCHA, and recovery
+  // Supabase Auth error mapping across signup, login, rate limits, CAPTCHA, and recovery
   assert.match(mapAuthError('Invalid login credentials', 'login'), /Incorrect email or password/i);
-  assert.match(mapAuthError('Email not confirmed', 'login'), /verify your email/i);
+  assert.match(mapAuthError('Email not confirmed', 'login'), /unconfirmed|Confirm email/i);
   assert.match(mapAuthError('User already registered', 'register'), /already exists/i);
-  assert.match(mapAuthError('Error sending confirmation email', 'register'), /SMTP|email/i);
+  assert.match(mapAuthError('User already registered', 'login'), /Incorrect email or password/i);
+  assert.match(mapAuthError('Error sending recovery email', 'forgot'), /SMTP|email/i);
   assert.match(
-    mapAuthError({ code: 'over_email_send_rate_limit', message: 'Email rate limit exceeded' }, 'register'),
+    mapAuthError({ code: 'over_email_send_rate_limit', message: 'Email rate limit exceeded' }, 'forgot'),
     /default mailer|SMTP|emails per hour/i
   );
   assert.match(
@@ -647,11 +648,10 @@ test('authHelpers canonical URLs, SPA auth routes, and Supabase error mapping wo
     /60 seconds/i
   );
   assert.match(mapAuthError('captcha verification process failed', 'register'), /CAPTCHA/i);
-  assert.match(mapAuthError({ code: 'otp_expired', message: 'Email link is invalid or has expired' }, 'verify'), /expired/i);
+  assert.match(mapAuthError({ code: 'otp_expired', message: 'Email link is invalid or has expired' }, 'recovery'), /expired/i);
   assert.match(mapAuthError('access_denied', 'oauth'), /cancelled/i);
-  assert.match(mapAuthError('both auth code and code verifier should be non-empty (PKCE)', 'oauth'), /PKCE|code verifier/i);
-  assert.match(mapAuthError('invalid_grant: code has expired', 'oauth'), /expired or was already used/i);
-  assert.match(mapAuthError('both auth code and code verifier should be non-empty (PKCE)', 'verify'), /different browser or tab/i);
+  assert.match(mapAuthError('both auth code and code verifier should be non-empty (PKCE)', 'oauth'), /verify the browser session|email and password/i);
+  assert.match(mapAuthError('invalid_grant: code has expired', 'oauth'), /expired or became invalid/i);
   assert.match(mapAuthError('both auth code and code verifier should be non-empty (PKCE)', 'recovery'), /new reset link/i);
   assert.match(mapAuthError('redirect_to URL is not allowed', 'oauth'), /allowlisted/i);
   assert.match(mapAuthError('Unsupported provider: provider is not enabled', 'oauth'), /not enabled/i);

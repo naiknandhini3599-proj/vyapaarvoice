@@ -1055,5 +1055,104 @@ test('Server-side email-free registration (/api/auth/register) + immediate login
   });
 });
 
+test('Existing-account state diagnostics detect OAuth-only, unconfirmed, disabled, and idempotent MongoDB profile lookup', async () => {
+  const existingUsers = [
+    {
+      id: 'oauth-only-1',
+      email: 'googleonly@example.com',
+      email_confirmed_at: '2026-11-27T15:52:17.499Z',
+      identities: [{ provider: 'google' }],
+      app_metadata: { provider: 'google', providers: ['google'] },
+    },
+    {
+      id: 'unconfirmed-1',
+      email: 'pending@example.com',
+      email_confirmed_at: null,
+      identities: [{ provider: 'email' }],
+      app_metadata: { provider: 'email', providers: ['email'] },
+    },
+    {
+      id: 'disabled-1',
+      email: 'banned@example.com',
+      email_confirmed_at: '2026-11-27T15:52:17.499Z',
+      banned_until: '2099-01-01T00:00:00.000Z',
+      identities: [{ provider: 'email' }],
+      app_metadata: { provider: 'email', providers: ['email'] },
+    },
+  ];
+
+  const fakeAdmin = {
+    auth: {
+      admin: {
+        createUser: async () => ({
+          data: { user: null },
+          error: { code: 'email_exists', message: 'A user with this email address has already been registered' },
+        }),
+        listUsers: async () => ({
+          data: { users: existingUsers },
+          error: null,
+        }),
+      },
+    },
+  } as unknown as Parameters<typeof registerSupabaseUserWithoutEmail>[1];
+
+  await assert.rejects(
+    () =>
+      registerSupabaseUserWithoutEmail(
+        { ownerName: 'Google User', email: 'googleonly@example.com', password: 'Password123!' },
+        fakeAdmin
+      ),
+    (err: unknown) =>
+      err instanceof Error &&
+      (err as { code?: string; statusCode?: number }).statusCode === 409 &&
+      (err as { code?: string }).code === 'USER_EXISTS_OAUTH_ONLY' &&
+      /Google Sign-In/i.test(err.message)
+  );
+
+  await assert.rejects(
+    () =>
+      registerSupabaseUserWithoutEmail(
+        { ownerName: 'Pending User', email: 'pending@example.com', password: 'Password123!' },
+        fakeAdmin
+      ),
+    (err: unknown) =>
+      err instanceof Error &&
+      (err as { code?: string }).code === 'USER_EXISTS_UNCONFIRMED' &&
+      /unconfirmed/i.test(err.message)
+  );
+
+  await assert.rejects(
+    () =>
+      registerSupabaseUserWithoutEmail(
+        { ownerName: 'Banned User', email: 'banned@example.com', password: 'Password123!' },
+        fakeAdmin
+      ),
+    (err: unknown) =>
+      err instanceof Error &&
+      (err as { code?: string }).code === 'USER_EXISTS_DISABLED'
+  );
+
+  // MongoDB profile lookup remains idempotent under concurrent ensureUserBusiness calls without duplicating profiles
+  const harness = new InMemoryMongoHarness();
+  await ensureMongoCollectionsAndIndexes(harness.getDb());
+  const mongoRepo = createMongoRepository({
+    getDb: async () => harness.getDb(),
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+  const concurrentUser = makeTestUser('99999999-9999-4999-8999-999999999999', 'concurrent@shop.in', {
+    full_name: 'Concurrent Owner',
+    business_name: 'Concurrent Kirana',
+    business_location: 'Pune',
+  });
+  const [res1, res2] = await Promise.all([
+    mongoRepo.ensureUserBusiness(concurrentUser),
+    mongoRepo.ensureUserBusiness(concurrentUser),
+  ]);
+  assert.equal(res1.business.id, res2.business.id);
+  assert.equal(await harness.getDb().collection(MONGO_COLLECTIONS.profiles).countDocuments({}), 1);
+  assert.equal(await harness.getDb().collection(MONGO_COLLECTIONS.businesses).countDocuments({}), 1);
+});
+
+
 
 

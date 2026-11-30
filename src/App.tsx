@@ -13,11 +13,17 @@ import { SUPPORTED_LANGUAGES, TRANSLATIONS } from './i18n/translations.ts';
 import { apiFetchJson, ApiRequestError } from './lib/api.ts';
 import {
   buildAppRoutePath,
+  clearIntendedDestination,
+  consumeIntendedDestination,
+  GOOGLE_SIGN_IN_ENABLED,
   getAppBasePath,
   getOAuthCallbackUrl,
   isEmbeddedFrame,
+  isTerminalRefreshTokenError,
+  isTransientAuthNetworkError,
   mapAuthError,
   parseAppRoute,
+  saveIntendedDestination,
 } from './lib/authHelpers.ts';
 import { getSupabaseBrowserClient, initSupabaseRuntimeConfig } from './lib/supabase.ts';
 import {
@@ -72,6 +78,42 @@ type ScreenViewMode = 'landing' | 'auth' | 'workspace';
 type AuthViewMode = 'login' | 'register' | 'forgot' | 'recovery';
 
 const SELECTED_BUSINESS_STORAGE_KEY = 'vv_selected_business_id';
+
+const VALID_APP_MODULES: ReadonlySet<string> = new Set([
+  'overview',
+  'sales',
+  'expenses',
+  'customers',
+  'udhaar',
+  'inventory',
+  'returns',
+  'ledger',
+  'pnl',
+  'reports',
+  'voice',
+  'copilot',
+  'insights',
+  'health_score',
+  'cash_flow',
+  'stock_prediction',
+  'error_detector',
+  'audit',
+  'invoices',
+  'payments',
+  'orders',
+  'business_card',
+  'storefront',
+  'reminders',
+  'feedback',
+  'profile',
+  'settings',
+]);
+
+function sanitizeModuleId(raw?: string | null): AppModuleId | null {
+  if (!raw) return null;
+  const clean = raw.trim();
+  return VALID_APP_MODULES.has(clean) ? (clean as AppModuleId) : null;
+}
 
 function replaceRouteUrl(
   route: 'landing' | 'login' | 'signup' | 'forgot-password' | 'reset-password' | 'dashboard',
@@ -237,9 +279,7 @@ export function App() {
   const [activeModule, setActiveModule] = useState<AppModuleId>(() => {
     if (typeof window === 'undefined') return 'overview';
     const sp = new URLSearchParams(window.location.search);
-    const mod = sp.get('module');
-    if (mod === 'reminders' || mod === 'orders') return mod;
-    return 'overview';
+    return sanitizeModuleId(sp.get('module')) || 'overview';
   });
 
   const [publicStoreSlug, setPublicStoreSlug] = useState<string | null>(() => readStoreSlugFromLocation());
@@ -473,12 +513,12 @@ export function App() {
                 await loadWorkspace(mode, refreshRes.data.session.access_token, bizIdOverride, true);
                 return;
               }
-              const refreshErrMsg =
-                refreshRes.error instanceof Error
-                  ? refreshRes.error.message.toLowerCase()
-                  : String((refreshRes.error as { message?: string } | null)?.message || '').toLowerCase();
-              if (refreshErrMsg.includes('failed to fetch') || refreshErrMsg.includes('network')) {
+              if (isTransientAuthNetworkError(refreshRes.error)) {
                 setErrorMsg('Network issue while refreshing session. Check your connection and retry.');
+                return;
+              }
+              if (!isTerminalRefreshTokenError(refreshRes.error) && refreshRes.error) {
+                setErrorMsg('Temporary issue verifying your session. Please retry.');
                 return;
               }
             }
@@ -705,6 +745,12 @@ export function App() {
           });
           setAuthBannerMsg(null);
           setAuthInfoMsg(null);
+          const intended = consumeIntendedDestination();
+          if (intended) {
+            const targetMod = sanitizeModuleId(intended.module);
+            if (targetMod) setActiveModule(targetMod);
+            if (intended.reminderId) setHighlightReminderId(intended.reminderId);
+          }
           setScreenMode('workspace');
           if (!readStoreSlugFromLocation()) {
             cleanUrlToRoute('dashboard');
@@ -783,7 +829,7 @@ export function App() {
             setAuthChecking(false);
             return;
           }
-          setAuthInfoMsg('Email verified successfully. Sign in below to access your workspace.');
+          setAuthInfoMsg('Account confirmed. Sign in below to access your workspace.');
           setAuthInitialView('login');
           setScreenMode('auth');
           cleanUrlToRoute('login');
@@ -820,9 +866,6 @@ export function App() {
           return;
         }
 
-        // If ?code= is still present and initialize() skipped exchange (e.g. GoTrue _isPKCECallback
-        // saw no verifier or URL hadn't been consumed yet), run exchangeCodeForSession explicitly once
-        // so either the session establishes cleanly or the exact PKCE error surfaces immediately.
         if (pkceCode && !callbackInfo.errorText) {
           const exchRes = await supabase.auth
             .exchangeCodeForSession(pkceCode)
@@ -833,7 +876,7 @@ export function App() {
             setAuthChecking(false);
             return;
           }
-          const exchErr = exchRes.error || new Error('PKCE code verifier not found in storage.');
+          const exchErr = exchRes.error || new Error('Session code verifier not found in storage.');
           setAuthBannerMsg(
             mapAuthError(exchErr, callbackInfo.isRecovery ? 'recovery' : 'oauth')
           );
@@ -845,9 +888,15 @@ export function App() {
         }
       }
 
-      // If opened in a standalone browser tab from an embedded preview (?oauth=google),
-      // trigger Supabase Google OAuth directly in this top-level tab.
-      if (supabase && callbackInfo.autoGoogleOAuth && !isEmbeddedFrame() && !callbackInfo.errorText && !pkceCode) {
+      // Google OAuth standalone auto-launch gated behind GOOGLE_SIGN_IN_ENABLED
+      if (
+        GOOGLE_SIGN_IN_ENABLED &&
+        supabase &&
+        callbackInfo.autoGoogleOAuth &&
+        !isEmbeddedFrame() &&
+        !callbackInfo.errorText &&
+        !pkceCode
+      ) {
         setAuthInitialView(callbackInfo.requestedAuthView === 'register' ? 'register' : 'login');
         setScreenMode('auth');
         cleanUrlToRoute(callbackInfo.requestedAuthView === 'register' ? 'signup' : 'login');
@@ -875,7 +924,7 @@ export function App() {
       if (callbackInfo.errorText) {
         cleanUrlToRoute(callbackInfo.isRecovery ? 'forgot-password' : 'login');
       } else if (callbackInfo.isCallbackRoute) {
-        setAuthBannerMsg('Authentication callback did not include a verified session. Please sign in or try again.');
+        setAuthBannerMsg('Authentication callback did not include an active session. Please sign in below.');
         setAuthInitialView('login');
         setScreenMode('auth');
         cleanUrlToRoute('login');
@@ -886,7 +935,12 @@ export function App() {
         setScreenMode('auth');
         cleanUrlToRoute('forgot-password');
       } else if (callbackInfo.routeName === 'dashboard') {
-        // Protect /dashboard when unauthenticated
+        if (typeof window !== 'undefined') {
+          const sp = new URLSearchParams(window.location.search);
+          const urlMod = sanitizeModuleId(sp.get('module')) || 'overview';
+          const urlRemId = sp.get('reminderId') || undefined;
+          saveIntendedDestination({ module: urlMod, reminderId: urlRemId });
+        }
         setAuthInitialView('login');
         setScreenMode('auth');
         cleanUrlToRoute('login');
@@ -1112,6 +1166,7 @@ export function App() {
   const handleSignOut = async () => {
     manualSignOutRef.current = true;
     passwordRecoveryModeRef.current = false;
+    clearIntendedDestination();
     const supabase = getSupabaseBrowserClient();
     try {
       if (authUser?.mode === 'supabase' && supabase) {
@@ -1325,10 +1380,17 @@ export function App() {
             const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
             resolvedToken = data.session?.access_token || null;
           }
+          const intended = consumeIntendedDestination();
+          if (intended) {
+            const targetModule = sanitizeModuleId(intended.module);
+            if (targetModule) setActiveModule(targetModule);
+            if (intended.reminderId) {
+              setHighlightReminderId(intended.reminderId);
+            }
+          }
           setAccessToken(resolvedToken);
           setAuthUser(profile);
           setLanguage(profile.preferredLanguage);
-          setActiveModule('overview');
           setScreenMode('workspace');
           replaceRouteUrl('dashboard', true);
         }}
@@ -1829,9 +1891,16 @@ export function App() {
           <div className="vv-surface-3d rounded-3xl p-6 sm:p-8 max-w-2xl mx-auto space-y-4 border border-red-200">
             <div className="space-y-1">
               <div className="text-xs font-bold uppercase tracking-wide text-red-700">
-                Signed in as {authUser.email || authUser.fullName} — Workspace Load Failed
+                Signed in as {authUser.email || authUser.fullName} —{' '}
+                {/mongo|database|postgres|unavailable|configured/i.test(errorMsg)
+                  ? 'Database Connection Issue'
+                  : 'Workspace Load Failed'}
               </div>
-              <h2 className="text-lg font-bold text-[#291D14]">Unable to load business workspace</h2>
+              <h2 className="text-lg font-bold text-[#291D14]">
+                {/mongo|database|postgres|unavailable|configured/i.test(errorMsg)
+                  ? 'Database unavailable while loading your shop profile'
+                  : 'Unable to load business workspace'}
+              </h2>
               <p className="text-xs text-[#5C4328] leading-relaxed">{errorMsg}</p>
             </div>
             <div className="flex flex-wrap items-center gap-3">

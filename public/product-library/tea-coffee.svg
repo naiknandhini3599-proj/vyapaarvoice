@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Tea Leaves and Coffee illustration">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FEFCE8"/>
+      <stop offset="100%" stop-color="#FDE4B4"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="28" fill="url(#bg)"/>
+  <ellipse cx="120" cy="196" rx="64" ry="11" fill="#78350F" opacity="0.2"/>
+  <rect x="64" y="64" width="112" height="122" rx="16" fill="#78350F" stroke="#451A03" stroke-width="4"/>
+  <rect x="76" y="88" width="88" height="62" rx="10" fill="#FEF3C7"/>
+  <path d="M120 100 C108 112 108 128 120 138 C132 128 132 112 120 100 Z" fill="#15803D"/>
+  <path d="M120 104 L120 134" stroke="#BBF7D0" stroke-width="2"/>
+  <text x="120" y="172" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" font-weight="700" fill="#FEF3C7">TEA &amp; COFFEE</text>
+</svg>

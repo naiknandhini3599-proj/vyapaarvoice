@@ -35,6 +35,8 @@ export interface CustomerRecord {
   updatedAt: string;
 }
 
+export type ProductImageSource = 'uploaded' | 'library' | 'ai_illustration' | 'placeholder';
+
 export interface ProductRecord {
   id: string;
   businessId: string;
@@ -54,6 +56,7 @@ export interface ProductRecord {
   isActive: boolean;
   description?: string;
   imageUrl?: string;
+  imageSource?: ProductImageSource;
   additionalImages?: string[];
   showInStorefront?: boolean;
   availableForOrdering?: boolean;
@@ -199,7 +202,10 @@ export interface BusinessCardRecord {
   whatsappNumber?: string;
   shopkeeperName?: string;
   logoUrl?: string;
+  coverImageUrl?: string;
   websiteUrl: string;
+  instagramUrl?: string;
+  facebookUrl?: string;
   categories: string[];
   isPublished: boolean;
   isTemporarilyUnavailable?: boolean;
@@ -560,6 +566,7 @@ export interface PublicStorefrontPayload {
     brand?: string;
     description?: string;
     imageUrl?: string;
+    imageSource?: 'uploaded' | 'library' | 'ai_illustration' | 'placeholder';
     additionalImages?: string[];
     category: string;
     unit: string;
@@ -590,7 +597,9 @@ export interface SystemDiagnostics {
   supabaseConfigured: boolean;
   supabaseAdminConfigured: boolean;
   supabaseAuthReachable?: boolean;
+  viteSupabaseAligned?: boolean;
   googleAuthEnabled?: boolean;
+  emailConfirmationRequired?: boolean;
   supabaseSchemaReady: boolean;
   activeDatabaseBackend?: 'postgres' | 'mongodb';
   databaseReady?: boolean;

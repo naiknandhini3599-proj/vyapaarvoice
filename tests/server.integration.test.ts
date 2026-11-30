@@ -31,6 +31,7 @@ import {
 } from '../server/db/mongoRepository.ts';
 import { ForbiddenBusinessError as PgForbiddenBusinessError } from '../server/db.ts';
 import { getSystemDiagnostics } from '../server/supabase.ts';
+import { isTemporaryPreviewOrigin } from '../src/lib/authHelpers.ts';
 import { InMemoryMongoHarness } from './helpers/inMemoryMongo.ts';
 
 function makeSupabaseUser(id: string, email: string, fullName = 'Test Owner'): User {
@@ -974,4 +975,164 @@ test('Mini Store, Digital Card, Image Upload, Multi-Shop Isolation & Order Lifec
     assert.equal(mutateFinal.status, 400);
   });
 });
+
+test('Part 13: Product image-assist, card cover/socials persistence, imageSource tracking & preview URL guard', async () => {
+  // 1. Temporary Preview vs Stable Public Domain Origin detection
+  assert.equal(isTemporaryPreviewOrigin('http://localhost:3000'), true);
+  assert.equal(isTemporaryPreviewOrigin('http://127.0.0.1:3000'), true);
+  assert.equal(isTemporaryPreviewOrigin('https://ais-dev-abc123.us-west1.run.app'), true);
+  assert.equal(isTemporaryPreviewOrigin('https://aistudio.google.com/apps'), true);
+  assert.equal(isTemporaryPreviewOrigin('https://mykirana.in'), false);
+  assert.equal(isTemporaryPreviewOrigin('https://shop.vyapaarvoice.com'), false);
+
+  const harness = new InMemoryMongoHarness();
+  const mongoRepo = createMongoRepository({
+    getDb: async () => harness.getDb(),
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+  const owner = makeSupabaseUser('cccc3333-3333-4333-8333-333333333333', 'part13@kirana.in', 'Part 13 Owner');
+
+  const app = createApp({
+    db: mongoRepo,
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+      if (token === 'token-p13') return { user: owner, provider: 'supabase' };
+      return { user: null, errorCode: 'INVALID_SESSION', errorMessage: 'Invalid token' };
+    },
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    const setupRes = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-p13' },
+      body: JSON.stringify({
+        ownerName: 'Ramesh Kirana',
+        mobileNumber: '9833333333',
+        businessName: 'Ramesh Supermart',
+        businessLocation: 'Jaipur',
+      }),
+    });
+    assert.equal(setupRes.status, 201);
+    const bizId = ((await setupRes.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    // 2. POST /api/products/image-assist auth check (401), validation check (400), and curated library match
+    const unauthAssist = await fetch(`${baseUrl}/api/products/image-assist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productName: 'Basmati Rice' }),
+    });
+    assert.equal(unauthAssist.status, 401);
+
+    const blankAssist = await fetch(`${baseUrl}/api/products/image-assist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-p13', 'X-Business-Id': bizId },
+      body: JSON.stringify({ productName: '   ' }),
+    });
+    assert.equal(blankAssist.status, 400);
+
+    const riceAssistRes = await fetch(`${baseUrl}/api/products/image-assist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-p13', 'X-Business-Id': bizId },
+      body: JSON.stringify({ productName: 'Basmati Rice 5kg', category: 'Grains', useAi: false }),
+    });
+    assert.equal(riceAssistRes.status, 200);
+    const riceAssist = (await riceAssistRes.json()) as {
+      suggestion: { imageUrl: string; imageSource: string };
+      library: Array<{ id: string; imageUrl: string }>;
+      disclaimer: string;
+    };
+    assert.equal(riceAssist.suggestion.imageUrl, '/product-library/rice.svg');
+    assert.equal(riceAssist.suggestion.imageSource, 'library');
+    assert.equal(riceAssist.library.length, 16);
+    assert.ok(riceAssist.disclaimer.toLowerCase().includes('illustrative'));
+
+    // 3. Cover upload via /api/storage/upload (kind: 'cover') + card coverImageUrl & social links persistence
+    const tinyPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const coverUpload = await fetch(`${baseUrl}/api/storage/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-p13', 'X-Business-Id': bizId },
+      body: JSON.stringify({ kind: 'cover', mimeType: 'image/png', fileBase64: tinyPngBase64, fileName: 'banner.png' }),
+    });
+    assert.equal(coverUpload.status, 201);
+    const coverUrl = ((await coverUpload.json()) as { url: string }).url;
+
+    const cardPut = await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-p13', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        publicSlug: 'ramesh-supermart-jaipur',
+        isPublished: true,
+        coverImageUrl: coverUrl,
+        instagramUrl: 'https://instagram.com/rameshsupermart',
+        facebookUrl: 'https://facebook.com/rameshsupermart',
+      }),
+    });
+    assert.equal(cardPut.status, 200);
+    const cardPutSnap = ((await cardPut.json()) as {
+      snapshot: {
+        businessCard: {
+          coverImageUrl?: string;
+          instagramUrl?: string;
+          facebookUrl?: string;
+        };
+      };
+    }).snapshot;
+    assert.equal(cardPutSnap.businessCard.coverImageUrl, coverUrl);
+    assert.equal(cardPutSnap.businessCard.instagramUrl, 'https://instagram.com/rameshsupermart');
+    assert.equal(cardPutSnap.businessCard.facebookUrl, 'https://facebook.com/rameshsupermart');
+
+    // 4. Persist product with imageSource: 'library' and product with uploaded imageUrl
+    const libProdRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-p13', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        name: 'Royal Basmati Rice',
+        category: 'Grains & Staples',
+        unit: 'kg',
+        sellingPrice: 120,
+        availableStock: 10,
+        imageUrl: '/product-library/rice.svg',
+        imageSource: 'library',
+        showInStorefront: true,
+      }),
+    });
+    assert.equal(libProdRes.status, 201);
+
+    const upProdRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-p13', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        name: 'Pure Farm Honey',
+        category: 'Grains & Staples',
+        unit: 'jar',
+        sellingPrice: 250,
+        availableStock: 6,
+        imageUrl: coverUrl,
+        imageSource: 'uploaded',
+        showInStorefront: true,
+      }),
+    });
+    assert.equal(upProdRes.status, 201);
+
+    // 5. Public storefront response reflects coverImageUrl, social links, and imageSource flags
+    const storeRes = await fetch(`${baseUrl}/api/public/store/ramesh-supermart-jaipur`);
+    assert.equal(storeRes.status, 200);
+    const storeJson = (await storeRes.json()) as {
+      card: { coverImageUrl?: string; instagramUrl?: string; facebookUrl?: string };
+      products: Array<{ name: string; imageUrl?: string; imageSource?: string }>;
+    };
+    assert.equal(storeJson.card.coverImageUrl, coverUrl);
+    assert.equal(storeJson.card.instagramUrl, 'https://instagram.com/rameshsupermart');
+    assert.equal(storeJson.card.facebookUrl, 'https://facebook.com/rameshsupermart');
+    const savedRice = storeJson.products.find((p) => p.name === 'Royal Basmati Rice');
+    const savedHoney = storeJson.products.find((p) => p.name === 'Pure Farm Honey');
+    assert.equal(savedRice?.imageSource, 'library');
+    assert.equal(savedRice?.imageUrl, '/product-library/rice.svg');
+    assert.equal(savedHoney?.imageSource, 'uploaded');
+    assert.equal(savedHoney?.imageUrl, coverUrl);
+  });
+});
+
 

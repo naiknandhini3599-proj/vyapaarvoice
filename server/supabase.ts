@@ -241,7 +241,7 @@ export async function checkSupabaseSchemaReady(): Promise<{
 async function checkSupabaseAuthStatus(
   url: string,
   anonKey: string
-): Promise<{ reachable: boolean; googleEnabled?: boolean }> {
+): Promise<{ reachable: boolean; googleEnabled?: boolean; emailConfirmationRequired?: boolean }> {
   if (!url || !anonKey) return { reachable: false };
   try {
     const res = await fetch(`${url}/auth/v1/settings`, {
@@ -249,9 +249,14 @@ async function checkSupabaseAuthStatus(
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return { reachable: false };
-    const data = (await res.json().catch(() => null)) as { external?: { google?: boolean } } | null;
+    const data = (await res.json().catch(() => null)) as {
+      external?: { google?: boolean };
+      mailer_autoconfirm?: boolean;
+    } | null;
     const googleEnabled = typeof data?.external?.google === 'boolean' ? data.external.google : undefined;
-    return { reachable: true, googleEnabled };
+    const emailConfirmationRequired =
+      typeof data?.mailer_autoconfirm === 'boolean' ? !data.mailer_autoconfirm : undefined;
+    return { reachable: true, googleEnabled, emailConfirmationRequired };
   } catch {
     return { reachable: false };
   }
@@ -261,7 +266,10 @@ export interface DiagnosticsOverrides {
   dbBackendRaw?: string;
   checkPostgresSchema?: () => Promise<{ ready: boolean; missingTables: string[]; error?: string }>;
   checkMongo?: () => Promise<MongoHealthStatus>;
-  checkSupabaseAuth?: (url: string, anonKey: string) => Promise<{ reachable: boolean; googleEnabled?: boolean }>;
+  checkSupabaseAuth?: (
+    url: string,
+    anonKey: string
+  ) => Promise<{ reachable: boolean; googleEnabled?: boolean; emailConfirmationRequired?: boolean }>;
 }
 
 export async function getSystemDiagnostics(overrides?: DiagnosticsOverrides): Promise<SystemDiagnostics> {
@@ -313,13 +321,22 @@ export async function getSystemDiagnostics(overrides?: DiagnosticsOverrides): Pr
         ? 'disabled'
         : 'http-server-same-origin';
 
+  const viteUrl = (process.env.VITE_SUPABASE_URL || '').trim();
+  const viteAnon = (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const viteSupabaseAligned =
+    Boolean(url && anonKey) &&
+    (!viteUrl || viteUrl === url) &&
+    (!viteAnon || viteAnon === anonKey);
+
   return {
     geminiConfigured: geminiReady,
     speechConfigured: geminiReady,
     supabaseConfigured: Boolean(url && anonKey),
     supabaseAdminConfigured: Boolean(url && serviceRoleKey),
     supabaseAuthReachable: authStatus.reachable,
+    viteSupabaseAligned,
     googleAuthEnabled: authStatus.googleEnabled,
+    emailConfirmationRequired: authStatus.emailConfirmationRequired,
     supabaseSchemaReady: dbReady,
     activeDatabaseBackend: backendState.backend,
     databaseReady: dbReady,
@@ -339,3 +356,171 @@ export async function getSystemDiagnostics(overrides?: DiagnosticsOverrides): Pr
     supportedLanguages: ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'],
   };
 }
+
+export interface SafeAuthAccountStatus {
+  exists: boolean;
+  confirmed: boolean;
+  banned: boolean;
+  providers: string[];
+  hasEmailIdentity: boolean;
+  hasGoogleIdentity: boolean;
+  createdAt?: string | null;
+  lastSignInAt?: string | null;
+}
+
+export async function inspectSupabaseAuthAccountByEmail(
+  email: string,
+  adminClientOverride?: SupabaseClient | null
+): Promise<SafeAuthAccountStatus | null> {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) return null;
+  const admin = adminClientOverride === undefined ? getSupabaseAdminClient() : adminClientOverride;
+  if (!admin || typeof admin.auth?.admin?.listUsers !== 'function') return null;
+
+  try {
+    for (let page = 1; page <= 10; page += 1) {
+      const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 200 });
+      if (error) return null;
+      const users = data?.users || [];
+      const found = users.find((u) => (u.email || '').trim().toLowerCase() === cleanEmail);
+      if (found) {
+        const identityProviders = (found.identities || []).map((i) => String(i.provider || '').toLowerCase()).filter(Boolean);
+        const appProviders = Array.isArray(found.app_metadata?.providers)
+          ? (found.app_metadata.providers as unknown[]).map((p) => String(p || '').toLowerCase()).filter(Boolean)
+          : typeof found.app_metadata?.provider === 'string'
+            ? [found.app_metadata.provider.toLowerCase()]
+            : [];
+        const providers = Array.from(new Set([...identityProviders, ...appProviders]));
+        const bannedUntil = (found as { banned_until?: string | null }).banned_until;
+        const banned = Boolean(bannedUntil && new Date(bannedUntil).getTime() > Date.now());
+        return {
+          exists: true,
+          confirmed: Boolean(found.email_confirmed_at),
+          banned,
+          providers,
+          hasEmailIdentity: providers.includes('email'),
+          hasGoogleIdentity: providers.includes('google'),
+          createdAt: found.created_at || null,
+          lastSignInAt: found.last_sign_in_at || null,
+        };
+      }
+      if (users.length < 200) break;
+    }
+    return {
+      exists: false,
+      confirmed: false,
+      banned: false,
+      providers: [],
+      hasEmailIdentity: false,
+      hasGoogleIdentity: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface RegisterWithoutEmailInput {
+  ownerName: string;
+  email: string;
+  password: string;
+  mobileNumber?: string;
+  businessName?: string;
+  businessType?: string;
+  businessLocation?: string;
+  preferredLanguage?: string;
+}
+
+const REGISTER_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export async function registerSupabaseUserWithoutEmail(
+  input: RegisterWithoutEmailInput,
+  adminClientOverride?: SupabaseClient | null
+): Promise<{ user: User }> {
+  const cleanOwner = String(input.ownerName || '').trim();
+  const cleanEmail = String(input.email || '').trim().toLowerCase();
+  const password = String(input.password || '');
+
+  if (cleanOwner.length < 2) {
+    throw new WorkspaceServiceError(400, 'INVALID_OWNER_NAME', 'Please enter your full name (at least 2 characters).');
+  }
+  if (!REGISTER_EMAIL_REGEX.test(cleanEmail)) {
+    throw new WorkspaceServiceError(400, 'INVALID_EMAIL', 'Please enter a valid email address.');
+  }
+  if (password.length < 6) {
+    throw new WorkspaceServiceError(400, 'WEAK_PASSWORD', 'Password must be at least 6 characters long.');
+  }
+
+  const admin = adminClientOverride === undefined ? getSupabaseAdminClient() : adminClientOverride;
+  if (!admin) {
+    throw new WorkspaceServiceError(
+      503,
+      'AUTH_ADMIN_NOT_CONFIGURED',
+      'Supabase server registration is not configured (SUPABASE_SERVICE_ROLE_KEY missing).'
+    );
+  }
+
+  const { data, error } = await admin.auth.admin.createUser({
+    email: cleanEmail,
+    password,
+    email_confirm: true,
+    user_metadata: {
+      full_name: cleanOwner,
+      mobile_number: String(input.mobileNumber || '').trim(),
+      business_name: String(input.businessName || '').trim(),
+      business_type: String(input.businessType || 'Kirana & General Store').trim() || 'Kirana & General Store',
+      business_location: String(input.businessLocation || '').trim(),
+      preferred_language: String(input.preferredLanguage || 'en').trim() || 'en',
+    },
+  });
+
+  if (error) {
+    const errCode = typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code.toLowerCase() : '';
+    const errMsg = error.message || 'Unable to create account.';
+    if (errCode === 'email_exists' || errCode === 'user_already_exists' || /already.*registered|already exists|email_exists/i.test(errMsg)) {
+      const accountState = await inspectSupabaseAuthAccountByEmail(cleanEmail, admin);
+      if (accountState?.exists) {
+        if (accountState.banned) {
+          throw new WorkspaceServiceError(
+            409,
+            'USER_EXISTS_DISABLED',
+            'An account with this email exists, but it is currently disabled in Supabase Auth.'
+          );
+        }
+        if (!accountState.confirmed) {
+          throw new WorkspaceServiceError(
+            409,
+            'USER_EXISTS_UNCONFIRMED',
+            'An unconfirmed account with this email already exists in Supabase Auth. Turn OFF "Confirm email" in Supabase Auth settings and confirm the user in Supabase Dashboard (or reset password) before signing in.'
+          );
+        }
+        if (!accountState.hasEmailIdentity && accountState.hasGoogleIdentity) {
+          throw new WorkspaceServiceError(
+            409,
+            'USER_EXISTS_OAUTH_ONLY',
+            'This email is registered with Google Sign-In and does not have an email password set yet. Use "Forgot password?" on the Sign In screen to create a password for this email, then sign in.'
+          );
+        }
+      }
+      throw new WorkspaceServiceError(
+        409,
+        'USER_ALREADY_EXISTS',
+        'An account with this email already exists. Please sign in with its existing password, or use "Forgot password?" to reset it.'
+      );
+    }
+    if (isRetryableAuthFetchError(error)) {
+      throw new WorkspaceServiceError(
+        503,
+        'AUTH_UPSTREAM_UNAVAILABLE',
+        'Unable to reach Supabase authentication service right now. Please try again in a moment.'
+      );
+    }
+    throw new WorkspaceServiceError(400, errCode.toUpperCase() || 'REGISTRATION_FAILED', errMsg);
+  }
+
+  if (!data?.user) {
+    throw new WorkspaceServiceError(500, 'REGISTRATION_FAILED', 'Account could not be created cleanly. Please try again.');
+  }
+
+  return { user: data.user };
+}
+

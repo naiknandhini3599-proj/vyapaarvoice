@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   BellRing,
   Check,
@@ -46,6 +47,7 @@ import { apiFetchJson } from '../../lib/api.ts';
 import {
   buildAppRoutePath,
   getCanonicalAppOrigin,
+  isTemporaryPreviewOrigin,
   setRuntimeAppUrl,
 } from '../../lib/authHelpers.ts';
 import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
@@ -121,6 +123,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     snapshot.businessCard.logoUrl || snapshot.business.logoUrl || ''
   );
   const [logoUploading, setLogoUploading] = useState(false);
+  const [coverImageUrl, setCoverImageUrl] = useState(snapshot.businessCard.coverImageUrl || '');
+  const [coverUploading, setCoverUploading] = useState(false);
   const [tagline, setTagline] = useState(snapshot.businessCard.tagline || '');
   const [description, setDescription] = useState(snapshot.businessCard.description || '');
   const [openingHours, setOpeningHours] = useState(snapshot.businessCard.openingHours || '8:00 AM - 9:30 PM');
@@ -130,6 +134,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     snapshot.businessCard.whatsappNumber || snapshot.business.whatsappNumber || ''
   );
   const [websiteUrl, setWebsiteUrl] = useState(snapshot.businessCard.websiteUrl || '');
+  const [instagramUrl, setInstagramUrl] = useState(snapshot.businessCard.instagramUrl || '');
+  const [facebookUrl, setFacebookUrl] = useState(snapshot.businessCard.facebookUrl || '');
   const [deliveryFee, setDeliveryFee] = useState(String(snapshot.businessCard.deliveryFee ?? 0));
   const [isPublished, setIsPublished] = useState(Boolean(snapshot.businessCard.isPublished));
   const [isTemporarilyUnavailable, setIsTemporarilyUnavailable] = useState(
@@ -226,6 +232,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     setTemplateId(snapshot.businessCard.templateId || 'golden-3d');
     setShopkeeperName(snapshot.businessCard.shopkeeperName || snapshot.business.ownerName || '');
     setLogoUrl(snapshot.businessCard.logoUrl || snapshot.business.logoUrl || '');
+    setCoverImageUrl(snapshot.businessCard.coverImageUrl || '');
     setTagline(snapshot.businessCard.tagline || '');
     setDescription(snapshot.businessCard.description || '');
     setOpeningHours(snapshot.businessCard.openingHours || '8:00 AM - 9:30 PM');
@@ -233,6 +240,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     setCardContact(snapshot.businessCard.contactNumber || snapshot.business.phone || '');
     setWhatsappNumber(snapshot.businessCard.whatsappNumber || snapshot.business.whatsappNumber || '');
     setWebsiteUrl(snapshot.businessCard.websiteUrl || '');
+    setInstagramUrl(snapshot.businessCard.instagramUrl || '');
+    setFacebookUrl(snapshot.businessCard.facebookUrl || '');
     setDeliveryFee(String(snapshot.businessCard.deliveryFee ?? 0));
     setIsPublished(Boolean(snapshot.businessCard.isPublished));
     setIsTemporarilyUnavailable(Boolean(snapshot.businessCard.isTemporarilyUnavailable));
@@ -345,6 +354,62 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     }
   };
 
+  const handleCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setStatusMsg(null);
+    const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    if (!allowed.includes(file.type.toLowerCase())) {
+      setError('Unsupported banner format. Please upload a JPEG, PNG, or WebP image.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Cover banner image must be 2 MB or smaller.');
+      return;
+    }
+    setCoverUploading(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected banner file.'));
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.split(',')[1] || '';
+      const uploaded = await apiFetchJson<{ url?: string }>('/api/storage/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({
+          kind: 'cover',
+          mimeType: file.type,
+          fileBase64: base64,
+          fileName: file.name,
+        }),
+      });
+      if (!uploaded.url) throw new Error('Cover banner upload returned empty URL.');
+      setCoverImageUrl(uploaded.url);
+      setStatusMsg('Cover banner uploaded. Click "Save & Update Card" to publish it.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload cover banner.');
+    } finally {
+      setCoverUploading(false);
+    }
+  };
+
+  const handleRemoveCover = async () => {
+    const prevUrl = coverImageUrl;
+    setCoverImageUrl('');
+    if (prevUrl && (prevUrl.startsWith('/api/storage/file/') || prevUrl.includes('/storage/v1/object/'))) {
+      await apiFetchJson('/api/storage/asset', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', ...apiHeaders },
+        body: JSON.stringify({ url: prevUrl }),
+      }).catch(() => {});
+    }
+  };
+
   const handleDownloadQrPng = () => {
     if (!qrUrl) return;
     const safeSlug = storeSlug.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -421,6 +486,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
           templateId,
           shopkeeperName: shopkeeperName.trim(),
           logoUrl: logoUrl.trim(),
+          coverImageUrl: coverImageUrl.trim(),
           tagline: tagline.trim(),
           description: description.trim(),
           openingHours: openingHours.trim(),
@@ -428,6 +494,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
           contactNumber: cardContact.trim(),
           whatsappNumber: whatsappNumber.trim(),
           websiteUrl: websiteUrl.trim(),
+          instagramUrl: instagramUrl.trim(),
+          facebookUrl: facebookUrl.trim(),
           deliveryFee: parsedDeliveryFee,
           isPublished: nextPublish,
           isTemporarilyUnavailable: nextUnavailable,
@@ -794,6 +862,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
       templateId,
       shopkeeperName: shopkeeperName.trim(),
       logoUrl: logoUrl.trim(),
+      coverImageUrl: coverImageUrl.trim(),
       tagline: tagline.trim(),
       description: description.trim(),
       openingHours: openingHours.trim(),
@@ -801,12 +870,16 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
       contactNumber: cardContact.trim(),
       whatsappNumber: whatsappNumber.trim(),
       websiteUrl: websiteUrl.trim(),
+      instagramUrl: instagramUrl.trim(),
+      facebookUrl: facebookUrl.trim(),
       deliveryFee: Math.max(0, Number(deliveryFee) || 0),
       isPublished,
       isTemporarilyUnavailable,
       allowPickup,
       allowDelivery,
     };
+
+    const isTempQrOrigin = isTemporaryPreviewOrigin(publicStoreUrl);
 
     const whatsappShareHref = publicStoreUrl
       ? `https://wa.me/?text=${encodeURIComponent(
@@ -925,6 +998,57 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               </div>
             </div>
 
+            {/* Cover Banner Uploader */}
+            <div className="p-3.5 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-3 min-w-0">
+                {coverImageUrl ? (
+                  <img
+                    src={coverImageUrl}
+                    alt={`${snapshot.business.name} cover banner`}
+                    referrerPolicy="no-referrer"
+                    className="w-20 h-12 rounded-xl object-cover border border-amber-300 shrink-0"
+                  />
+                ) : (
+                  <div className="w-20 h-12 rounded-xl bg-amber-50 border border-dashed border-amber-300 text-orange-700 flex items-center justify-center shrink-0">
+                    <ImagePlus className="w-4 h-4" />
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="font-semibold text-[#291D14]">Shop Cover Banner (Optional)</div>
+                  <div className="text-[11px] text-[#6E4E37]">
+                    Storefront header banner · JPEG, PNG or WebP up to 2 MB
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] bg-amber-100 hover:bg-amber-200 text-amber-950 font-semibold rounded-xl cursor-pointer whitespace-nowrap shrink-0">
+                  {coverUploading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ImagePlus className="w-3.5 h-3.5" />
+                  )}
+                  <span>{coverUploading ? 'Uploading...' : coverImageUrl ? 'Replace Banner' : 'Upload Banner'}</span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handleCoverUpload}
+                    disabled={coverUploading}
+                    className="hidden"
+                  />
+                </label>
+                {coverImageUrl && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveCover()}
+                    className="p-2 text-stone-500 hover:text-red-600 rounded-xl border border-amber-200"
+                    title="Remove cover banner"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
                 <label className="block font-medium text-[#5C4328] mb-1">Shopkeeper Name</label>
@@ -1032,6 +1156,30 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                   className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
                 />
               </div>
+              <div>
+                <label className="block font-medium text-[#5C4328] mb-1">
+                  Instagram Profile URL (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={instagramUrl}
+                  onChange={(e) => setInstagramUrl(e.target.value)}
+                  placeholder="https://instagram.com/yourshop"
+                  className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[#5C4328] mb-1">
+                  Facebook Page URL (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={facebookUrl}
+                  onChange={(e) => setFacebookUrl(e.target.value)}
+                  placeholder="https://facebook.com/yourshop"
+                  className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+                />
+              </div>
               <div className="sm:col-span-2 flex flex-wrap items-center gap-5 pt-1">
                 <label className="inline-flex items-center gap-2 font-semibold text-stone-800 cursor-pointer">
                   <input
@@ -1070,6 +1218,17 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               id="vv-card-print"
               className={`rounded-3xl p-6 border shadow-xl space-y-5 ${cardBg}`}
             >
+              {coverImageUrl && (
+                <div className="-mx-2 -mt-2 mb-1 overflow-hidden rounded-2xl border border-current/15 max-h-36">
+                  <img
+                    src={coverImageUrl}
+                    alt={`${snapshot.business.name} banner`}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-32 object-cover"
+                  />
+                </div>
+              )}
+
               <div className="flex items-start gap-3.5">
                 {logoUrl ? (
                   <img
@@ -1118,6 +1277,12 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     <MapPin className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                     <span className="line-clamp-2">{cardAddress || snapshot.business.location}</span>
                   </div>
+                  {(instagramUrl || facebookUrl) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-medium">
+                      {instagramUrl && <span>Instagram</span>}
+                      {facebookUrl && <span>Facebook</span>}
+                    </div>
+                  )}
                 </div>
                 {qrUrl && (
                   <div className="bg-[#FFFDF5] p-2 rounded-xl shrink-0 shadow-sm text-center">
@@ -1142,6 +1307,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <div className="font-mono text-[11px] vv-surface-butter px-3 py-2 rounded-lg truncate text-[#4A2511]">
                 {publicStoreUrl}
               </div>
+              {isTempQrOrigin && (
+                <div className="p-2.5 bg-amber-50 border border-amber-400 rounded-xl flex items-start gap-2 text-[11px] text-amber-950">
+                  <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>Temporary preview URL detected.</strong> Do not print this QR code on permanent shop
+                    stickers yet — deploy or set <code className="font-mono">PUBLIC_APP_URL</code> to a stable public domain first.
+                  </span>
+                </div>
+              )}
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
@@ -1307,6 +1481,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <span>{copiedLink ? 'Copied' : 'Copy URL'}</span>
             </button>
           </div>
+          {isTemporaryPreviewOrigin(publicStoreUrl) && (
+            <div className="p-2.5 bg-amber-50 border border-amber-400 rounded-xl flex items-start gap-2 text-[11px] text-amber-950">
+              <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
+              <span>
+                <strong>Preview origin warning:</strong> This link uses a temporary preview or localhost host.
+                Publish to a stable domain or configure <code className="font-mono">PUBLIC_APP_URL</code> before printing permanent signage.
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="vv-surface-3d rounded-2xl p-6 space-y-4">
