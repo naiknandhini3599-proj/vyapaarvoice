@@ -52,15 +52,22 @@ class InMemoryCursor {
   private docs: Document[];
   private sortSpec?: Record<string, 1 | -1>;
   private limitVal = 0;
+  private skipVal = 0;
 
-  constructor(docs: Document[], sortSpec?: Record<string, 1 | -1>, limitVal = 0) {
+  constructor(docs: Document[], sortSpec?: Record<string, 1 | -1>, limitVal = 0, skipVal = 0) {
     this.docs = docs;
     this.sortSpec = sortSpec;
     this.limitVal = limitVal;
+    this.skipVal = skipVal;
   }
 
   sort(spec: Record<string, 1 | -1>) {
     this.sortSpec = spec;
+    return this;
+  }
+
+  skip(n: number) {
+    this.skipVal = Math.max(0, n);
     return this;
   }
 
@@ -84,6 +91,9 @@ class InMemoryCursor {
         }
         return 0;
       });
+    }
+    if (this.skipVal > 0) {
+      result = result.slice(this.skipVal);
     }
     if (this.limitVal > 0) {
       result = result.slice(0, this.limitVal);

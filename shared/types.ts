@@ -240,6 +240,7 @@ export type StorefrontOrderStatus =
   | 'preparing'
   | 'ready'
   | 'out_for_delivery'
+  | 'delivered'
   | 'completed'
   | 'rejected'
   | 'cancelled';
@@ -249,6 +250,7 @@ export interface StorefrontOrderStatusHistoryEntry {
   note?: string;
   changedAt: string;
   actor?: string;
+  actorName?: string;
 }
 
 export interface StorefrontOrderItemRecord {
@@ -282,6 +284,9 @@ export interface StorefrontOrderRecord {
   totalAmount: number;
   saleId?: string | null;
   trackingToken?: string;
+  deliveredAt?: string | null;
+  deliveredBy?: string | null;
+  deliveredByName?: string | null;
   statusHistory?: StorefrontOrderStatusHistoryEntry[];
   items: StorefrontOrderItemRecord[];
   createdAt: string;

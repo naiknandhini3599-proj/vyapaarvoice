@@ -1416,7 +1416,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                       <div className="font-bold">
                         {checkingPublicUrl
                           ? 'Checking external public storefront accessibility...'
-                          : 'Public storefront QR disabled — external public HTTPS URL not active.'}
+                          : 'Your public storefront URL will be available after production deployment.'}
                       </div>
                       <p className="leading-relaxed">
                         {publicUrlStatus?.reason ||
@@ -1629,7 +1629,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <div className="flex items-start gap-2 min-w-0">
                 <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
                 <span>
-                  <strong>No external public HTTPS URL active.</strong>{' '}
+                  <strong>Your public storefront URL will be available after production deployment.</strong>{' '}
                   {publicUrlStatus?.reason ||
                     'This environment uses a private/login-gated preview host.'}{' '}
                   Store route <code className="font-mono">{previewStorePath}</code> is preserved once deployed with{' '}

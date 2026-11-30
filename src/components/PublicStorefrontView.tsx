@@ -50,6 +50,10 @@ import {
   normalizeStorefrontPayload,
   type StorefrontPayloadWithPreview,
 } from '../../shared/storefront.ts';
+import {
+  ORDER_PROGRESS_STEPS_DELIVERY,
+  ORDER_PROGRESS_STEPS_PICKUP,
+} from '../../shared/orders.ts';
 
 interface PublicStorefrontViewProps {
   slug: string;
@@ -144,14 +148,29 @@ const CUSTOMER_STORAGE_KEY = 'vv_store_customer';
 
 const STATUS_LABELS: Record<StorefrontOrderStatus, string> = {
   pending: 'Order Placed',
-  accepted: 'Accepted by Shop',
-  preparing: 'Packing / Preparing',
-  ready: 'Ready for Pickup / Dispatch',
+  accepted: 'Accepted',
+  preparing: 'Preparing',
+  ready: 'Ready',
   out_for_delivery: 'Out for Delivery',
-  completed: 'Completed',
+  delivered: 'Delivered ✓',
+  completed: 'Picked Up ✓',
   rejected: 'Rejected',
   cancelled: 'Cancelled',
 };
+
+function getOrderStepLabel(
+  step: StorefrontOrderStatus,
+  fulfillmentType: 'pickup' | 'delivery'
+): string {
+  if (fulfillmentType === 'pickup') {
+    if (step === 'ready') return 'Ready for Pickup';
+    if (step === 'completed') return 'Picked Up ✓';
+  } else {
+    if (step === 'ready') return 'Ready';
+    if (step === 'delivered' || step === 'completed') return 'Delivered ✓';
+  }
+  return STATUS_LABELS[step] || step;
+}
 
 export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
   slug,
@@ -813,8 +832,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
   const timelineSteps: StorefrontOrderStatus[] =
     trackedOrder?.fulfillmentType === 'delivery'
-      ? ['pending', 'accepted', 'preparing', 'ready', 'out_for_delivery', 'completed']
-      : ['pending', 'accepted', 'preparing', 'ready', 'completed'];
+      ? ORDER_PROGRESS_STEPS_DELIVERY
+      : ORDER_PROGRESS_STEPS_PICKUP;
 
   const detailGallery = detailProduct ? buildProductImageGallery(detailProduct) : [];
   const resolveOrderItemImage = (item: { productId?: string | null; productName: string; imageUrl?: string }) => {
@@ -1090,10 +1109,26 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                       · {new Date(trackedOrder.createdAt).toLocaleString('en-IN')}
                     </span>
                   </div>
-                  <span className="font-bold uppercase text-orange-700">
-                    {STATUS_LABELS[trackedOrder.status] || trackedOrder.status}
+                  <span
+                    className={`font-bold uppercase ${
+                      trackedOrder.status === 'delivered' || trackedOrder.status === 'completed'
+                        ? 'text-emerald-700'
+                        : 'text-orange-700'
+                    }`}
+                  >
+                    {getOrderStepLabel(trackedOrder.status, trackedOrder.fulfillmentType)}
                   </span>
                 </div>
+
+                {(trackedOrder.status === 'delivered' || trackedOrder.deliveredAt) && (
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-300 rounded-xl text-emerald-900 font-semibold flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>
+                      Delivered ✓ on{' '}
+                      {new Date(trackedOrder.deliveredAt || trackedOrder.updatedAt).toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                )}
 
                 {/* Timeline Stepper */}
                 {trackedOrder.status === 'rejected' || trackedOrder.status === 'cancelled' ? (
@@ -1104,9 +1139,17 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                       : ''}
                   </div>
                 ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <div
+                    className={`grid grid-cols-2 ${
+                      trackedOrder.fulfillmentType === 'delivery' ? 'sm:grid-cols-6' : 'sm:grid-cols-5'
+                    } gap-2`}
+                  >
                     {timelineSteps.map((step, idx) => {
-                      const activeIdx = timelineSteps.indexOf(trackedOrder.status);
+                      const effectiveStatus =
+                        trackedOrder.fulfillmentType === 'delivery' && trackedOrder.status === 'completed'
+                          ? 'delivered'
+                          : trackedOrder.status;
+                      const activeIdx = timelineSteps.indexOf(effectiveStatus);
                       const reached = activeIdx >= idx;
                       return (
                         <div
@@ -1117,7 +1160,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                               : 'bg-stone-50 border-stone-200 text-stone-400'
                           }`}
                         >
-                          {idx + 1}. {STATUS_LABELS[step]}
+                          {idx + 1}. {getOrderStepLabel(step, trackedOrder.fulfillmentType)}
                         </div>
                       );
                     })}
@@ -1319,7 +1362,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
               <>
                 <QrCode className="w-16 h-16 text-amber-700/70" />
                 <div className="text-[11px] font-semibold text-[#6E4E37] mt-2 text-center">
-                  Public QR available once deployed to a verified HTTPS domain
+                  Your public storefront URL will be available after production deployment.
                 </div>
               </>
             )}

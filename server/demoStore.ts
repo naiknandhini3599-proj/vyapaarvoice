@@ -44,6 +44,10 @@ import {
   normalizeNotificationPreferences,
 } from '../shared/notifications.ts';
 import {
+  canTransitionOrderStatus,
+  isTerminalOrderStatus,
+} from '../shared/orders.ts';
+import {
   normalizeStorefrontCardConfig,
   type StorefrontPayloadWithPreview,
 } from '../shared/storefront.ts';
@@ -2458,16 +2462,37 @@ export function demoClearAllConversations() {
 
 const DEMO_ORDER_IDEMPOTENCY = new Map<string, string>();
 
-const DEMO_ORDER_ALLOWED_TRANSITIONS: Record<StorefrontOrderStatus, StorefrontOrderStatus[]> = {
-  pending: ['accepted', 'preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
-  accepted: ['preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
-  preparing: ['ready', 'out_for_delivery', 'completed', 'cancelled'],
-  ready: ['out_for_delivery', 'completed', 'cancelled'],
-  out_for_delivery: ['completed', 'cancelled'],
-  completed: [],
-  rejected: [],
-  cancelled: [],
-};
+export function demoListOrders(
+  options: { status?: string; limit?: number; offset?: number } = {}
+): { orders: StorefrontOrderRecord[]; total: number; limit: number; offset: number; hasMore: boolean } {
+  const allOrders = [...(demoState.orders || [])];
+  const statusFilter = (options.status || '').trim().toLowerCase();
+  const filtered =
+    !statusFilter || statusFilter === 'all'
+      ? allOrders
+      : allOrders.filter((o) => {
+          if (statusFilter === 'active') return ['accepted', 'preparing', 'ready'].includes(o.status);
+          if (statusFilter === 'closed') return ['rejected', 'cancelled'].includes(o.status);
+          return o.status === statusFilter;
+        });
+  const total = filtered.length;
+  const rawLimit = Number(options.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 150;
+  const rawOffset = Number(options.offset);
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+  const slice = filtered.slice(offset, offset + limit);
+  return {
+    orders: slice,
+    total,
+    limit,
+    offset,
+    hasMore: offset + slice.length < total,
+  };
+}
+
+export function demoFetchOrderById(orderId: string): StorefrontOrderRecord | null {
+  return (demoState.orders || []).find((o) => o.id === orderId) || null;
+}
 
 // Public Storefront Orders (Demo Mode)
 export function demoCreatePublicStorefrontOrder(
@@ -2671,6 +2696,7 @@ export function demoFetchPublicStorefrontOrderStatus(
     totalAmount: order.totalAmount,
     customerAddress: order.customerAddress || '',
     landmark: order.landmark || '',
+    deliveredAt: order.deliveredAt || null,
     statusHistory: Array.isArray(order.statusHistory) ? order.statusHistory : [],
     items: order.items.map((i) => ({
       productName: i.productName,
@@ -2696,25 +2722,42 @@ export function demoUpdateOrderStatus(
   if (!demoState.orders) demoState.orders = [];
   const order = demoState.orders.find((o) => o.id === orderId);
   if (!order) return null;
-  if (order.status === status) return getDemoWorkspaceSnapshot();
-  if (order.status === 'cancelled' || order.status === 'rejected' || order.status === 'completed') {
+  if (isTerminalOrderStatus(order.status)) {
     throw new Error(`Order ${order.orderCode} is already finalized (${order.status}).`);
   }
-  const allowedNext = DEMO_ORDER_ALLOWED_TRANSITIONS[order.status] || [];
-  if (!allowedNext.includes(status)) {
-    throw new Error(`Cannot transition order ${order.orderCode} from ${order.status} to ${status}.`);
-  }
-  if (status === 'out_for_delivery' && order.fulfillmentType !== 'delivery') {
+  if (order.status === status) return getDemoWorkspaceSnapshot();
+  const fulfillmentType = order.fulfillmentType === 'delivery' ? 'delivery' : 'pickup';
+  if (status === 'out_for_delivery' && fulfillmentType === 'pickup') {
     throw new Error(`Order ${order.orderCode} is a pickup order and cannot be marked out for delivery.`);
+  }
+  if (status === 'delivered' && fulfillmentType === 'pickup') {
+    throw new Error(
+      `Order ${order.orderCode} is a store pickup order and should be marked completed when picked up.`
+    );
+  }
+  if (!canTransitionOrderStatus(order.status, status, fulfillmentType)) {
+    throw new Error(`Cannot transition order ${order.orderCode} from ${order.status} to ${status}.`);
   }
 
   const now = new Date().toISOString();
   const cleanNote = note?.trim() || undefined;
+  const actorName = demoState.business.ownerName || 'Shopkeeper';
   order.status = status;
   order.updatedAt = now;
+  if (status === 'delivered') {
+    order.deliveredAt = now;
+    order.deliveredBy = DEMO_USER_ID;
+    order.deliveredByName = actorName;
+  }
   order.statusHistory = [
     ...(Array.isArray(order.statusHistory) ? order.statusHistory : []),
-    { status, ...(cleanNote ? { note: cleanNote } : {}), changedAt: now, actor: 'shopkeeper' },
+    {
+      status,
+      ...(cleanNote ? { note: cleanNote } : {}),
+      changedAt: now,
+      actor: 'shopkeeper',
+      actorName,
+    },
   ];
 
   if (status === 'rejected' || status === 'cancelled') {
@@ -2740,7 +2783,7 @@ export function demoUpdateOrderStatus(
         }
       }
     }
-  } else if (status === 'completed' && !order.saleId) {
+  } else if ((status === 'completed' || status === 'delivered') && !order.saleId) {
     order.paymentStatus = 'paid';
     // Convert completed storefront order to a verified Sale & Cash/Counter Payment WITHOUT double-deducting stock
     const cust = demoFindOrCreateCustomer(order.customerName, order.customerPhone);

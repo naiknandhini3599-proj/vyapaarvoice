@@ -45,6 +45,7 @@ const STATUS_META: Record<
   preparing: { label: 'Preparing / Packing', textClass: 'text-amber-900', Icon: Package },
   ready: { label: 'Ready', textClass: 'text-emerald-700', Icon: PackageCheck },
   out_for_delivery: { label: 'Out for Delivery', textClass: 'text-orange-800', Icon: Truck },
+  delivered: { label: 'Delivered', textClass: 'text-emerald-800', Icon: CheckCircle2 },
   completed: { label: 'Completed', textClass: 'text-emerald-800', Icon: CheckCircle2 },
   rejected: { label: 'Rejected', textClass: 'text-red-700', Icon: XCircle },
   cancelled: { label: 'Cancelled', textClass: 'text-stone-600', Icon: XCircle },
@@ -93,7 +94,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       pending: orders.filter((o) => o.status === 'pending').length,
       active: orders.filter((o) => ['accepted', 'preparing', 'ready'].includes(o.status)).length,
       out_for_delivery: orders.filter((o) => o.status === 'out_for_delivery').length,
-      completed: orders.filter((o) => o.status === 'completed').length,
+      completed: orders.filter((o) => o.status === 'completed' || o.status === 'delivered').length,
       closed: orders.filter((o) => ['rejected', 'cancelled'].includes(o.status)).length,
     };
   }, [orders]);
@@ -104,7 +105,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       if (filter === 'pending' && o.status !== 'pending') return false;
       if (filter === 'active' && !['accepted', 'preparing', 'ready'].includes(o.status)) return false;
       if (filter === 'out_for_delivery' && o.status !== 'out_for_delivery') return false;
-      if (filter === 'completed' && o.status !== 'completed') return false;
+      if (filter === 'completed' && o.status !== 'completed' && o.status !== 'delivered') return false;
       if (filter === 'closed' && !['rejected', 'cancelled'].includes(o.status)) return false;
       if (!q) return true;
       return (
@@ -153,7 +154,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         delete copy[order.id];
         return copy;
       });
-      if (nextStatus === 'completed') {
+      if (nextStatus === 'delivered') {
+        setStatusMsg(
+          `Order ${order.orderCode} marked as Delivered! Sale invoice and payment recorded automatically without double-deducting inventory.`
+        );
+      } else if (nextStatus === 'completed') {
         setStatusMsg(
           `Order ${order.orderCode} completed! Sale invoice and payment recorded automatically without double-deducting inventory.`
         );
@@ -210,7 +215,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 { key: 'pending', label: `Pending (${counts.pending})` },
                 { key: 'active', label: `In Progress (${counts.active})` },
                 { key: 'out_for_delivery', label: `Out for Delivery (${counts.out_for_delivery})` },
-                { key: 'completed', label: `Completed (${counts.completed})` },
+                { key: 'completed', label: `Delivered / Completed (${counts.completed})` },
                 { key: 'closed', label: `Rejected / Cancelled (${counts.closed})` },
               ] as const
             ).map((tab) => (
@@ -309,6 +314,15 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           <Clock className="w-3 h-3" />
                           <span>{new Date(order.createdAt).toLocaleString('en-IN')}</span>
                         </span>
+                        {order.deliveredAt && (
+                          <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>
+                              Delivered {new Date(order.deliveredAt).toLocaleString('en-IN')}
+                              {order.deliveredByName ? ` · by ${order.deliveredByName}` : ''}
+                            </span>
+                          </span>
+                        )}
                       </div>
 
                       {(order.customerAddress || order.landmark) && (
@@ -405,7 +419,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   )}
 
                   {/* Optional Status Note & History Toggle */}
-                  {!['completed', 'rejected', 'cancelled'].includes(order.status) && (
+                  {!['delivered', 'completed', 'rejected', 'cancelled'].includes(order.status) && (
                     <div className="no-print">
                       <input
                         type="text"
@@ -490,7 +504,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         >
                           {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                           <PackageCheck className="w-3.5 h-3.5" />
-                          <span>Mark Ready</span>
+                          <span>{order.fulfillmentType === 'pickup' ? 'Mark Ready for Pickup' : 'Mark Ready'}</span>
                         </button>
                       )}
                       {order.status === 'ready' && order.fulfillmentType === 'delivery' && (
@@ -505,26 +519,41 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           <span>Out for Delivery</span>
                         </button>
                       )}
-                      {['accepted', 'preparing', 'ready', 'out_for_delivery'].includes(order.status) && (
-                        <>
+                      {order.fulfillmentType === 'delivery' &&
+                        (order.status === 'ready' || order.status === 'out_for_delivery') && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleUpdateStatus(order, 'delivered')}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold bg-emerald-600 text-white rounded-xl hover:bg-emerald-700 whitespace-nowrap"
+                          >
+                            {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Mark as Delivered</span>
+                          </button>
+                        )}
+                      {order.fulfillmentType === 'pickup' &&
+                        ['accepted', 'preparing', 'ready'].includes(order.status) && (
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleUpdateStatus(order, 'completed')}
                             className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold bg-emerald-600 text-white rounded-xl hover:bg-emerald-700 whitespace-nowrap"
                           >
+                            {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Complete &amp; Record Sale</span>
+                            <span>Mark Picked Up / Completed</span>
                           </button>
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleUpdateStatus(order, 'cancelled')}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-stone-100 text-stone-700 border border-stone-300 rounded-xl hover:bg-stone-200 whitespace-nowrap"
-                          >
-                            <span>Cancel &amp; Restore Stock</span>
-                          </button>
-                        </>
+                        )}
+                      {['accepted', 'preparing', 'ready', 'out_for_delivery'].includes(order.status) && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleUpdateStatus(order, 'cancelled')}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-stone-100 text-stone-700 border border-stone-300 rounded-xl hover:bg-stone-200 whitespace-nowrap"
+                        >
+                          <span>Cancel &amp; Restore Stock</span>
+                        </button>
                       )}
                     </div>
 

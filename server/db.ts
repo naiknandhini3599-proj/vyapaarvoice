@@ -44,6 +44,10 @@ import {
   normalizeNotificationPreferences,
 } from '../shared/notifications.ts';
 import {
+  canTransitionOrderStatus,
+  isTerminalOrderStatus,
+} from '../shared/orders.ts';
+import {
   normalizeStorefrontCardConfig,
   type StorefrontPayloadWithPreview,
 } from '../shared/storefront.ts';
@@ -766,6 +770,9 @@ export async function fetchWorkspaceSnapshot(
         totalAmount: num(o.total_amount),
         saleId: o.sale_id || null,
         trackingToken: o.tracking_token || '',
+        deliveredAt: o.delivered_at || null,
+        deliveredBy: o.delivered_by || null,
+        deliveredByName: o.delivered_by_name || null,
         statusHistory: Array.isArray(o.status_history) ? o.status_history : [],
         items: orderItemsMap.get(o.id) || [],
         createdAt: o.created_at,
@@ -2844,17 +2851,6 @@ export async function dbClearAllConversations(user: User, requestedBusinessId?: 
   if (error) throw new Error(error.message);
 }
 
-const ORDER_ALLOWED_TRANSITIONS: Record<StorefrontOrderStatus, StorefrontOrderStatus[]> = {
-  pending: ['accepted', 'preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
-  accepted: ['preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
-  preparing: ['ready', 'out_for_delivery', 'completed', 'cancelled'],
-  ready: ['out_for_delivery', 'completed', 'cancelled'],
-  out_for_delivery: ['completed', 'cancelled'],
-  completed: [],
-  rejected: [],
-  cancelled: [],
-};
-
 function mapPgOrder(orderRow: Record<string, any>, itemRows: Array<Record<string, any>>): StorefrontOrderRecord {
   return {
     id: orderRow.id,
@@ -2878,6 +2874,9 @@ function mapPgOrder(orderRow: Record<string, any>, itemRows: Array<Record<string
     totalAmount: num(orderRow.total_amount),
     saleId: orderRow.sale_id || null,
     trackingToken: orderRow.tracking_token || '',
+    deliveredAt: orderRow.delivered_at || null,
+    deliveredBy: orderRow.delivered_by || null,
+    deliveredByName: orderRow.delivered_by_name || null,
     statusHistory: Array.isArray(orderRow.status_history) ? orderRow.status_history : [],
     items: (itemRows || []).map((oi) => ({
       id: oi.id,
@@ -2893,6 +2892,97 @@ function mapPgOrder(orderRow: Record<string, any>, itemRows: Array<Record<string
     createdAt: orderRow.created_at,
     updatedAt: orderRow.updated_at,
   };
+}
+
+export async function dbListOrders(
+  user: User,
+  options: { status?: string; limit?: number; offset?: number } = {},
+  requestedBusinessId?: string
+): Promise<{ orders: StorefrontOrderRecord[]; total: number; limit: number; offset: number; hasMore: boolean }> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+
+  const rawLimit = Number(options.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 150;
+  const rawOffset = Number(options.offset);
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+  let query = admin
+    .from('storefront_orders')
+    .select('*', { count: 'exact' })
+    .eq('business_id', biz.id)
+    .order('created_at', { ascending: false });
+
+  const statusFilter = (options.status || '').trim().toLowerCase();
+  if (statusFilter && statusFilter !== 'all') {
+    if (statusFilter === 'active') {
+      query = query.in('status', ['accepted', 'preparing', 'ready']);
+    } else if (statusFilter === 'closed') {
+      query = query.in('status', ['rejected', 'cancelled']);
+    } else {
+      query = query.eq('status', statusFilter);
+    }
+  }
+
+  const { data: orderRows, error: ordErr, count } = await query.range(offset, offset + limit - 1);
+  if (ordErr) {
+    if (/could not find the table|relation .* does not exist|schema cache/i.test(ordErr.message)) {
+      return { orders: [], total: 0, limit, offset, hasMore: false };
+    }
+    throw new Error(ordErr.message);
+  }
+
+  const rows = orderRows || [];
+  if (rows.length === 0) {
+    return { orders: [], total: count ?? 0, limit, offset, hasMore: false };
+  }
+
+  const orderIds = rows.map((r) => r.id);
+  const { data: itemRows } = await admin
+    .from('storefront_order_items')
+    .select('*')
+    .eq('business_id', biz.id)
+    .in('order_id', orderIds)
+    .order('created_at', { ascending: true });
+
+  const itemsByOrder = new Map<string, Array<Record<string, any>>>();
+  for (const oi of itemRows || []) {
+    const list = itemsByOrder.get(oi.order_id) || [];
+    list.push(oi);
+    itemsByOrder.set(oi.order_id, list);
+  }
+
+  const total = typeof count === 'number' ? count : rows.length;
+  return {
+    orders: rows.map((o) => mapPgOrder(o, itemsByOrder.get(o.id) || [])),
+    total,
+    limit,
+    offset,
+    hasMore: offset + rows.length < total,
+  };
+}
+
+export async function dbFetchOrderById(
+  user: User,
+  orderId: string,
+  requestedBusinessId?: string
+): Promise<StorefrontOrderRecord | null> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data: orderRow, error } = await admin
+    .from('storefront_orders')
+    .select('*')
+    .eq('id', orderId)
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  if (error || !orderRow) return null;
+  const { data: itemRows } = await admin
+    .from('storefront_order_items')
+    .select('*')
+    .eq('business_id', biz.id)
+    .eq('order_id', orderRow.id)
+    .order('created_at', { ascending: true });
+  return mapPgOrder(orderRow, itemRows || []);
 }
 
 // Public Storefront Orders (Supabase)
@@ -3237,6 +3327,7 @@ export async function dbFetchPublicStorefrontOrderStatus(
     totalAmount: num(order.total_amount),
     customerAddress: order.customer_address || '',
     landmark: order.landmark || '',
+    deliveredAt: order.delivered_at || null,
     statusHistory: Array.isArray(order.status_history) ? order.status_history : [],
     items: (items || []).map((i) => ({
       productName: i.product_name,
@@ -3270,18 +3361,23 @@ export async function dbUpdateOrderStatus(
     .eq('business_id', biz.id)
     .maybeSingle();
   if (!order) return null;
-  if (order.status === status) return fetchWorkspaceSnapshot(user, biz.id);
 
   const currentStatus = order.status as StorefrontOrderStatus;
-  if (currentStatus === 'cancelled' || currentStatus === 'rejected' || currentStatus === 'completed') {
+  if (isTerminalOrderStatus(currentStatus)) {
     throw new Error(`Order ${order.order_code} is already finalized (${order.status}).`);
   }
-  const allowedNext = ORDER_ALLOWED_TRANSITIONS[currentStatus] || [];
-  if (!allowedNext.includes(status)) {
-    throw new Error(`Cannot transition order ${order.order_code} from ${currentStatus} to ${status}.`);
+  if (order.status === status) {
+    return fetchWorkspaceSnapshot(user, biz.id);
   }
-  if (status === 'out_for_delivery' && order.fulfillment_type !== 'delivery') {
+  const fulfillmentType = order.fulfillment_type === 'delivery' ? 'delivery' : 'pickup';
+  if (status === 'out_for_delivery' && fulfillmentType === 'pickup') {
     throw new Error(`Order ${order.order_code} is a pickup order and cannot be marked out for delivery.`);
+  }
+  if (status === 'delivered' && fulfillmentType === 'pickup') {
+    throw new Error(`Order ${order.order_code} is a store pickup order and should be marked completed when picked up.`);
+  }
+  if (!canTransitionOrderStatus(currentStatus, status, fulfillmentType)) {
+    throw new Error(`Cannot transition order ${order.order_code} from ${currentStatus} to ${status}.`);
   }
 
   const { data: orderItems } = await admin.from('storefront_order_items').select('*').eq('order_id', order.id);
@@ -3313,7 +3409,7 @@ export async function dbUpdateOrderStatus(
         }
       }
     }
-  } else if (status === 'completed' && !order.sale_id) {
+  } else if ((status === 'completed' || status === 'delivered') && !order.sale_id) {
     paymentStatus = 'paid';
     const customerId = await dbFindOrCreateCustomer(biz.id, order.customer_name, order.customer_phone || '');
     const invoiceNumber = `VV-ORD-${String(order.order_code).replace(/^ORD-/, '')}`;
@@ -3374,11 +3470,23 @@ export async function dbUpdateOrderStatus(
   }
 
   const nowIso = new Date().toISOString();
+  const userMeta = (user.user_metadata || {}) as Record<string, unknown>;
+  const actorName =
+    (typeof userMeta.full_name === 'string' && userMeta.full_name.trim()) ||
+    user.email ||
+    biz.ownerName ||
+    'Shopkeeper';
   const prevHistory = Array.isArray(order.status_history) ? order.status_history : [];
   const cleanNote = note?.trim() || undefined;
   const nextHistory: StorefrontOrderStatusHistoryEntry[] = [
     ...prevHistory,
-    { status, ...(cleanNote ? { note: cleanNote } : {}), changedAt: nowIso, actor: 'shopkeeper' },
+    {
+      status,
+      ...(cleanNote ? { note: cleanNote } : {}),
+      changedAt: nowIso,
+      actor: 'shopkeeper',
+      actorName,
+    },
   ];
 
   const orderUpdate: Record<string, unknown> = {
@@ -3386,6 +3494,13 @@ export async function dbUpdateOrderStatus(
     sale_id: linkedSaleId,
     payment_status: paymentStatus,
     status_history: nextHistory,
+    ...(status === 'delivered'
+      ? {
+          delivered_at: nowIso,
+          delivered_by: user.id,
+          delivered_by_name: actorName,
+        }
+      : {}),
   };
   let { error: ordUpdErr } = await admin
     .from('storefront_orders')
@@ -3395,6 +3510,9 @@ export async function dbUpdateOrderStatus(
   if (ordUpdErr && /column .* does not exist|schema cache/i.test(ordUpdErr.message)) {
     delete orderUpdate.payment_status;
     delete orderUpdate.status_history;
+    delete orderUpdate.delivered_at;
+    delete orderUpdate.delivered_by;
+    delete orderUpdate.delivered_by_name;
     ({ error: ordUpdErr } = await admin
       .from('storefront_orders')
       .update(orderUpdate)
@@ -3403,7 +3521,7 @@ export async function dbUpdateOrderStatus(
   }
   if (ordUpdErr) throw new Error(ordUpdErr.message);
 
-  // Best-effort append to order_status_history table if migration 002 is applied
+  // Best-effort append to order_status_history table if migration 002/005 is applied
   await admin
     .from('order_status_history')
     .insert({
@@ -3420,6 +3538,7 @@ export async function dbUpdateOrderStatus(
     orderCode: order.order_code,
     status,
     note: cleanNote,
+    ...(status === 'delivered' ? { deliveredAt: nowIso, deliveredBy: user.id } : {}),
   });
   return fetchWorkspaceSnapshot(user, biz.id);
 }

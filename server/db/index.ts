@@ -66,6 +66,8 @@ const POSTGRES_REPOSITORY: DbRepository = {
   dbClearAllConversations: pgDb.dbClearAllConversations,
   dbCreatePublicStorefrontOrder: pgDb.dbCreatePublicStorefrontOrder,
   dbFetchPublicStorefrontOrderStatus: pgDb.dbFetchPublicStorefrontOrderStatus,
+  dbListOrders: pgDb.dbListOrders,
+  dbFetchOrderById: pgDb.dbFetchOrderById,
   dbUpdateOrderStatus: pgDb.dbUpdateOrderStatus,
   dbSavePushSubscription: pgDb.dbSavePushSubscription,
   dbRemovePushSubscription: pgDb.dbRemovePushSubscription,
@@ -125,6 +127,8 @@ const MONGO_REPOSITORY: DbRepository = {
   dbClearAllConversations: mongoDb.dbClearAllConversations,
   dbCreatePublicStorefrontOrder: mongoDb.dbCreatePublicStorefrontOrder,
   dbFetchPublicStorefrontOrderStatus: mongoDb.dbFetchPublicStorefrontOrderStatus,
+  dbListOrders: mongoDb.dbListOrders,
+  dbFetchOrderById: mongoDb.dbFetchOrderById,
   dbUpdateOrderStatus: mongoDb.dbUpdateOrderStatus,
   dbSavePushSubscription: mongoDb.dbSavePushSubscription,
   dbRemovePushSubscription: mongoDb.dbRemovePushSubscription,
@@ -334,6 +338,10 @@ export const dbCreatePublicStorefrontOrder: DbRepository['dbCreatePublicStorefro
   getActiveRepository().dbCreatePublicStorefrontOrder(...args);
 export const dbFetchPublicStorefrontOrderStatus: DbRepository['dbFetchPublicStorefrontOrderStatus'] = (...args) =>
   getActiveRepository().dbFetchPublicStorefrontOrderStatus(...args);
+export const dbListOrders: DbRepository['dbListOrders'] = (...args) =>
+  getActiveRepository().dbListOrders(...args);
+export const dbFetchOrderById: DbRepository['dbFetchOrderById'] = (...args) =>
+  getActiveRepository().dbFetchOrderById(...args);
 export const dbUpdateOrderStatus: DbRepository['dbUpdateOrderStatus'] = (...args) =>
   getActiveRepository().dbUpdateOrderStatus(...args);
 export const dbSavePushSubscription: DbRepository['dbSavePushSubscription'] = (...args) =>

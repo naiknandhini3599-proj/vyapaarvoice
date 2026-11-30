@@ -17,82 +17,142 @@ export class ApiRequestError extends Error {
   }
 }
 
+function getConfiguredApiBaseUrl(): string {
+  try {
+    const metaEnv = (import.meta as unknown as { env?: Record<string, unknown> })?.env;
+    const raw = typeof metaEnv?.VITE_API_BASE_URL === 'string' ? metaEnv.VITE_API_BASE_URL.trim() : '';
+    if (!raw) return '';
+    return raw.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function resolveApiRequestUrl(url: string): string {
+  if (/^https?:\/\//i.test(url)) return url;
+  const base = getConfiguredApiBaseUrl();
+  if (!base) return url;
+  const normalizedPath = url.startsWith('/') ? url : `/${url}`;
+  return `${base}${normalizedPath}`;
+}
+
+export function isServerStartingHtml(body: string): boolean {
+  const lower = body.toLowerCase();
+  return (
+    (lower.includes('<html') || lower.includes('<!doctype')) &&
+    (lower.includes('starting server') || lower.includes('warming up') || lower.includes('container starting'))
+  );
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function apiFetchJson<T = unknown>(
   url: string,
   init: RequestInit = {}
 ): Promise<T> {
-  const headers = new Headers(init.headers || {});
-  if (!headers.has('Accept')) {
-    headers.set('Accept', 'application/json');
-  }
-  if (!headers.has('X-Requested-With')) {
-    headers.set('X-Requested-With', 'fetch');
-  }
+  const targetUrl = resolveApiRequestUrl(url);
+  const method = String(init.method || 'GET').toUpperCase();
+  const isIdempotentGet = method === 'GET' || method === 'HEAD';
+  const maxAttempts = isIdempotentGet ? 3 : 1;
 
-  const response = await fetch(url, {
-    ...init,
-    headers,
-  });
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const headers = new Headers(init.headers || {});
+    if (!headers.has('Accept')) {
+      headers.set('Accept', 'application/json');
+    }
+    if (!headers.has('X-Requested-With')) {
+      headers.set('X-Requested-With', 'fetch');
+    }
 
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const rawBody = await response.text();
-  const trimmed = rawBody.trim();
-
-  if (!contentType.includes('application/json')) {
-    const snippet = trimmed.slice(0, 180).replace(/\s+/g, ' ');
-    console.error('[VyapaarVoice API Error] Expected JSON but received non-JSON response', {
-      url,
-      status: response.status,
-      redirected: response.redirected,
-      responseUrl: response.url,
-      contentType: contentType || 'unknown',
-      snippet,
+    const response = await fetch(targetUrl, {
+      ...init,
+      headers,
     });
-    const looksLikeHtml = trimmed.startsWith('<!') || trimmed.startsWith('<html');
-    throw new ApiRequestError(
-      looksLikeHtml
-        ? `Server returned an HTML page instead of JSON (HTTP ${response.status} from ${url}${response.redirected ? ` -> ${response.url}` : ''}). Please verify the API route and restart the server.`
-        : `Server returned unexpected content (${contentType || 'unknown'}, HTTP ${response.status}) for ${url}.`,
-      {
-        status: response.status,
-        code: looksLikeHtml ? 'HTML_INSTEAD_OF_JSON' : 'NON_JSON_RESPONSE',
-        contentType,
-        bodySnippet: snippet,
-      }
-    );
-  }
 
-  let parsed: Record<string, unknown> = {};
-  if (trimmed.length > 0) {
-    try {
-      parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch (err) {
-      const snippet = trimmed.slice(0, 180);
-      console.error('[VyapaarVoice API Error] Invalid JSON body', {
-        url,
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const rawBody = await response.text();
+    const trimmed = rawBody.trim();
+
+    if (!contentType.includes('application/json')) {
+      const snippet = trimmed.slice(0, 180).replace(/\s+/g, ' ');
+      const startingHtml = isServerStartingHtml(trimmed);
+      if (attempt < maxAttempts && (startingHtml || response.status === 502 || response.status === 503 || response.status === 504)) {
+        await delayMs(450 * attempt);
+        continue;
+      }
+
+      console.error('[VyapaarVoice API Error] Expected JSON but received non-JSON response', {
+        url: targetUrl,
         status: response.status,
-        contentType,
+        redirected: response.redirected,
+        responseUrl: response.url,
+        contentType: contentType || 'unknown',
+        startingHtml,
         snippet,
       });
+      const looksLikeHtml = trimmed.startsWith('<!') || trimmed.startsWith('<html');
       throw new ApiRequestError(
-        `Invalid JSON returned from ${url}: ${err instanceof Error ? err.message : 'Parse error'}`,
-        { status: response.status, code: 'INVALID_JSON', contentType, bodySnippet: snippet }
+        startingHtml
+          ? `Server is still starting up (${targetUrl} returned a startup HTML page). Please wait a few seconds and retry.`
+          : looksLikeHtml
+            ? `Server returned an HTML page instead of JSON (HTTP ${response.status} from ${targetUrl}${response.redirected ? ` -> ${response.url}` : ''}). Please verify the API route and server startup.`
+            : `Server returned unexpected content (${contentType || 'unknown'}, HTTP ${response.status}) for ${targetUrl}.`,
+        {
+          status: response.status,
+          code: startingHtml
+            ? 'SERVER_STARTING'
+            : looksLikeHtml
+              ? 'HTML_INSTEAD_OF_JSON'
+              : 'NON_JSON_RESPONSE',
+          contentType,
+          bodySnippet: snippet,
+        }
       );
     }
+
+    let parsed: Record<string, unknown> = {};
+    if (trimmed.length > 0) {
+      try {
+        parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch (err) {
+        const snippet = trimmed.slice(0, 180);
+        console.error('[VyapaarVoice API Error] Invalid JSON body', {
+          url: targetUrl,
+          status: response.status,
+          contentType,
+          snippet,
+        });
+        throw new ApiRequestError(
+          `Invalid JSON returned from ${targetUrl}: ${err instanceof Error ? err.message : 'Parse error'}`,
+          { status: response.status, code: 'INVALID_JSON', contentType, bodySnippet: snippet }
+        );
+      }
+    }
+
+    if (!response.ok) {
+      const code = typeof parsed.code === 'string' ? parsed.code : undefined;
+      if (attempt < maxAttempts && (response.status === 503 || code === 'SERVER_INITIALIZING')) {
+        await delayMs(450 * attempt);
+        continue;
+      }
+      const message =
+        typeof parsed.error === 'string' && parsed.error.trim()
+          ? parsed.error
+          : `Request failed with status ${response.status}`;
+      throw new ApiRequestError(message, {
+        status: response.status,
+        code,
+        contentType,
+      });
+    }
+
+    return parsed as T;
   }
 
-  if (!response.ok) {
-    const message =
-      typeof parsed.error === 'string' && parsed.error.trim()
-        ? parsed.error
-        : `Request failed with status ${response.status}`;
-    const code = typeof parsed.code === 'string' ? parsed.code : undefined;
-    throw new ApiRequestError(message, {
-      status: response.status,
-      code,
-      contentType,
-    });
-  }
-
-  return parsed as T;
+  throw new ApiRequestError(`Unable to reach API endpoint ${targetUrl}`, {
+    status: 503,
+    code: 'API_UNREACHABLE',
+  });
 }

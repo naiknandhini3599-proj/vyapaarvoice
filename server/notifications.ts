@@ -463,6 +463,7 @@ export function createNotificationHub(db: DbRepository) {
       preparing: 'Preparing',
       ready: 'Ready for Handover',
       out_for_delivery: 'Out for Delivery',
+      delivered: 'Delivered',
       completed: 'Completed & Settled',
       rejected: 'Rejected',
       cancelled: 'Cancelled',
@@ -478,7 +479,9 @@ export function createNotificationHub(db: DbRepository) {
       category: 'orders',
       title: `Order ${order.orderCode} ${labelMap[status] || status}`,
       description: `${order.customerName} · ${formatInr(order.totalAmount)}${
-        status === 'completed' ? ' (Invoice & payment recorded in ledger)' : ''
+        status === 'completed' || status === 'delivered'
+          ? ' (Invoice & payment recorded in ledger)'
+          : ''
       }`,
       relatedRecordId: order.id,
       relatedRecordType: 'storefront_order',

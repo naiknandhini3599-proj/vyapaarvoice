@@ -80,6 +80,8 @@ export interface DbRepository {
   dbClearAllConversations: typeof pgDb.dbClearAllConversations;
   dbCreatePublicStorefrontOrder: typeof pgDb.dbCreatePublicStorefrontOrder;
   dbFetchPublicStorefrontOrderStatus: typeof pgDb.dbFetchPublicStorefrontOrderStatus;
+  dbListOrders: typeof pgDb.dbListOrders;
+  dbFetchOrderById: typeof pgDb.dbFetchOrderById;
   dbUpdateOrderStatus: typeof pgDb.dbUpdateOrderStatus;
   dbSavePushSubscription: typeof pgDb.dbSavePushSubscription;
   dbRemovePushSubscription: typeof pgDb.dbRemovePushSubscription;

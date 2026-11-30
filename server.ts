@@ -171,20 +171,7 @@ async function startServer() {
 
     app.use(apiFallbackGuard);
 
-    const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = isViteHmrDisabled();
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: hmrDisabled ? false : { server: httpServer },
-        watch: {
-          ignored: ['**/data/**', '**/.git/**', '**/vyapaarvoice-local-state.json*'],
-        },
-      },
-      appType: 'spa',
-    });
-    viteServer = vite;
-
     if (hmrDisabled) {
       const noWsViteClient = `
 const sheetsMap = new Map();
@@ -252,7 +239,40 @@ export class ErrorOverlay {
       });
     }
 
-    app.use(vite.middlewares);
+    let viteMiddleware: express.RequestHandler | null = null;
+    const viteInitPromise = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: {
+            middlewareMode: true,
+            hmr: hmrDisabled ? false : { server: httpServer },
+            watch: {
+              ignored: ['**/data/**', '**/.git/**', '**/vyapaarvoice-local-state.json*'],
+            },
+          },
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteServer = vite;
+        viteMiddleware = vite.middlewares;
+      });
+
+    app.use(async (req, res, next) => {
+      if (!viteMiddleware) {
+        try {
+          await viteInitPromise;
+        } catch (err) {
+          next(err);
+          return;
+        }
+      }
+      if (viteMiddleware) {
+        viteMiddleware(req, res, next);
+        return;
+      }
+      next();
+    });
   } else {
     if (!fs.existsSync(distIndexPath)) {
       throw new Error(
@@ -359,48 +379,50 @@ export class ErrorOverlay {
   process.once('SIGTERM', () => void shutdown());
   process.once('SIGINT', () => void shutdown());
 
-  try {
-    initPushService();
-    const notifHub = createNotificationHub(getActiveRepository());
-    startReminderPushScheduler(
-      async () => {
-        const jobs = [];
-        const demoSnap = getDemoWorkspaceSnapshot();
-        const demoSubs = listLocalPushSubscriptions(demoSnap.business.id);
-        if (demoSubs.length > 0) {
-          jobs.push({
-            businessId: demoSnap.business.id,
-            businessName: demoSnap.business.name,
-            reminders: demoSnap.reminders,
-            subscriptions: demoSubs,
-            onExpired: removeLocalPushSubscription,
-          });
-        }
-        const dbJobs = await dbListDuePushJobs();
-        jobs.push(...dbJobs);
-        return jobs;
-      },
-      async ({ businessId, businessName }, reminder) => {
-        const demoSnap = getDemoWorkspaceSnapshot();
-        const mode = businessId === demoSnap.business.id ? 'demo' : 'supabase';
-        await notifHub.notifyReminderDue({
-          mode,
-          businessId,
-          businessName,
-          reminder,
-        });
-      }
-    );
-  } catch (pushErr) {
-    console.warn(
-      '[push] Push initialization skipped:',
-      pushErr instanceof Error ? pushErr.message : 'Unknown error'
-    );
-  }
-
   httpServer.listen(port, '0.0.0.0', () => {
     logStartupDiagnostics({ isProd, port, appBase });
     console.log(`VyapaarVoice server running on http://0.0.0.0:${port}`);
+
+    setImmediate(() => {
+      try {
+        initPushService();
+        const notifHub = createNotificationHub(getActiveRepository());
+        startReminderPushScheduler(
+          async () => {
+            const jobs = [];
+            const demoSnap = getDemoWorkspaceSnapshot();
+            const demoSubs = listLocalPushSubscriptions(demoSnap.business.id);
+            if (demoSubs.length > 0) {
+              jobs.push({
+                businessId: demoSnap.business.id,
+                businessName: demoSnap.business.name,
+                reminders: demoSnap.reminders,
+                subscriptions: demoSubs,
+                onExpired: removeLocalPushSubscription,
+              });
+            }
+            const dbJobs = await dbListDuePushJobs();
+            jobs.push(...dbJobs);
+            return jobs;
+          },
+          async ({ businessId, businessName }, reminder) => {
+            const demoSnap = getDemoWorkspaceSnapshot();
+            const mode = businessId === demoSnap.business.id ? 'demo' : 'supabase';
+            await notifHub.notifyReminderDue({
+              mode,
+              businessId,
+              businessName,
+              reminder,
+            });
+          }
+        );
+      } catch (pushErr) {
+        console.warn(
+          '[push] Push initialization skipped:',
+          pushErr instanceof Error ? pushErr.message : 'Unknown error'
+        );
+      }
+    });
   });
 }
 

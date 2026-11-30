@@ -48,6 +48,10 @@ import {
   normalizeStorefrontCardConfig,
   type StorefrontPayloadWithPreview,
 } from '../../shared/storefront.ts';
+import {
+  canTransitionOrderStatus,
+  isTerminalOrderStatus,
+} from '../../shared/orders.ts';
 import type { CreateAppNotificationInput, ListNotificationsOptions } from '../db.ts';
 import {
   calculateLineTotal,
@@ -1139,6 +1143,9 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       totalAmount: num(o.totalAmount),
       saleId: o.saleId ? String(o.saleId) : null,
       trackingToken: String(o.trackingToken || ''),
+      deliveredAt: o.deliveredAt ? String(o.deliveredAt) : null,
+      deliveredBy: o.deliveredBy ? String(o.deliveredBy) : null,
+      deliveredByName: o.deliveredByName ? String(o.deliveredByName) : null,
       statusHistory: Array.isArray(o.statusHistory) ? (o.statusHistory as StorefrontOrderStatusHistoryEntry[]) : [],
       items: orderItemsMap.get(String(o.id)) || [],
       createdAt: String(o.createdAt),
@@ -3770,10 +3777,174 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
             unitPrice: oi.unitPrice,
             lineTotal: oi.lineTotal,
           })),
+          deliveredAt: null,
+          deliveredBy: null,
+          deliveredByName: null,
           createdAt: orderDoc.createdAt,
           updatedAt: orderDoc.updatedAt,
         };
       });
+    },
+
+    async dbListOrders(
+      user: User,
+      options: { status?: string; limit?: number; offset?: number } = {},
+      requestedBusinessId?: string
+    ): Promise<{ orders: StorefrontOrderRecord[]; total: number; limit: number; offset: number; hasMore: boolean }> {
+      const db = await deps.getDb();
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+
+      const rawLimit = Number(options.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 150;
+      const rawOffset = Number(options.offset);
+      const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+      const filter: Filter<Document> = { businessId: biz.id };
+      const statusFilter = (options.status || '').trim().toLowerCase();
+      if (statusFilter && statusFilter !== 'all') {
+        if (statusFilter === 'active') {
+          filter.status = { $in: ['accepted', 'preparing', 'ready'] };
+        } else if (statusFilter === 'closed') {
+          filter.status = { $in: ['rejected', 'cancelled'] };
+        } else {
+          filter.status = statusFilter;
+        }
+      }
+
+      const ordersCol = col(db, MONGO_COLLECTIONS.storefront_orders);
+      const total = await ordersCol.countDocuments(filter);
+      const orderDocs = await ordersCol
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip(offset)
+        .limit(limit)
+        .toArray();
+
+      if (orderDocs.length === 0) {
+        return { orders: [], total, limit, offset, hasMore: false };
+      }
+
+      const orderIds = orderDocs.map((o) => String(o.id));
+      const itemDocs = await col(db, MONGO_COLLECTIONS.storefront_order_items)
+        .find({ businessId: biz.id, orderId: { $in: orderIds } })
+        .sort({ createdAt: 1 })
+        .toArray();
+
+      const itemsMap = new Map<string, StorefrontOrderItemRecord[]>();
+      for (const oi of itemDocs) {
+        const oid = String(oi.orderId);
+        const list = itemsMap.get(oid) || [];
+        list.push({
+          id: String(oi.id),
+          orderId: oid,
+          productId: oi.productId ? String(oi.productId) : null,
+          productName: String(oi.productName),
+          imageUrl: typeof oi.imageUrl === 'string' ? oi.imageUrl : '',
+          quantity: num(oi.quantity),
+          unit: String(oi.unit || 'pcs'),
+          unitPrice: num(oi.unitPrice),
+          lineTotal: num(oi.lineTotal),
+        });
+        itemsMap.set(oid, list);
+      }
+
+      const orders: StorefrontOrderRecord[] = orderDocs.map((o) => ({
+        id: String(o.id),
+        businessId: String(o.businessId),
+        orderCode: String(o.orderCode),
+        customerName: String(o.customerName),
+        customerPhone: String(o.customerPhone),
+        customerEmail: String(o.customerEmail || ''),
+        customerAddress: String(o.customerAddress || ''),
+        landmark: String(o.landmark || ''),
+        fulfillmentType: o.fulfillmentType as StorefrontOrderRecord['fulfillmentType'],
+        paymentMethod: o.paymentMethod as StorefrontOrderRecord['paymentMethod'],
+        paymentStatus: (o.paymentStatus || 'unpaid') as StorefrontOrderRecord['paymentStatus'],
+        notes: String(o.notes || ''),
+        status: o.status as StorefrontOrderRecord['status'],
+        subtotalAmount:
+          o.subtotalAmount !== undefined && o.subtotalAmount !== null
+            ? num(o.subtotalAmount)
+            : num(o.totalAmount),
+        deliveryFee: num(o.deliveryFee, 0),
+        totalAmount: num(o.totalAmount),
+        saleId: o.saleId ? String(o.saleId) : null,
+        trackingToken: String(o.trackingToken || ''),
+        deliveredAt: o.deliveredAt ? String(o.deliveredAt) : null,
+        deliveredBy: o.deliveredBy ? String(o.deliveredBy) : null,
+        deliveredByName: o.deliveredByName ? String(o.deliveredByName) : null,
+        statusHistory: Array.isArray(o.statusHistory) ? (o.statusHistory as StorefrontOrderStatusHistoryEntry[]) : [],
+        items: itemsMap.get(String(o.id)) || [],
+        createdAt: String(o.createdAt),
+        updatedAt: String(o.updatedAt),
+      }));
+
+      return {
+        orders,
+        total,
+        limit,
+        offset,
+        hasMore: offset + orders.length < total,
+      };
+    },
+
+    async dbFetchOrderById(
+      user: User,
+      orderId: string,
+      requestedBusinessId?: string
+    ): Promise<StorefrontOrderRecord | null> {
+      const safeOrderId = assertPlainString(orderId, 'orderId');
+      const db = await deps.getDb();
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const o = await col(db, MONGO_COLLECTIONS.storefront_orders).findOne({
+        id: safeOrderId,
+        businessId: biz.id,
+      });
+      if (!o) return null;
+      const itemDocs = await col(db, MONGO_COLLECTIONS.storefront_order_items)
+        .find({ businessId: biz.id, orderId: safeOrderId })
+        .sort({ createdAt: 1 })
+        .toArray();
+      return {
+        id: String(o.id),
+        businessId: String(o.businessId),
+        orderCode: String(o.orderCode),
+        customerName: String(o.customerName),
+        customerPhone: String(o.customerPhone),
+        customerEmail: String(o.customerEmail || ''),
+        customerAddress: String(o.customerAddress || ''),
+        landmark: String(o.landmark || ''),
+        fulfillmentType: o.fulfillmentType as StorefrontOrderRecord['fulfillmentType'],
+        paymentMethod: o.paymentMethod as StorefrontOrderRecord['paymentMethod'],
+        paymentStatus: (o.paymentStatus || 'unpaid') as StorefrontOrderRecord['paymentStatus'],
+        notes: String(o.notes || ''),
+        status: o.status as StorefrontOrderRecord['status'],
+        subtotalAmount:
+          o.subtotalAmount !== undefined && o.subtotalAmount !== null
+            ? num(o.subtotalAmount)
+            : num(o.totalAmount),
+        deliveryFee: num(o.deliveryFee, 0),
+        totalAmount: num(o.totalAmount),
+        saleId: o.saleId ? String(o.saleId) : null,
+        trackingToken: String(o.trackingToken || ''),
+        deliveredAt: o.deliveredAt ? String(o.deliveredAt) : null,
+        deliveredBy: o.deliveredBy ? String(o.deliveredBy) : null,
+        deliveredByName: o.deliveredByName ? String(o.deliveredByName) : null,
+        statusHistory: Array.isArray(o.statusHistory) ? (o.statusHistory as StorefrontOrderStatusHistoryEntry[]) : [],
+        items: itemDocs.map((oi) => ({
+          id: String(oi.id),
+          orderId: String(oi.orderId),
+          productId: oi.productId ? String(oi.productId) : null,
+          productName: String(oi.productName),
+          imageUrl: typeof oi.imageUrl === 'string' ? oi.imageUrl : '',
+          quantity: num(oi.quantity),
+          unit: String(oi.unit || 'pcs'),
+          unitPrice: num(oi.unitPrice),
+          lineTotal: num(oi.lineTotal),
+        })),
+        createdAt: String(o.createdAt),
+        updatedAt: String(o.updatedAt),
+      };
     },
 
     async dbFetchPublicStorefrontOrderStatus(
@@ -3835,6 +4006,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         totalAmount: num(order.totalAmount),
         customerAddress: String(order.customerAddress || ''),
         landmark: String(order.landmark || ''),
+        deliveredAt: order.deliveredAt ? String(order.deliveredAt) : null,
         statusHistory: Array.isArray(order.statusHistory) ? order.statusHistory : [],
         items: items.map((i) => ({
           productName: String(i.productName),
@@ -3860,18 +4032,9 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       note?: string
     ) {
       const safeOrderId = assertPlainString(orderId, 'orderId');
-      const ALLOWED_TRANSITIONS: Record<StorefrontOrderStatus, StorefrontOrderStatus[]> = {
-        pending: ['accepted', 'preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
-        accepted: ['preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'],
-        preparing: ['ready', 'out_for_delivery', 'completed', 'cancelled'],
-        ready: ['out_for_delivery', 'completed', 'cancelled'],
-        out_for_delivery: ['completed', 'cancelled'],
-        completed: [],
-        rejected: [],
-        cancelled: [],
-      };
       return deps.withTransaction(async ({ db, session }) => {
-        const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId, session);
+        const { business: biz, activeRole } = await resolveBusinessContext(db, user, requestedBusinessId, session);
+        requireRole(activeRole, ['owner', 'manager', 'staff'], 'update storefront order status');
         const supabaseUserId = assertPlainString(user.id, 'user id');
 
         const order = await col(db, MONGO_COLLECTIONS.storefront_orders).findOne(
@@ -3879,17 +4042,22 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           sessionOpts(session)
         );
         if (!order) return null;
-        if (order.status === status) return buildSnapshotFromDb(db, user, biz.id, session);
         const currentStatus = order.status as StorefrontOrderStatus;
-        if (currentStatus === 'cancelled' || currentStatus === 'rejected' || currentStatus === 'completed') {
+        if (isTerminalOrderStatus(currentStatus)) {
           throw new Error(`Order ${String(order.orderCode)} is already finalized (${String(order.status)}).`);
         }
-        const allowedNext = ALLOWED_TRANSITIONS[currentStatus] || [];
-        if (!allowedNext.includes(status)) {
-          throw new Error(`Cannot transition order ${String(order.orderCode)} from ${currentStatus} to ${status}.`);
-        }
-        if (status === 'out_for_delivery' && order.fulfillmentType !== 'delivery') {
+        if (order.status === status) return buildSnapshotFromDb(db, user, biz.id, session);
+        const fulfillmentType = order.fulfillmentType === 'delivery' ? 'delivery' : 'pickup';
+        if (status === 'out_for_delivery' && fulfillmentType === 'pickup') {
           throw new Error(`Order ${String(order.orderCode)} is a pickup order and cannot be marked out for delivery.`);
+        }
+        if (status === 'delivered' && fulfillmentType === 'pickup') {
+          throw new Error(
+            `Order ${String(order.orderCode)} is a store pickup order and should be marked completed when picked up.`
+          );
+        }
+        if (!canTransitionOrderStatus(currentStatus, status, fulfillmentType)) {
+          throw new Error(`Cannot transition order ${String(order.orderCode)} from ${currentStatus} to ${status}.`);
         }
 
         const orderItems = await col(db, MONGO_COLLECTIONS.storefront_order_items)
@@ -3932,7 +4100,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               }
             }
           }
-        } else if (status === 'completed' && !order.saleId) {
+        } else if ((status === 'completed' || status === 'delivered') && !order.saleId) {
           paymentStatus = 'paid';
           const customerId = await findOrCreateCustomer(
             db,
@@ -4019,13 +4187,25 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         }
 
         const now = nowIso();
+        const userMeta = (user.user_metadata || {}) as Record<string, unknown>;
+        const actorName =
+          (typeof userMeta.full_name === 'string' && userMeta.full_name.trim()) ||
+          user.email ||
+          biz.ownerName ||
+          'Shopkeeper';
         const prevHistory = Array.isArray(order.statusHistory)
           ? (order.statusHistory as StorefrontOrderStatusHistoryEntry[])
           : [];
         const cleanNote = note?.trim() || undefined;
         const nextHistory: StorefrontOrderStatusHistoryEntry[] = [
           ...prevHistory,
-          { status, ...(cleanNote ? { note: cleanNote } : {}), changedAt: now, actor: 'shopkeeper' },
+          {
+            status,
+            ...(cleanNote ? { note: cleanNote } : {}),
+            changedAt: now,
+            actor: 'shopkeeper',
+            actorName,
+          },
         ];
 
         await col(db, MONGO_COLLECTIONS.storefront_orders).updateOne(
@@ -4037,6 +4217,13 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               paymentStatus,
               statusHistory: nextHistory,
               updatedAt: now,
+              ...(status === 'delivered'
+                ? {
+                    deliveredAt: now,
+                    deliveredBy: supabaseUserId,
+                    deliveredByName: actorName,
+                  }
+                : {}),
             },
           },
           sessionOpts(session)
@@ -4050,7 +4237,12 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           safeOrderId,
           `order.${status}`,
           null,
-          { orderCode: order.orderCode, status, note: cleanNote },
+          {
+            orderCode: order.orderCode,
+            status,
+            note: cleanNote,
+            ...(status === 'delivered' ? { deliveredAt: now, deliveredBy: supabaseUserId } : {}),
+          },
           session
         );
         return buildSnapshotFromDb(db, user, biz.id, session);
@@ -4580,6 +4772,8 @@ export const dbDeleteConversation = defaultRepo.dbDeleteConversation.bind(defaul
 export const dbClearAllConversations = defaultRepo.dbClearAllConversations.bind(defaultRepo);
 export const dbCreatePublicStorefrontOrder = defaultRepo.dbCreatePublicStorefrontOrder.bind(defaultRepo);
 export const dbFetchPublicStorefrontOrderStatus = defaultRepo.dbFetchPublicStorefrontOrderStatus.bind(defaultRepo);
+export const dbListOrders = defaultRepo.dbListOrders.bind(defaultRepo);
+export const dbFetchOrderById = defaultRepo.dbFetchOrderById.bind(defaultRepo);
 export const dbUpdateOrderStatus = defaultRepo.dbUpdateOrderStatus.bind(defaultRepo);
 export const dbSavePushSubscription = defaultRepo.dbSavePushSubscription.bind(defaultRepo);
 export const dbRemovePushSubscription = defaultRepo.dbRemovePushSubscription.bind(defaultRepo);

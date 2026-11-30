@@ -60,6 +60,7 @@ import {
   demoDeleteNotification,
   demoDeleteProduct,
   demoDeleteReminder,
+  demoFetchOrderById,
   demoFetchPublicStorefrontOrderStatus,
   demoFindProduct,
   demoFindProductByBarcode,
@@ -67,6 +68,7 @@ import {
   demoListAllSupportTickets,
   demoListConversations,
   demoListNotifications,
+  demoListOrders,
   demoMarkAllNotificationsRead,
   demoMarkNotificationRead,
   demoRecordCredit,
@@ -111,6 +113,7 @@ import {
   dbDeleteProduct,
   dbDeleteReminder,
   dbFetchOwnerStorefrontPreview,
+  dbFetchOrderById,
   dbFetchPublicStorefront,
   dbFetchPublicStorefrontOrderStatus,
   dbFindProductByBarcode,
@@ -121,6 +124,7 @@ import {
   dbListConversations,
   dbListDuePushJobs,
   dbListNotifications,
+  dbListOrders,
   dbListProductsForBusiness,
   dbListPushSubscriptionDevices,
   dbListPushSubscriptionsForBusiness,
@@ -222,6 +226,8 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
   dbClearAllConversations: (...args) => dbClearAllConversations(...args),
   dbCreatePublicStorefrontOrder: (...args) => dbCreatePublicStorefrontOrder(...args),
   dbFetchPublicStorefrontOrderStatus: (...args) => dbFetchPublicStorefrontOrderStatus(...args),
+  dbListOrders: (...args) => dbListOrders(...args),
+  dbFetchOrderById: (...args) => dbFetchOrderById(...args),
   dbUpdateOrderStatus: (...args) => dbUpdateOrderStatus(...args),
   dbSavePushSubscription: (...args) => dbSavePushSubscription(...args),
   dbRemovePushSubscription: (...args) => dbRemovePushSubscription(...args),
@@ -559,7 +565,7 @@ export function createApp(options: CreateAppOptions = {}) {
     return db.fetchWorkspaceSnapshot(ctx.user, ctx.businessId);
   }
 
-  // Health & system diagnostics (exposes booleans only, never secrets)
+  // Health, readiness & system diagnostics (exposes booleans only, never secrets)
   app.get('/api/health', async (_req, res) => {
     try {
       const diagnostics = await getDiagnosticsFn();
@@ -577,6 +583,55 @@ export function createApp(options: CreateAppOptions = {}) {
       });
     } catch (err) {
       sendRouteError(res, err, 503, 'Health check failed.');
+    }
+  });
+
+  app.get('/api/ready', async (_req, res) => {
+    try {
+      const diagnostics = await getDiagnosticsFn();
+      const backend = diagnostics.activeDatabaseBackend || 'postgres';
+      const hasBackendConfigError = /Invalid DB_BACKEND/i.test(diagnostics.schemaError || '');
+      const configured = isDbConfiguredFn();
+      const dbReady = Boolean(diagnostics.databaseReady) && !hasBackendConfigError;
+
+      if (!configured || !dbReady) {
+        res.status(503).json({
+          ready: false,
+          status: 'not_ready',
+          service: 'vyapaarvoice',
+          databaseBackend: backend,
+          databaseConfigured: configured,
+          databaseReady: false,
+          reason: hasBackendConfigError
+            ? 'Invalid database backend configuration.'
+            : !configured
+              ? `Active database backend "${backend}" is not configured.`
+              : backend === 'mongodb'
+                ? 'MongoDB connection is not ready.'
+                : 'PostgreSQL database schema is not ready.',
+          missingTablesCount: Array.isArray(diagnostics.missingTables) ? diagnostics.missingTables.length : 0,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ready: true,
+        status: 'ready',
+        service: 'vyapaarvoice',
+        databaseBackend: backend,
+        databaseConfigured: true,
+        databaseReady: true,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(503).json({
+        ready: false,
+        status: 'not_ready',
+        service: 'vyapaarvoice',
+        reason: err instanceof Error ? err.message : 'Database readiness probe failed.',
+        timestamp: new Date().toISOString(),
+      });
     }
   });
 
@@ -663,6 +718,7 @@ export function createApp(options: CreateAppOptions = {}) {
       const sql2Path = path.join(rootDir, 'supabase', 'migrations', '002_storefront_orders_storage.sql');
       const sql3Path = path.join(rootDir, 'supabase', 'migrations', '003_card_cover_socials_image_source.sql');
       const sql4Path = path.join(rootDir, 'supabase', 'migrations', '004_smart_notifications_system.sql');
+      const sql5Path = path.join(rootDir, 'supabase', 'migrations', '005_order_delivery_workflow.sql');
       let sql = fs.readFileSync(sql1Path, 'utf8');
       if (fs.existsSync(sql2Path)) {
         sql += `\n\n-- ======================================================\n-- Migration 002: Storefront Orders & Storage\n-- ======================================================\n\n${fs.readFileSync(sql2Path, 'utf8')}`;
@@ -672,6 +728,9 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       if (fs.existsSync(sql4Path)) {
         sql += `\n\n-- ======================================================\n-- Migration 004: Smart Notification & Alert System\n-- ======================================================\n\n${fs.readFileSync(sql4Path, 'utf8')}`;
+      }
+      if (fs.existsSync(sql5Path)) {
+        sql += `\n\n-- ======================================================\n-- Migration 005: Delivery Completion Status & Order Indexes\n-- ======================================================\n\n${fs.readFileSync(sql5Path, 'utf8')}`;
       }
       res.json({ sql });
     } catch (err) {
@@ -2056,10 +2115,39 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       const ctx = await resolveContext(req, res);
       if (!ctx) return;
-      const snapshot = await getSnapshotForContext(ctx);
-      res.json({ orders: snapshot.orders || [] });
+      const status = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const offsetRaw = typeof req.query.offset === 'string' ? Number(req.query.offset) : undefined;
+      const queryOpts = {
+        status,
+        limit: Number.isFinite(limitRaw) && limitRaw! > 0 ? limitRaw : undefined,
+        offset: Number.isFinite(offsetRaw) && offsetRaw! >= 0 ? offsetRaw : undefined,
+      };
+      const result =
+        ctx.mode === 'demo'
+          ? demoListOrders(queryOpts)
+          : await db.dbListOrders(ctx.user, queryOpts, ctx.businessId);
+      res.json(result);
     } catch (err) {
       sendRouteError(res, err, 500, 'Failed to fetch orders.');
+    }
+  });
+
+  app.get('/api/orders/:id', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const order =
+        ctx.mode === 'demo'
+          ? demoFetchOrderById(req.params.id)
+          : await db.dbFetchOrderById(ctx.user, req.params.id, ctx.businessId);
+      if (!order) {
+        res.status(404).json({ code: 'ORDER_NOT_FOUND', error: 'Order not found.' });
+        return;
+      }
+      res.json({ order });
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to fetch order.');
     }
   });
 
@@ -2073,6 +2161,7 @@ export function createApp(options: CreateAppOptions = {}) {
         'preparing',
         'ready',
         'out_for_delivery',
+        'delivered',
         'completed',
         'rejected',
         'cancelled',
@@ -2090,7 +2179,7 @@ export function createApp(options: CreateAppOptions = {}) {
           ? demoUpdateOrderStatus(req.params.id, status, note)
           : await db.dbUpdateOrderStatus(ctx.user, req.params.id, status, ctx.businessId, note);
       if (!snapshot) {
-        res.status(404).json({ error: 'Order not found.' });
+        res.status(404).json({ code: 'ORDER_NOT_FOUND', error: 'Order not found.' });
         return;
       }
       const updatedOrder = (snapshot.orders || []).find((o) => o.id === req.params.id);
@@ -2113,7 +2202,7 @@ export function createApp(options: CreateAppOptions = {}) {
           })
           .catch(() => {});
       }
-      res.json({ snapshot });
+      res.json({ snapshot, order: updatedOrder || null });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to update order status.');
     }

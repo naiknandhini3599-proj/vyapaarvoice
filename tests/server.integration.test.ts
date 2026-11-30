@@ -951,38 +951,62 @@ test('Mini Store, Digital Card, Image Upload, Multi-Shop Isolation & Order Lifec
     );
     assert.equal(okTrack.status, 200);
 
-    // 9. Delivery workflow transitions including out_for_delivery & completion without double stock deduction
-    const toOut = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
-      body: JSON.stringify({ status: 'out_for_delivery', note: 'Rider dispatched' }),
-    });
-    assert.equal(toOut.status, 200);
+    // 9. Delivery workflow transitions: pending -> accepted -> preparing -> ready -> out_for_delivery -> delivered without double stock deduction
+    for (const [nextStatus, note] of [
+      ['accepted', 'Accepted by shopkeeper'],
+      ['preparing', 'Packing rice'],
+      ['ready', 'Packed and ready for dispatch'],
+      ['out_for_delivery', 'Rider dispatched'],
+    ] as const) {
+      const stepRes = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+        body: JSON.stringify({ status: nextStatus, note }),
+      });
+      assert.equal(stepRes.status, 200);
+    }
 
     const toDone = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
-      body: JSON.stringify({ status: 'completed', note: 'Delivered & paid cash' }),
+      body: JSON.stringify({ status: 'delivered', note: 'Delivered & paid cash' }),
     });
     assert.equal(toDone.status, 200);
-    const doneSnap = ((await toDone.json()) as {
+    const donePayload = (await toDone.json()) as {
+      order: {
+        id: string;
+        status: string;
+        paymentStatus: string;
+        deliveredAt?: string | null;
+      };
       snapshot: {
         sales: Array<{ netAmount: number }>;
         products: Array<{ id: string; availableStock: number }>;
       };
-    }).snapshot;
+    };
+    assert.equal(donePayload.order.status, 'delivered');
+    assert.equal(donePayload.order.paymentStatus, 'paid');
+    assert.ok(donePayload.order.deliveredAt);
+    const doneSnap = donePayload.snapshot;
     // Delivery total (80 + 30 = 110) recorded cleanly; rice stock remains 0 (not -1!)
     assert.equal(doneSnap.sales.length, 1);
     assert.equal(doneSnap.sales[0].netAmount, 110);
     assert.equal(doneSnap.products.find((p) => p.id === prodA1Id)?.availableStock, 0);
 
-    // Finalized order cannot be mutated again
+    // Finalized order cannot be mutated again (neither cancelled nor repeated delivered)
     const mutateFinal = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
       body: JSON.stringify({ status: 'cancelled' }),
     });
     assert.equal(mutateFinal.status, 400);
+
+    const repeatDelivered = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'delivered' }),
+    });
+    assert.equal(repeatDelivered.status, 400);
   });
 });
 
