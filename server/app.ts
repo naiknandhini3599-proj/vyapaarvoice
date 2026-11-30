@@ -23,9 +23,16 @@ import {
   registerSupabaseUserWithoutEmail,
   resolveAuthenticatedUser,
   resolveCanonicalAppUrl,
+  resolvePublicStorefrontOrigin,
+  sanitizeConfiguredAppUrl,
+  verifyPublicStorefrontReachability,
   WorkspaceServiceError,
 } from './supabase.ts';
-import { PRODUCT_IMAGE_LIBRARY, suggestLibraryProductImage } from '../shared/productImageCatalog.ts';
+import {
+  PRODUCT_IMAGE_LIBRARY,
+  resolveProductPrimaryImage,
+  suggestLibraryProductImage,
+} from '../shared/productImageCatalog.ts';
 import {
   createDemoUndoSnapshot,
   demoAdjustStock,
@@ -196,6 +203,7 @@ export interface CreateAppOptions {
   registerUser?: typeof registerSupabaseUserWithoutEmail;
   getDiagnostics?: () => Promise<SystemDiagnostics>;
   isDbConfigured?: () => boolean;
+  probePublicUrl?: typeof verifyPublicStorefrontReachability;
   mountApi404?: boolean;
   rootDir?: string;
 }
@@ -223,6 +231,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const registerUserFn = options.registerUser ?? registerSupabaseUserWithoutEmail;
   const getDiagnosticsFn = options.getDiagnostics ?? (() => getSystemDiagnostics());
   const isDbConfiguredFn = options.isDbConfigured ?? (() => isActiveDatabaseConfigured());
+  const probePublicUrlFn = options.probePublicUrl ?? verifyPublicStorefrontReachability;
   const rootDir = options.rootDir ?? DEFAULT_ROOT_DIR;
 
   const app = express();
@@ -232,10 +241,15 @@ export function createApp(options: CreateAppOptions = {}) {
   const ADMIN_SESSION_SIGNING_KEY = crypto.randomBytes(32);
 
   function getAllowedOrigins(): string[] {
-    return (process.env.ALLOWED_ORIGINS || '')
+    const origins = (process.env.ALLOWED_ORIGINS || '')
       .split(',')
       .map((o) => o.trim().replace(/\/+$/, ''))
       .filter(Boolean);
+    const pub = sanitizeConfiguredAppUrl(process.env.PUBLIC_APP_URL);
+    if (pub && !origins.includes(pub)) {
+      origins.push(pub);
+    }
+    return origins;
   }
 
   app.use((req, res, next) => {
@@ -522,8 +536,12 @@ export function createApp(options: CreateAppOptions = {}) {
     const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
     const supabaseAnonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
     const pushDiag = getPushDiagnostics();
+    const publicStoreOrigin = resolvePublicStorefrontOrigin(req);
     res.json({
       appUrl: resolveCanonicalAppUrl(req),
+      publicAppUrl: publicStoreOrigin.isPublicHost ? publicStoreOrigin.url : '',
+      publicUrlSource: publicStoreOrigin.source,
+      publicUrlReason: publicStoreOrigin.reason,
       supabaseUrl,
       supabaseAnonKey,
       supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
@@ -534,6 +552,17 @@ export function createApp(options: CreateAppOptions = {}) {
       vapidPublicKey: getVapidPublicKey(),
       pushStatus: pushDiag.status,
     });
+  });
+
+  // Verifies whether PUBLIC_APP_URL (or deployed host) is externally accessible over HTTPS without an auth gate
+  app.get('/api/public/url-status', async (req, res) => {
+    try {
+      const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+      const result = await probePublicUrlFn(req, { bypassCache });
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Unable to verify public storefront URL.');
+    }
   });
 
   // Email + Password Registration without Verification Emails (uses Supabase Admin createUser with email_confirm: true)
@@ -1321,9 +1350,10 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(400).json({ error: 'Product name and non-negative stock quantity are required.' });
         return;
       }
+      const cleanAdditionalImages = sanitizeAdditionalImages(additionalImages);
       const cleanImageUrl = imageUrl !== undefined ? sanitizeOptionalUrl(imageUrl) ?? '' : undefined;
       const validImageSources = new Set(['uploaded', 'library', 'ai_illustration', 'placeholder']);
-      const cleanImageSource =
+      let cleanImageSource =
         imageSource && validImageSources.has(imageSource)
           ? imageSource
           : cleanImageUrl !== undefined
@@ -1333,6 +1363,23 @@ export function createApp(options: CreateAppOptions = {}) {
                 : ('uploaded' as const)
               : ('placeholder' as const)
             : undefined;
+      let effectiveImageUrl = cleanImageUrl;
+      if (cleanAdditionalImages && cleanAdditionalImages.length > 0) {
+        const resolved = resolveProductPrimaryImage({
+          imageUrl: cleanImageUrl || undefined,
+          imageSource: cleanImageSource,
+          additionalImages: cleanAdditionalImages,
+        });
+        if (
+          resolved.url &&
+          (!cleanImageUrl ||
+            cleanImageSource === 'placeholder' ||
+            (resolved.source === 'uploaded' && cleanImageSource !== 'uploaded'))
+        ) {
+          effectiveImageUrl = resolved.url;
+          cleanImageSource = resolved.source;
+        }
+      }
       const payload = {
         id,
         name,
@@ -1347,9 +1394,9 @@ export function createApp(options: CreateAppOptions = {}) {
         availableStock: Number(availableStock),
         minStockLevel: minStockLevel !== undefined ? Number(minStockLevel) : undefined,
         description: description?.trim() || undefined,
-        imageUrl: cleanImageUrl,
+        imageUrl: effectiveImageUrl,
         imageSource: cleanImageSource,
-        additionalImages: sanitizeAdditionalImages(additionalImages),
+        additionalImages: cleanAdditionalImages,
         showInStorefront: typeof showInStorefront === 'boolean' ? showInStorefront : undefined,
         availableForOrdering: typeof availableForOrdering === 'boolean' ? availableForOrdering : undefined,
         isActive: typeof isActive === 'boolean' ? isActive : undefined,

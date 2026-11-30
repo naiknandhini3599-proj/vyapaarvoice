@@ -44,6 +44,7 @@ import {
   roundCurrency,
   roundQty,
 } from '../shared/finance.ts';
+import { resolveProductPrimaryImage } from '../shared/productImageCatalog.ts';
 
 function daysAgoDate(daysAgo: number): string {
   const d = new Date();
@@ -943,22 +944,25 @@ export function getDemoPublicStorefront(
     onlinePaymentConfigured: false,
     products: demoState.products
       .filter((p) => p.isActive && p.showInStorefront !== false)
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        brand: p.brand || '',
-        description: p.description || '',
-        imageUrl: p.imageUrl || '',
-        imageSource: p.imageSource || (p.imageUrl ? 'uploaded' : 'placeholder'),
-        additionalImages: Array.isArray(p.additionalImages) ? p.additionalImages : [],
-        category: p.category,
-        unit: p.unit,
-        sellingPrice: p.sellingPrice,
-        originalPrice: p.originalPrice,
-        availableStock: p.availableStock,
-        inStock: p.availableStock > 0,
-        availableForOrdering: p.availableForOrdering !== false,
-      })),
+      .map((p) => {
+        const resolvedImg = resolveProductPrimaryImage(p);
+        return {
+          id: p.id,
+          name: p.name,
+          brand: p.brand || '',
+          description: p.description || '',
+          imageUrl: resolvedImg.url,
+          imageSource: resolvedImg.source,
+          additionalImages: Array.isArray(p.additionalImages) ? p.additionalImages : [],
+          category: p.category,
+          unit: p.unit,
+          sellingPrice: p.sellingPrice,
+          originalPrice: p.originalPrice,
+          availableStock: p.availableStock,
+          inStock: p.availableStock > 0,
+          availableForOrdering: p.availableForOrdering !== false,
+        };
+      }),
   };
 }
 
@@ -1713,10 +1717,26 @@ export function demoUpsertProduct(input: {
     if (input.originalPrice !== undefined) existing.originalPrice = roundCurrency(input.originalPrice);
     if (input.minStockLevel !== undefined) existing.minStockLevel = roundQty(input.minStockLevel);
     if (input.description !== undefined) existing.description = input.description.trim();
-    if (input.imageUrl !== undefined) existing.imageUrl = input.imageUrl.trim();
-    if (input.imageSource !== undefined) existing.imageSource = input.imageSource;
+    const nextAdditionalImages = Array.isArray(input.additionalImages)
+      ? input.additionalImages.filter(Boolean).slice(0, 5)
+      : Array.isArray(existing.additionalImages)
+        ? existing.additionalImages
+        : [];
     if (Array.isArray(input.additionalImages)) {
-      existing.additionalImages = input.additionalImages.filter(Boolean).slice(0, 5);
+      existing.additionalImages = nextAdditionalImages;
+    }
+    if (input.imageUrl !== undefined || input.imageSource !== undefined || Array.isArray(input.additionalImages)) {
+      const candidateUrl = input.imageUrl !== undefined ? input.imageUrl.trim() : existing.imageUrl || '';
+      const candidateSource = input.imageSource ?? existing.imageSource;
+      const resolvedImg = resolveProductPrimaryImage({
+        imageUrl: candidateUrl,
+        imageSource: candidateSource,
+        additionalImages: nextAdditionalImages,
+      });
+      if (input.imageUrl !== undefined || resolvedImg.url) {
+        existing.imageUrl = resolvedImg.url;
+        existing.imageSource = resolvedImg.source;
+      }
     }
     if (typeof input.showInStorefront === 'boolean') existing.showInStorefront = input.showInStorefront;
     if (typeof input.availableForOrdering === 'boolean') {
@@ -1744,6 +1764,12 @@ export function demoUpsertProduct(input: {
   }
 
   const stock = Math.max(0, roundQty(input.availableStock));
+  const cleanAdditional = Array.isArray(input.additionalImages) ? input.additionalImages.filter(Boolean).slice(0, 5) : [];
+  const resolvedImg = resolveProductPrimaryImage({
+    imageUrl: input.imageUrl?.trim() || '',
+    imageSource: input.imageSource,
+    additionalImages: cleanAdditional,
+  });
   const created: ProductRecord = {
     id: makeId('prod'),
     businessId: DEMO_BIZ_ID,
@@ -1762,9 +1788,9 @@ export function demoUpsertProduct(input: {
     minStockLevel: roundQty(input.minStockLevel ?? 5),
     isActive: input.isActive !== false,
     description: input.description?.trim() || '',
-    imageUrl: input.imageUrl?.trim() || '',
-    imageSource: input.imageSource || (input.imageUrl?.trim() ? 'uploaded' : 'placeholder'),
-    additionalImages: Array.isArray(input.additionalImages) ? input.additionalImages.filter(Boolean).slice(0, 5) : [],
+    imageUrl: resolvedImg.url,
+    imageSource: resolvedImg.source,
+    additionalImages: cleanAdditional,
     showInStorefront: input.showInStorefront !== false,
     availableForOrdering: input.availableForOrdering !== false,
     updatedAt: now,
@@ -2404,12 +2430,13 @@ export function demoCreatePublicStorefrontOrder(
     }
     const lineTotal = roundCurrency(prod.sellingPrice * qty);
     subtotalAmount = roundCurrency(subtotalAmount + lineTotal);
+    const resolvedImg = resolveProductPrimaryImage(prod);
     orderItems.push({
       id: makeId('oi'),
       orderId,
       productId: prod.id,
       productName: prod.name,
-      imageUrl: prod.imageUrl || '',
+      imageUrl: resolvedImg.url,
       quantity: qty,
       unit: prod.unit,
       unitPrice: prod.sellingPrice,

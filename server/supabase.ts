@@ -44,6 +44,256 @@ export function resolveCanonicalAppUrl(req?: Request): string {
   return '';
 }
 
+function isPrivateOrLocalServerHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+export function isPublicStorefrontOrigin(rawUrl?: string | null): boolean {
+  const clean = sanitizeConfiguredAppUrl(rawUrl);
+  if (!clean) return false;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (isPrivateOrLocalServerHost(host)) return false;
+    if (/(^|\.)aistudio\.google\.com$/i.test(host)) return false;
+    if (/^ais-(?:dev|pre)-/i.test(host)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface PublicStorefrontOriginResolution {
+  url: string;
+  source: 'PUBLIC_APP_URL' | 'VITE_PUBLIC_APP_URL' | 'APP_URL' | 'VITE_APP_URL' | 'request_host' | 'none';
+  isPublicHost: boolean;
+  reason: string;
+}
+
+function classifyInvalidPublicCandidate(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (/^ais-(?:dev|pre)-/i.test(host) || /(^|\.)aistudio\.google\.com$/i.test(host)) {
+      return 'Google AI Studio preview/shared URLs require Google AI Studio login and are not publicly accessible to customers.';
+    }
+    if (isPrivateOrLocalServerHost(host)) {
+      return 'Localhost and private network addresses are not reachable from customer phones.';
+    }
+    if (parsed.protocol !== 'https:') {
+      return 'A public HTTPS URL is required for customer QR codes.';
+    }
+  } catch {
+    return 'Configured URL is not a valid HTTPS origin.';
+  }
+  return 'Public HTTPS application URL is not configured.';
+}
+
+export function resolvePublicStorefrontOrigin(req?: Request): PublicStorefrontOriginResolution {
+  const candidates: Array<{
+    source: PublicStorefrontOriginResolution['source'];
+    raw: string | undefined;
+  }> = [
+    { source: 'PUBLIC_APP_URL', raw: process.env.PUBLIC_APP_URL },
+    { source: 'VITE_PUBLIC_APP_URL', raw: process.env.VITE_PUBLIC_APP_URL },
+    { source: 'APP_URL', raw: process.env.APP_URL },
+    { source: 'VITE_APP_URL', raw: process.env.VITE_APP_URL },
+  ];
+
+  if (req) {
+    const forwardedHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+    const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+    if (forwardedHost) {
+      candidates.push({ source: 'request_host', raw: `${forwardedProto}://${forwardedHost}` });
+    }
+  }
+
+  let firstRejectedReason = '';
+  for (const c of candidates) {
+    const clean = sanitizeConfiguredAppUrl(c.raw);
+    if (!clean) continue;
+    if (isPublicStorefrontOrigin(clean)) {
+      return {
+        url: clean,
+        source: c.source,
+        isPublicHost: true,
+        reason: '',
+      };
+    }
+    if (!firstRejectedReason) {
+      firstRejectedReason = classifyInvalidPublicCandidate(clean);
+    }
+  }
+
+  return {
+    url: '',
+    source: 'none',
+    isPublicHost: false,
+    reason:
+      firstRejectedReason ||
+      'Deploy the application to an external public HTTPS host (such as Google Cloud Run) and set PUBLIC_APP_URL.',
+  };
+}
+
+export interface PublicUrlReachabilityResult {
+  publicAppUrl: string;
+  source: PublicStorefrontOriginResolution['source'];
+  isPublicHost: boolean;
+  externallyAccessible: boolean;
+  statusCode?: number;
+  reason: string;
+  checkedAt: string;
+}
+
+const publicReachabilityCache = new Map<string, { expiresAt: number; result: PublicUrlReachabilityResult }>();
+
+export function clearPublicUrlReachabilityCache(): void {
+  publicReachabilityCache.clear();
+}
+
+export async function verifyPublicStorefrontReachability(
+  req?: Request,
+  options?: {
+    fetchFn?: typeof fetch;
+    bypassCache?: boolean;
+  }
+): Promise<PublicUrlReachabilityResult> {
+  const resolved = resolvePublicStorefrontOrigin(req);
+  const now = Date.now();
+  const checkedAt = new Date(now).toISOString();
+
+  if (!resolved.isPublicHost || !resolved.url) {
+    return {
+      publicAppUrl: '',
+      source: resolved.source,
+      isPublicHost: false,
+      externallyAccessible: false,
+      reason: resolved.reason,
+      checkedAt,
+    };
+  }
+
+  if (!options?.bypassCache) {
+    const cached = publicReachabilityCache.get(resolved.url);
+    if (cached && cached.expiresAt > now) {
+      return cached.result;
+    }
+  }
+
+  const fetchImpl = options?.fetchFn ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+
+  let result: PublicUrlReachabilityResult;
+  try {
+    const res = await fetchImpl(`${resolved.url}/api/health`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    const loc = res.headers.get('location') || '';
+    if (res.status >= 300 && res.status < 400) {
+      const authGate = /__cookie_check|accounts\.google\.com|login|signin/i.test(loc);
+      result = {
+        publicAppUrl: resolved.url,
+        source: resolved.source,
+        isPublicHost: true,
+        externallyAccessible: false,
+        statusCode: res.status,
+        reason: authGate
+          ? `URL redirects to an authentication gate (${loc || res.status}) and cannot be opened by customers without signing in.`
+          : `URL returned HTTP redirect (${res.status}) instead of serving VyapaarVoice directly.`,
+        checkedAt,
+      };
+    } else if (res.status === 401 || res.status === 403) {
+      result = {
+        publicAppUrl: resolved.url,
+        source: resolved.source,
+        isPublicHost: true,
+        externallyAccessible: false,
+        statusCode: res.status,
+        reason: `Public endpoint requires authentication (HTTP ${res.status}). Enable unauthenticated public access on your hosting service.`,
+        checkedAt,
+      };
+    } else if (!res.ok) {
+      result = {
+        publicAppUrl: resolved.url,
+        source: resolved.source,
+        isPublicHost: true,
+        externallyAccessible: false,
+        statusCode: res.status,
+        reason: `Public URL health check returned HTTP ${res.status}.`,
+        checkedAt,
+      };
+    } else {
+      const body = (await res.json().catch(() => null)) as { service?: string } | null;
+      if (body?.service !== 'vyapaarvoice') {
+        result = {
+          publicAppUrl: resolved.url,
+          source: resolved.source,
+          isPublicHost: true,
+          externallyAccessible: false,
+          statusCode: res.status,
+          reason: 'Public URL responded, but did not return VyapaarVoice health JSON.',
+          checkedAt,
+        };
+      } else {
+        result = {
+          publicAppUrl: resolved.url,
+          source: resolved.source,
+          isPublicHost: true,
+          externallyAccessible: true,
+          statusCode: res.status,
+          reason: 'Verified externally accessible over HTTPS without login.',
+          checkedAt,
+        };
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network error';
+    result = {
+      publicAppUrl: resolved.url,
+      source: resolved.source,
+      isPublicHost: true,
+      externallyAccessible: false,
+      reason: `Could not verify external HTTPS access to ${resolved.url}: ${msg}`,
+      checkedAt,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+
+  publicReachabilityCache.set(resolved.url, {
+    expiresAt: now + 60_000,
+    result,
+  });
+  return result;
+}
+
 export function isViteHmrDisabled(): boolean {
   const isProxiedPreviewEnv = Boolean(
     process.env.K_SERVICE ||

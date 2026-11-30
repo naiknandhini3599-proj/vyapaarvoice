@@ -6,6 +6,10 @@ import { randomUUID } from 'node:crypto';
 import type { User } from '@supabase/supabase-js';
 import { createApp, extractIdempotencyKey } from '../server/app.ts';
 import {
+  buildProductImageGallery,
+  resolveProductPrimaryImage,
+} from '../shared/productImageCatalog.ts';
+import {
   DatabaseBackendConfigError,
   getDatabaseBackendSafe,
   resolveDatabaseBackend,
@@ -30,8 +34,14 @@ import {
   ForbiddenBusinessError as MongoForbiddenBusinessError,
 } from '../server/db/mongoRepository.ts';
 import { ForbiddenBusinessError as PgForbiddenBusinessError } from '../server/db.ts';
-import { getSystemDiagnostics } from '../server/supabase.ts';
-import { isTemporaryPreviewOrigin } from '../src/lib/authHelpers.ts';
+import {
+  clearPublicUrlReachabilityCache,
+  getSystemDiagnostics,
+  isPublicStorefrontOrigin,
+  resolvePublicStorefrontOrigin,
+  verifyPublicStorefrontReachability,
+} from '../server/supabase.ts';
+import { isPublicHttpsOrigin, isTemporaryPreviewOrigin } from '../src/lib/authHelpers.ts';
 import { InMemoryMongoHarness } from './helpers/inMemoryMongo.ts';
 
 function makeSupabaseUser(id: string, email: string, fullName = 'Test Owner'): User {
@@ -1134,5 +1144,310 @@ test('Part 13: Product image-assist, card cover/socials persistence, imageSource
     assert.equal(savedHoney?.imageUrl, coverUrl);
   });
 });
+
+test('Public storefront origin guard rejects preview/local/private URLs and /api/public/url-status verifies external HTTPS access', async () => {
+  // Reject localhost, private LAN IPs, ais-dev, ais-pre, and HTTP for public QR codes
+  assert.equal(isTemporaryPreviewOrigin('https://ais-pre-abc123.asia-northeast1.run.app'), true);
+  assert.equal(isTemporaryPreviewOrigin('http://192.168.1.45:3000'), true);
+  assert.equal(isTemporaryPreviewOrigin('http://10.0.0.12:3000'), true);
+  assert.equal(isTemporaryPreviewOrigin('http://172.16.4.8:3000'), true);
+  assert.equal(isPublicHttpsOrigin('http://mykirana.in'), false);
+  assert.equal(isPublicHttpsOrigin('https://ais-dev-abc123.asia-northeast1.run.app'), false);
+  assert.equal(isPublicHttpsOrigin('https://ais-pre-abc123.asia-northeast1.run.app'), false);
+  assert.equal(isPublicHttpsOrigin('https://vyapaarvoice.example.run.app'), true);
+
+  assert.equal(isPublicStorefrontOrigin('https://ais-pre-abc123.asia-northeast1.run.app'), false);
+  assert.equal(isPublicStorefrontOrigin('https://192.168.1.10'), false);
+  assert.equal(isPublicStorefrontOrigin('https://vyapaarvoice.example.run.app'), true);
+
+  const origPublicAppUrl = process.env.PUBLIC_APP_URL;
+  const origAppUrl = process.env.APP_URL;
+  try {
+    clearPublicUrlReachabilityCache();
+    process.env.PUBLIC_APP_URL = 'https://ais-pre-xyz.asia-northeast1.run.app';
+    process.env.APP_URL = 'https://ais-dev-xyz.asia-northeast1.run.app';
+
+    const rejectedPreview = resolvePublicStorefrontOrigin();
+    assert.equal(rejectedPreview.isPublicHost, false);
+    assert.equal(rejectedPreview.url, '');
+    assert.match(rejectedPreview.reason, /require Google AI Studio login/i);
+
+    const previewReachability = await verifyPublicStorefrontReachability();
+    assert.equal(previewReachability.externallyAccessible, false);
+    assert.equal(previewReachability.publicAppUrl, '');
+
+    // When PUBLIC_APP_URL is a real HTTPS domain behind an auth redirect (302 -> __cookie_check), mark inaccessible
+    process.env.PUBLIC_APP_URL = 'https://gated.vyapaarvoice.example';
+    const gatedResult = await verifyPublicStorefrontReachability(undefined, {
+      bypassCache: true,
+      fetchFn: (async () =>
+        new Response('', {
+          status: 302,
+          headers: { location: '/__cookie_check.html?return_url=https%3A%2F%2Fgated.vyapaarvoice.example' },
+        })) as unknown as typeof fetch,
+    });
+    assert.equal(gatedResult.isPublicHost, true);
+    assert.equal(gatedResult.externallyAccessible, false);
+    assert.match(gatedResult.reason, /authentication gate/i);
+
+    // When PUBLIC_APP_URL serves VyapaarVoice /api/health directly with 200 OK JSON, mark externally accessible
+    process.env.PUBLIC_APP_URL = 'https://shop-prod.vyapaarvoice.example';
+    const okResult = await verifyPublicStorefrontReachability(undefined, {
+      bypassCache: true,
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ status: 'ok', service: 'vyapaarvoice' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })) as unknown as typeof fetch,
+    });
+    assert.equal(okResult.isPublicHost, true);
+    assert.equal(okResult.externallyAccessible, true);
+    assert.equal(okResult.publicAppUrl, 'https://shop-prod.vyapaarvoice.example');
+
+    // Verify HTTP /api/public-config and /api/public/url-status integration
+    const app = createApp({
+      isDbConfigured: () => true,
+      probePublicUrl: async () => okResult,
+    });
+    await withTestServer(app, async (baseUrl) => {
+      const cfgRes = await fetch(`${baseUrl}/api/public-config`);
+      assert.equal(cfgRes.status, 200);
+      const cfgJson = (await cfgRes.json()) as { publicAppUrl?: string; publicUrlSource?: string };
+      assert.equal(cfgJson.publicAppUrl, 'https://shop-prod.vyapaarvoice.example');
+      assert.equal(cfgJson.publicUrlSource, 'PUBLIC_APP_URL');
+
+      const stRes = await fetch(`${baseUrl}/api/public/url-status?refresh=1`);
+      assert.equal(stRes.status, 200);
+      const stJson = (await stRes.json()) as {
+        publicAppUrl?: string;
+        externallyAccessible?: boolean;
+      };
+      assert.equal(stJson.publicAppUrl, 'https://shop-prod.vyapaarvoice.example');
+      assert.equal(stJson.externallyAccessible, true);
+    });
+  } finally {
+    clearPublicUrlReachabilityCache();
+    if (origPublicAppUrl === undefined) delete process.env.PUBLIC_APP_URL;
+    else process.env.PUBLIC_APP_URL = origPublicAppUrl;
+    if (origAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = origAppUrl;
+  }
+});
+
+test('Add Gallery image upload connects to product record, persists across reload, preserves existing images, and renders in storefront & orders', async () => {
+  // 1. Verify priority helper directly:
+  // Owner-uploaded > library/AI > empty placeholder
+  assert.deepEqual(
+    resolveProductPrimaryImage({
+      imageUrl: '/product-library/rice.svg',
+      imageSource: 'library',
+      additionalImages: ['/api/storage/file/biz1/photo1.png'],
+    }),
+    { url: '/api/storage/file/biz1/photo1.png', source: 'uploaded' }
+  );
+  assert.deepEqual(
+    resolveProductPrimaryImage({
+      imageUrl: '/api/storage/file/biz1/primary.png',
+      imageSource: 'uploaded',
+      additionalImages: ['/api/storage/file/biz1/gallery2.png'],
+    }),
+    { url: '/api/storage/file/biz1/primary.png', source: 'uploaded' }
+  );
+  assert.deepEqual(
+    resolveProductPrimaryImage({
+      imageUrl: '',
+      imageSource: 'placeholder',
+      additionalImages: [],
+    }),
+    { url: '', source: 'placeholder' }
+  );
+  assert.deepEqual(
+    buildProductImageGallery({
+      imageUrl: '',
+      imageSource: 'placeholder',
+      additionalImages: ['/api/storage/file/biz1/a.png', '/api/storage/file/biz1/b.png'],
+    }),
+    ['/api/storage/file/biz1/a.png', '/api/storage/file/biz1/b.png']
+  );
+
+  // 2. Full HTTP flow against InMemoryMongoHarness
+  const harness = new InMemoryMongoHarness();
+  const mongoRepo = createMongoRepository({
+    getDb: async () => harness.getDb(),
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+  const owner = makeSupabaseUser('dddd4444-4444-4444-8444-444444444444', 'gallery@kirana.in', 'Gallery Owner');
+  const app = createApp({
+    db: mongoRepo,
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+      if (token === 'token-gallery') return { user: owner, provider: 'supabase' };
+      return { user: null, errorCode: 'INVALID_SESSION', errorMessage: 'Invalid token' };
+    },
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    const setupRes = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery' },
+      body: JSON.stringify({
+        ownerName: 'Suresh Grains',
+        mobileNumber: '9844444444',
+        businessName: 'Suresh Kirana',
+        businessLocation: 'Nagpur',
+      }),
+    });
+    assert.equal(setupRes.status, 201);
+    const bizId = ((await setupRes.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+      body: JSON.stringify({ publicSlug: 'suresh-kirana-nagpur', isPublished: true }),
+    });
+
+    const tinyPngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+
+    const up1 = await fetch(`${baseUrl}/api/storage/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+      body: JSON.stringify({ kind: 'product', mimeType: 'image/png', fileBase64: tinyPngBase64, fileName: 'basmati1.png' }),
+    });
+    assert.equal(up1.status, 201);
+    const imgUrl1 = ((await up1.json()) as { url: string }).url;
+
+    const up2 = await fetch(`${baseUrl}/api/storage/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+      body: JSON.stringify({ kind: 'product', mimeType: 'image/png', fileBase64: tinyPngBase64, fileName: 'basmati2.png' }),
+    });
+    assert.equal(up2.status, 201);
+    const imgUrl2 = ((await up2.json()) as { url: string }).url;
+
+    // Fetch uploaded asset publicly (as storefront customers do)
+    const assetFetch = await fetch(`${baseUrl}${imgUrl1}`);
+    assert.equal(assetFetch.status, 200);
+    assert.equal(assetFetch.headers.get('content-type'), 'image/png');
+
+    // Save Basmati Rice with Add Gallery payload (even if primary imageUrl was blank/placeholder)
+    const riceCreateRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        name: 'Basmati Rice',
+        category: 'Grains & Staples',
+        unit: 'kg',
+        purchasePrice: 85,
+        sellingPrice: 110,
+        availableStock: 25,
+        description: 'Aged long-grain basmati rice',
+        imageUrl: '',
+        imageSource: 'placeholder',
+        additionalImages: [imgUrl1],
+        showInStorefront: true,
+        availableForOrdering: true,
+      }),
+    });
+    assert.equal(riceCreateRes.status, 201);
+    const riceProd = ((await riceCreateRes.json()) as {
+      snapshot: { products: Array<{ id: string; name: string; imageUrl?: string; imageSource?: string; additionalImages?: string[] }> };
+    }).snapshot.products.find((p) => p.name === 'Basmati Rice')!;
+    assert.equal(riceProd.imageUrl, imgUrl1);
+    assert.equal(riceProd.imageSource, 'uploaded');
+    assert.deepEqual(riceProd.additionalImages, [imgUrl1]);
+
+    // Save a second product with NO uploaded image -> keeps empty placeholder for fallback icon
+    const saltCreateRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        name: 'Plain Rock Salt',
+        category: 'Grains & Staples',
+        unit: 'kg',
+        sellingPrice: 30,
+        availableStock: 10,
+        showInStorefront: true,
+      }),
+    });
+    assert.equal(saltCreateRes.status, 201);
+
+    // Add a second gallery photo on edit without overwriting the first primary image
+    const riceEditRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        id: riceProd.id,
+        name: 'Basmati Rice',
+        availableStock: 25,
+        additionalImages: [imgUrl1, imgUrl2],
+      }),
+    });
+    assert.equal(riceEditRes.status, 201);
+
+    // Simulate application reload via GET /api/workspace
+    const reloadRes = await fetch(`${baseUrl}/api/workspace`, {
+      headers: { Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+    });
+    assert.equal(reloadRes.status, 200);
+    const reloadJson = (await reloadRes.json()) as {
+      snapshot: { products: Array<{ id: string; name: string; imageUrl?: string; imageSource?: string; additionalImages?: string[] }> };
+    };
+    const reloadedRice = reloadJson.snapshot.products.find((p) => p.name === 'Basmati Rice')!;
+    const reloadedSalt = reloadJson.snapshot.products.find((p) => p.name === 'Plain Rock Salt')!;
+    assert.equal(reloadedRice.imageUrl, imgUrl1);
+    assert.equal(reloadedRice.imageSource, 'uploaded');
+    assert.deepEqual(reloadedRice.additionalImages, [imgUrl1, imgUrl2]);
+    assert.equal(reloadedSalt.imageUrl, '');
+    assert.equal(reloadedSalt.imageSource, 'placeholder');
+
+    // Public Storefront shows Basmati Rice uploaded photo + gallery and leaves Plain Rock Salt with placeholder
+    const storeRes = await fetch(`${baseUrl}/api/public/store/suresh-kirana-nagpur`);
+    assert.equal(storeRes.status, 200);
+    const storeJson = (await storeRes.json()) as {
+      products: Array<{ id: string; name: string; imageUrl?: string; imageSource?: string; additionalImages?: string[] }>;
+    };
+    const storeRice = storeJson.products.find((p) => p.name === 'Basmati Rice')!;
+    const storeSalt = storeJson.products.find((p) => p.name === 'Plain Rock Salt')!;
+    assert.equal(storeRice.imageUrl, imgUrl1);
+    assert.equal(storeRice.imageSource, 'uploaded');
+    assert.deepEqual(storeRice.additionalImages, [imgUrl1, imgUrl2]);
+    assert.equal(storeSalt.imageUrl, '');
+    assert.equal(storeSalt.imageSource, 'placeholder');
+
+    // Order placement snapshots the uploaded image URL on order items
+    const orderRes = await fetch(`${baseUrl}/api/public/store/suresh-kirana-nagpur/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: 'Asha Buyer',
+        customerPhone: '9855555555',
+        fulfillmentType: 'pickup',
+        paymentMethod: 'pay_at_store',
+        items: [{ productId: riceProd.id, quantity: 2 }],
+      }),
+    });
+    assert.equal(orderRes.status, 201);
+    const orderJson = (await orderRes.json()) as {
+      order: { items: Array<{ productName: string; imageUrl?: string }> };
+    };
+    assert.equal(orderJson.order.items[0]?.productName, 'Basmati Rice');
+    assert.equal(orderJson.order.items[0]?.imageUrl, imgUrl1);
+
+    // Clean up test uploaded files
+    await fetch(`${baseUrl}/api/storage/asset`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+      body: JSON.stringify({ url: imgUrl1 }),
+    });
+    await fetch(`${baseUrl}/api/storage/asset`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gallery', 'X-Business-Id': bizId },
+      body: JSON.stringify({ url: imgUrl2 }),
+    });
+  });
+});
+
 
 

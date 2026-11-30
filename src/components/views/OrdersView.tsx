@@ -27,6 +27,7 @@ import type {
 import type { TranslationPack } from '../../i18n/translations.ts';
 import { apiFetchJson } from '../../lib/api.ts';
 import { downloadOrderSlipPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
+import { resolveProductPrimaryImage } from '../../../shared/productImageCatalog.ts';
 
 interface OrdersViewProps {
   snapshot: BusinessWorkspaceSnapshot;
@@ -350,14 +351,24 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       </thead>
                       <tbody className="divide-y divide-amber-100">
                         {order.items.map((it) => {
-                          const hasImg = isSafeImgUrl(it.imageUrl) && !brokenImages[it.id];
+                          const matchedProd = !isSafeImgUrl(it.imageUrl)
+                            ? snapshot.products.find(
+                                (p) =>
+                                  (it.productId && p.id === it.productId) ||
+                                  p.name.toLowerCase() === it.productName.toLowerCase()
+                              )
+                            : undefined;
+                          const itemImgUrl = isSafeImgUrl(it.imageUrl)
+                            ? it.imageUrl
+                            : resolveProductPrimaryImage(matchedProd).url;
+                          const hasImg = isSafeImgUrl(itemImgUrl) && !brokenImages[it.id];
                           return (
                             <tr key={it.id}>
                               <td className="py-2 pr-3 font-medium text-[#291D14]">
                                 <div className="flex items-center gap-2">
                                   {hasImg ? (
                                     <img
-                                      src={it.imageUrl}
+                                      src={itemImgUrl}
                                       alt={it.productName}
                                       referrerPolicy="no-referrer"
                                       onError={() => setBrokenImages((prev) => ({ ...prev, [it.id]: true }))}

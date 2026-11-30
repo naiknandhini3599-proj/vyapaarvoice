@@ -43,12 +43,14 @@ import type {
   SystemDiagnostics,
 } from '../../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
+import { resolveProductPrimaryImage } from '../../../shared/productImageCatalog.ts';
 import { apiFetchJson } from '../../lib/api.ts';
 import {
   buildAppRoutePath,
-  getCanonicalAppOrigin,
-  isTemporaryPreviewOrigin,
+  getPublicStorefrontOrigin,
+  isPublicHttpsOrigin,
   setRuntimeAppUrl,
+  setRuntimePublicAppUrl,
 } from '../../lib/authHelpers.ts';
 import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
 import { getSwRegistrationStatus, type SwRegistrationStatus } from '../../lib/swRegistration.ts';
@@ -146,9 +148,14 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [aiPrompt, setAiPrompt] = useState('');
   const [qrUrl, setQrUrl] = useState('');
   const [copiedLink, setCopiedLink] = useState(false);
-  const [canonicalOrigin, setCanonicalOrigin] = useState<string>(
-    () => getCanonicalAppOrigin() || (typeof window !== 'undefined' ? window.location.origin : '')
-  );
+  const [publicUrlStatus, setPublicUrlStatus] = useState<{
+    publicAppUrl: string;
+    source: string;
+    isPublicHost: boolean;
+    externallyAccessible: boolean;
+    reason: string;
+  } | null>(null);
+  const [checkingPublicUrl, setCheckingPublicUrl] = useState(false);
 
   // Reminder states
   const [remTitle, setRemTitle] = useState('');
@@ -206,26 +213,68 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [profGstin, setProfGstin] = useState(snapshot.business.gstin || '');
 
   const storeSlug = snapshot.businessCard.publicSlug || snapshot.business.slug;
-  const publicStoreUrl = canonicalOrigin
-    ? `${canonicalOrigin}${buildAppRoutePath('store', storeSlug)}`
-    : typeof window !== 'undefined'
-      ? `${window.location.origin}/store/${encodeURIComponent(storeSlug)}`
+  const previewStorePath = buildAppRoutePath('store', storeSlug);
+
+  const verifiedPublicOrigin =
+    publicUrlStatus?.externallyAccessible && isPublicHttpsOrigin(publicUrlStatus.publicAppUrl)
+      ? publicUrlStatus.publicAppUrl
       : '';
+  const hasVerifiedPublicUrl = Boolean(verifiedPublicOrigin);
+  const publicStoreUrl = hasVerifiedPublicUrl ? `${verifiedPublicOrigin}${previewStorePath}` : '';
+
+  const refreshPublicUrlStatus = async (bypassCache = false) => {
+    setCheckingPublicUrl(true);
+    try {
+      const [cfgRes, statusRes] = await Promise.all([
+        fetch('/api/public-config', { cache: 'no-store' }),
+        fetch(`/api/public/url-status${bypassCache ? '?refresh=1' : ''}`, { cache: 'no-store' }),
+      ]);
+      if (cfgRes.ok) {
+        const cfg = (await cfgRes.json().catch(() => null)) as {
+          appUrl?: string;
+          publicAppUrl?: string;
+        } | null;
+        if (cfg?.appUrl) setRuntimeAppUrl(cfg.appUrl);
+        if (cfg?.publicAppUrl) setRuntimePublicAppUrl(cfg.publicAppUrl);
+      }
+      if (statusRes.ok) {
+        const st = (await statusRes.json().catch(() => null)) as {
+          publicAppUrl?: string;
+          source?: string;
+          isPublicHost?: boolean;
+          externallyAccessible?: boolean;
+          reason?: string;
+        } | null;
+        if (st) {
+          const cleanPublic = st.publicAppUrl && isPublicHttpsOrigin(st.publicAppUrl) ? st.publicAppUrl : '';
+          if (cleanPublic) setRuntimePublicAppUrl(cleanPublic);
+          const fallbackOrigin = getPublicStorefrontOrigin() || '';
+          setPublicUrlStatus({
+            publicAppUrl: cleanPublic || fallbackOrigin,
+            source: st.source || 'none',
+            isPublicHost: Boolean(st.isPublicHost && cleanPublic),
+            externallyAccessible: Boolean(st.externallyAccessible && cleanPublic),
+            reason:
+              st.reason ||
+              'Deploy the application to an external public HTTPS host (such as Google Cloud Run) and set PUBLIC_APP_URL.',
+          });
+        }
+      }
+    } catch {
+      setPublicUrlStatus({
+        publicAppUrl: '',
+        source: 'none',
+        isPublicHost: false,
+        externallyAccessible: false,
+        reason: 'Unable to verify external public HTTPS access for the storefront link right now.',
+      });
+    } finally {
+      setCheckingPublicUrl(false);
+    }
+  };
 
   useEffect(() => {
-    let active = true;
-    fetch('/api/public-config', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((cfg: { appUrl?: string } | null) => {
-        if (!active || !cfg?.appUrl) return;
-        setRuntimeAppUrl(cfg.appUrl);
-        const resolved = getCanonicalAppOrigin();
-        if (resolved) setCanonicalOrigin(resolved);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+    void refreshPublicUrlStatus(false);
   }, []);
 
   useEffect(() => {
@@ -292,11 +341,14 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   }, [snapshot.business]);
 
   useEffect(() => {
-    if (!publicStoreUrl) return;
+    if (!hasVerifiedPublicUrl || !publicStoreUrl || !isPublicHttpsOrigin(publicStoreUrl)) {
+      setQrUrl('');
+      return;
+    }
     QRCode.toDataURL(publicStoreUrl, { width: 512, margin: 2 })
       .then((url) => setQrUrl(url))
-      .catch(() => {});
-  }, [publicStoreUrl]);
+      .catch(() => setQrUrl(''));
+  }, [hasVerifiedPublicUrl, publicStoreUrl]);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -879,13 +931,12 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
       allowDelivery,
     };
 
-    const isTempQrOrigin = isTemporaryPreviewOrigin(publicStoreUrl);
-
-    const whatsappShareHref = publicStoreUrl
-      ? `https://wa.me/?text=${encodeURIComponent(
-          `${snapshot.business.name}${tagline ? ` — ${tagline}` : ''}\nOrder online directly from our Mini Store: ${publicStoreUrl}`
-        )}`
-      : '#';
+    const whatsappShareHref =
+      hasVerifiedPublicUrl && publicStoreUrl
+        ? `https://wa.me/?text=${encodeURIComponent(
+            `${snapshot.business.name}${tagline ? ` — ${tagline}` : ''}\nOrder online directly from our Mini Store: ${publicStoreUrl}`
+          )}`
+        : '#';
 
     const shopInitial = (snapshot.business.name || 'S').trim().charAt(0).toUpperCase();
 
@@ -1284,10 +1335,19 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     </div>
                   )}
                 </div>
-                {qrUrl && (
+                {qrUrl ? (
                   <div className="bg-[#FFFDF5] p-2 rounded-xl shrink-0 shadow-sm text-center">
                     <img src={qrUrl} alt="Business Card QR Code" className="w-24 h-24" />
                     <div className="text-[10px] font-semibold text-[#4A321F] mt-1">Scan to Order</div>
+                  </div>
+                ) : (
+                  <div className="bg-[#FFFDF5]/95 border border-amber-300/80 p-2 rounded-xl shrink-0 shadow-sm text-center w-28">
+                    <div className="w-16 h-16 mx-auto flex items-center justify-center rounded-lg bg-amber-100/80 text-amber-800">
+                      <Lock className="w-6 h-6" />
+                    </div>
+                    <div className="text-[10px] font-semibold text-[#6E4E37] mt-1 leading-tight">
+                      Public QR Locked
+                    </div>
                   </div>
                 )}
               </div>
@@ -1304,53 +1364,97 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     : 'Draft'}
                 </span>
               </div>
-              <div className="font-mono text-[11px] vv-surface-butter px-3 py-2 rounded-lg truncate text-[#4A2511]">
-                {publicStoreUrl}
-              </div>
-              {isTempQrOrigin && (
-                <div className="p-2.5 bg-amber-50 border border-amber-400 rounded-xl flex items-start gap-2 text-[11px] text-amber-950">
-                  <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
-                  <span>
-                    <strong>Temporary preview URL detected.</strong> Do not print this QR code on permanent shop
-                    stickers yet — deploy or set <code className="font-mono">PUBLIC_APP_URL</code> to a stable public domain first.
-                  </span>
+              {hasVerifiedPublicUrl ? (
+                <div className="space-y-1.5">
+                  <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 px-2.5 py-1 rounded-lg">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Public HTTPS Storefront URL Verified</span>
+                  </div>
+                  <div className="font-mono text-[11px] vv-surface-butter px-3 py-2 rounded-lg truncate text-[#4A2511]">
+                    {publicStoreUrl}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3 bg-amber-50 border border-amber-400 rounded-xl space-y-2 text-[11px] text-amber-950">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="font-bold">
+                        {checkingPublicUrl
+                          ? 'Checking external public storefront accessibility...'
+                          : 'Public storefront QR disabled — external public HTTPS URL not active.'}
+                      </div>
+                      <p className="leading-relaxed">
+                        {publicUrlStatus?.reason ||
+                          'Google AI Studio preview/shared URLs require login and cannot be opened by customers on another phone.'}{' '}
+                        Deploy to a public HTTPS host (such as Google Cloud Run with unauthenticated access) and configure{' '}
+                        <code className="font-mono font-semibold">PUBLIC_APP_URL</code> before sharing or printing QR stickers.
+                      </p>
+                      <div className="font-mono text-[10px] text-[#5C4328]">
+                        Preserved Store Route: {previewStorePath}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={checkingPublicUrl}
+                    onClick={() => void refreshPublicUrlStatus(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300 text-[#291D14] font-semibold rounded-lg hover:bg-amber-100/70 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${checkingPublicUrl ? 'animate-spin' : ''}`} />
+                    <span>Re-check Public URL</span>
+                  </button>
                 </div>
               )}
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
+                  disabled={!hasVerifiedPublicUrl}
                   onClick={async () => {
+                    if (!publicStoreUrl) return;
                     await navigator.clipboard.writeText(publicStoreUrl).catch(() => {});
                     setCopiedLink(true);
                     setTimeout(() => setCopiedLink(false), 2000);
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-amber-100 text-amber-950 font-semibold rounded-xl whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-amber-100 text-amber-950 font-semibold rounded-xl whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedLink ? 'Copied' : 'Copy Store Link'}</span>
+                  <span>{copiedLink ? 'Copied' : 'Copy Public Link'}</span>
                 </button>
                 <button
                   type="button"
+                  disabled={!hasVerifiedPublicUrl}
                   onClick={() => void handleShareCard()}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   <Share2 className="w-3.5 h-3.5 text-orange-600" />
                   <span>Share</span>
                 </button>
-                <a
-                  href={whatsappShareHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
-                >
-                  <Send className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>WhatsApp</span>
-                </a>
+                {hasVerifiedPublicUrl ? (
+                  <a
+                    href={whatsappShareHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>WhatsApp</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl whitespace-nowrap shrink-0 opacity-45 cursor-not-allowed"
+                  >
+                    <Send className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>WhatsApp</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={!qrUrl}
                   onClick={handleDownloadQrPng}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   <QrCode className="w-3.5 h-3.5 text-orange-600" />
                   <span>Download QR PNG</span>
@@ -1464,30 +1568,49 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               </button>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-amber-200/60 text-xs">
-            <span className="font-mono text-[11px] vv-surface-butter px-3 py-1.5 rounded-lg truncate max-w-full text-[#4A2511]">
-              {publicStoreUrl}
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                await navigator.clipboard.writeText(publicStoreUrl).catch(() => {});
-                setCopiedLink(true);
-                setTimeout(() => setCopiedLink(false), 2000);
-              }}
-              className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-100 text-amber-950 font-semibold rounded-lg whitespace-nowrap shrink-0"
-            >
-              {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copiedLink ? 'Copied' : 'Copy URL'}</span>
-            </button>
-          </div>
-          {isTemporaryPreviewOrigin(publicStoreUrl) && (
-            <div className="p-2.5 bg-amber-50 border border-amber-400 rounded-xl flex items-start gap-2 text-[11px] text-amber-950">
-              <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
-              <span>
-                <strong>Preview origin warning:</strong> This link uses a temporary preview or localhost host.
-                Publish to a stable domain or configure <code className="font-mono">PUBLIC_APP_URL</code> before printing permanent signage.
+          {hasVerifiedPublicUrl ? (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-amber-200/60 text-xs">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 px-2 py-1 rounded-lg">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Public URL Verified</span>
               </span>
+              <span className="font-mono text-[11px] vv-surface-butter px-3 py-1.5 rounded-lg truncate max-w-full text-[#4A2511]">
+                {publicStoreUrl}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(publicStoreUrl).catch(() => {});
+                  setCopiedLink(true);
+                  setTimeout(() => setCopiedLink(false), 2000);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-100 text-amber-950 font-semibold rounded-lg whitespace-nowrap shrink-0"
+              >
+                {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedLink ? 'Copied' : 'Copy Public URL'}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="p-3 bg-amber-50 border border-amber-400 rounded-xl flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-950">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
+                <span>
+                  <strong>No external public HTTPS URL active.</strong>{' '}
+                  {publicUrlStatus?.reason ||
+                    'This environment uses a private/login-gated preview host.'}{' '}
+                  Store route <code className="font-mono">{previewStorePath}</code> is preserved once deployed with{' '}
+                  <code className="font-mono">PUBLIC_APP_URL</code>.
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={checkingPublicUrl}
+                onClick={() => void refreshPublicUrlStatus(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300 text-[#291D14] font-semibold rounded-lg hover:bg-amber-100/70 shrink-0"
+              >
+                <RefreshCw className={`w-3 h-3 ${checkingPublicUrl ? 'animate-spin' : ''}`} />
+                <span>Re-check URL</span>
+              </button>
             </div>
           )}
         </div>
@@ -1505,15 +1628,17 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
             <p className="text-sm text-stone-500 py-6">{t.empty.noProducts}</p>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {activeItems.map((p) => (
+              {activeItems.map((p) => {
+                const resolvedImg = resolveProductPrimaryImage(p);
+                return (
                 <div
                   key={p.id}
                   className="p-4 bg-[#FFFDF5] border border-amber-300/75 rounded-xl flex justify-between items-center gap-3"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    {p.imageUrl ? (
+                    {resolvedImg.url ? (
                       <img
-                        src={p.imageUrl}
+                        src={resolvedImg.url}
                         alt={p.name}
                         referrerPolicy="no-referrer"
                         className="w-11 h-11 rounded-lg object-cover border border-amber-200 shrink-0"
@@ -1546,7 +1671,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

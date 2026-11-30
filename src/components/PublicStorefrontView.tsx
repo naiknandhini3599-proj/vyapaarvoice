@@ -34,8 +34,18 @@ import type {
   StorefrontOrderRecord,
   StorefrontOrderStatus,
 } from '../../shared/types.ts';
-import { buildAppRoutePath, getCanonicalAppOrigin, setRuntimeAppUrl } from '../lib/authHelpers.ts';
+import {
+  buildAppRoutePath,
+  getPublicStorefrontOrigin,
+  isPublicHttpsOrigin,
+  setRuntimeAppUrl,
+  setRuntimePublicAppUrl,
+} from '../lib/authHelpers.ts';
 import { downloadOrderSlipPdf } from '../utils/pdfPrint.ts';
+import {
+  buildProductImageGallery,
+  resolveProductPrimaryImage,
+} from '../../shared/productImageCatalog.ts';
 
 interface PublicStorefrontViewProps {
   slug: string;
@@ -237,15 +247,29 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
       setUnavailableInfo(null);
 
       try {
-        // Hydrate canonical app URL first for accurate QR code
+        let verifiedOrigin = '';
         try {
-          const cfgRes = await fetch('/api/public-config');
+          const [cfgRes, urlStatusRes] = await Promise.all([
+            fetch('/api/public-config', { cache: 'no-store' }),
+            fetch('/api/public/url-status', { cache: 'no-store' }),
+          ]);
           if (cfgRes.ok) {
-            const cfg = (await cfgRes.json()) as { appUrl?: string };
+            const cfg = (await cfgRes.json()) as { appUrl?: string; publicAppUrl?: string };
             if (cfg.appUrl) setRuntimeAppUrl(cfg.appUrl);
+            if (cfg.publicAppUrl) setRuntimePublicAppUrl(cfg.publicAppUrl);
+          }
+          if (urlStatusRes.ok) {
+            const st = (await urlStatusRes.json()) as {
+              publicAppUrl?: string;
+              externallyAccessible?: boolean;
+            };
+            if (st.externallyAccessible && st.publicAppUrl && isPublicHttpsOrigin(st.publicAppUrl)) {
+              setRuntimePublicAppUrl(st.publicAppUrl);
+              verifiedOrigin = st.publicAppUrl;
+            }
           }
         } catch {
-          // Non-fatal fallback to browser origin
+          // Non-fatal fallback
         }
 
         const res = await fetch(`/api/public/store/${encodeURIComponent(slug)}`, {
@@ -297,10 +321,16 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
           });
         }
 
-        const canonicalUrl = `${getCanonicalAppOrigin()}${buildAppRoutePath('store', payload.business.slug || slug)}`;
-        setStoreUrl(canonicalUrl);
-        const qr = await QRCode.toDataURL(canonicalUrl, { width: 220, margin: 1 });
-        setQrDataUrl(qr);
+        const resolvedPublicOrigin = verifiedOrigin || getPublicStorefrontOrigin() || '';
+        if (verifiedOrigin && isPublicHttpsOrigin(resolvedPublicOrigin)) {
+          const canonicalUrl = `${resolvedPublicOrigin}${buildAppRoutePath('store', payload.business.slug || slug)}`;
+          setStoreUrl(canonicalUrl);
+          const qr = await QRCode.toDataURL(canonicalUrl, { width: 220, margin: 1 });
+          setQrDataUrl(qr);
+        } else {
+          setStoreUrl('');
+          setQrDataUrl('');
+        }
       } catch (err) {
         setData(null);
         setErrorState({
@@ -558,7 +588,11 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
   };
 
   const buildOrderTrackingShareUrl = (ord: StorefrontOrderRecord): string => {
-    const base = `${getCanonicalAppOrigin()}${buildAppRoutePath('store', slug)}`;
+    const origin =
+      storeUrl
+        ? new URL(storeUrl).origin
+        : getPublicStorefrontOrigin() || (typeof window !== 'undefined' ? window.location.origin : '');
+    const base = `${origin}${buildAppRoutePath('store', slug)}`;
     if (ord.trackingToken) {
       return `${base}?track=${encodeURIComponent(ord.orderCode)}&token=${encodeURIComponent(ord.trackingToken)}`;
     }
@@ -702,11 +736,15 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
       ? ['pending', 'accepted', 'preparing', 'ready', 'out_for_delivery', 'completed']
       : ['pending', 'accepted', 'preparing', 'ready', 'completed'];
 
-  const detailGallery = detailProduct
-    ? [detailProduct.imageUrl, ...(detailProduct.additionalImages || [])].filter((u): u is string =>
-        isSafeImageUrl(u)
-      )
-    : [];
+  const detailGallery = detailProduct ? buildProductImageGallery(detailProduct) : [];
+  const resolveOrderItemImage = (item: { productId?: string | null; productName: string; imageUrl?: string }) => {
+    if (isSafeImageUrl(item.imageUrl)) return item.imageUrl!.trim();
+    const matched = data.products.find(
+      (p) => (item.productId && p.id === item.productId) || p.name.toLowerCase() === item.productName.toLowerCase()
+    );
+    const resolved = resolveProductPrimaryImage(matched);
+    return isSafeImageUrl(resolved.url) ? resolved.url : '';
+  };
 
   return (
     <div className="min-h-screen vv-page-canvas text-[#291D14] overflow-x-hidden pb-28">
@@ -845,13 +883,46 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                 </button>
               </div>
             </div>
-            <p className="text-xs text-[#4A321F]">
-              Subtotal ₹{(placedOrder.subtotalAmount ?? placedOrder.totalAmount).toLocaleString('en-IN')}
-              {placedOrder.deliveryFee ? ` + Delivery ₹${placedOrder.deliveryFee.toLocaleString('en-IN')}` : ''} ={' '}
-              <strong className="font-mono tabular-nums">₹{placedOrder.totalAmount.toLocaleString('en-IN')}</strong> ·{' '}
-              {placedOrder.paymentMethod.replace(/_/g, ' ')}. Keep order code{' '}
-              <strong className="font-mono">{placedOrder.orderCode}</strong> to track updates.
-            </p>
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-2">
+                {placedOrder.items.map((it) => {
+                  const thumbUrl = resolveOrderItemImage(it);
+                  const showThumb = thumbUrl && !brokenImages[`ord_item_${it.id}`];
+                  return (
+                    <div
+                      key={it.id}
+                      className="inline-flex items-center gap-2 px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-200/80 rounded-xl text-xs"
+                    >
+                      {showThumb ? (
+                        <img
+                          src={thumbUrl}
+                          alt={it.productName}
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            setBrokenImages((prev) => ({ ...prev, [`ord_item_${it.id}`]: true }))
+                          }
+                          className="w-7 h-7 rounded-md object-cover border border-amber-200 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-7 h-7 rounded-md bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                          <Package className="w-3.5 h-3.5 text-amber-700/60" />
+                        </div>
+                      )}
+                      <span className="font-medium text-[#291D14]">
+                        {it.productName} × {it.quantity} {it.unit}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="text-xs text-[#4A321F]">
+                Subtotal ₹{(placedOrder.subtotalAmount ?? placedOrder.totalAmount).toLocaleString('en-IN')}
+                {placedOrder.deliveryFee ? ` + Delivery ₹${placedOrder.deliveryFee.toLocaleString('en-IN')}` : ''} ={' '}
+                <strong className="font-mono tabular-nums">₹{placedOrder.totalAmount.toLocaleString('en-IN')}</strong> ·{' '}
+                {placedOrder.paymentMethod.replace(/_/g, ' ')}. Keep order code{' '}
+                <strong className="font-mono">{placedOrder.orderCode}</strong> to track updates.
+              </p>
+            </div>
           </div>
         )}
 
@@ -942,8 +1013,40 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                   </div>
                 )}
 
-                <div className="text-[#5C4328]">
-                  {trackedOrder.items.map((it) => `${it.productName} × ${it.quantity} ${it.unit}`).join(', ')}
+                <div className="space-y-1.5">
+                  {trackedOrder.items.map((it, idx) => {
+                    const thumbUrl = resolveOrderItemImage(it);
+                    const key = `trk_${it.id || idx}`;
+                    const showThumb = thumbUrl && !brokenImages[key];
+                    return (
+                      <div
+                        key={it.id || `${it.productName}-${idx}`}
+                        className="flex items-center justify-between gap-2 text-[#5C4328] py-1"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {showThumb ? (
+                            <img
+                              src={thumbUrl}
+                              alt={it.productName}
+                              referrerPolicy="no-referrer"
+                              onError={() => setBrokenImages((prev) => ({ ...prev, [key]: true }))}
+                              className="w-8 h-8 rounded-lg object-cover border border-amber-200 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-8 h-8 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                              <Package className="w-3.5 h-3.5 text-amber-700/60" />
+                            </div>
+                          )}
+                          <span className="truncate font-medium text-[#291D14]">
+                            {it.productName} × {it.quantity} {it.unit}
+                          </span>
+                        </div>
+                        <span className="font-mono font-semibold text-[#291D14] tabular-nums shrink-0">
+                          ₹{it.lineTotal.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-200/60">
                   <div className="font-mono font-bold text-[#C2410C] tabular-nums">
@@ -1087,22 +1190,27 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
           </div>
 
           <div className="md:col-span-4 flex flex-col items-center justify-center bg-[#FFFDF5] border border-amber-300/80 rounded-2xl p-4 text-[#291D14] shadow-sm">
-            {qrDataUrl ? (
-              <img src={qrDataUrl} alt="Storefront QR Code" className="w-36 h-36" />
+            {qrDataUrl && storeUrl ? (
+              <>
+                <img src={qrDataUrl} alt="Storefront QR Code" className="w-36 h-36" />
+                <div className="text-[11px] font-semibold text-[#6E4E37] mt-2 text-center">
+                  Scan to share this Mini Store
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void navigator.clipboard.writeText(storeUrl)}
+                  className="mt-1 text-[11px] font-semibold text-[#C2410C] hover:underline"
+                >
+                  Copy Store Link
+                </button>
+              </>
             ) : (
-              <QrCode className="w-24 h-24 text-[#291D14]" />
-            )}
-            <div className="text-[11px] font-semibold text-[#6E4E37] mt-2 text-center">
-              Scan to share this Mini Store
-            </div>
-            {storeUrl && (
-              <button
-                type="button"
-                onClick={() => void navigator.clipboard.writeText(storeUrl)}
-                className="mt-1 text-[11px] font-semibold text-[#C2410C] hover:underline"
-              >
-                Copy Store Link
-              </button>
+              <>
+                <QrCode className="w-16 h-16 text-amber-700/70" />
+                <div className="text-[11px] font-semibold text-[#6E4E37] mt-2 text-center">
+                  Public QR available once deployed to a verified HTTPS domain
+                </div>
+              </>
             )}
           </div>
           </div>
@@ -1197,7 +1305,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                 const isOutOfStock = !prod.inStock || prod.availableStock <= 0;
                 const isOrderingPaused = prod.availableForOrdering === false;
                 const canOrder = !isOutOfStock && !isOrderingPaused;
-                const hasImg = isSafeImageUrl(prod.imageUrl) && !brokenImages[prod.id];
+                const resolvedImg = resolveProductPrimaryImage(prod);
+                const hasImg = isSafeImageUrl(resolvedImg.url) && !brokenImages[prod.id];
                 const discountPct =
                   prod.originalPrice && prod.originalPrice > prod.sellingPrice
                     ? Math.round(((prod.originalPrice - prod.sellingPrice) / prod.originalPrice) * 100)
@@ -1223,13 +1332,13 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                           {hasImg ? (
                             <>
                               <img
-                                src={prod.imageUrl}
+                                src={resolvedImg.url}
                                 alt={prod.name}
                                 referrerPolicy="no-referrer"
                                 onError={() => setBrokenImages((prev) => ({ ...prev, [prod.id]: true }))}
                                 className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
                               />
-                              {(prod.imageSource === 'library' || prod.imageSource === 'ai_illustration') && (
+                              {(resolvedImg.source === 'library' || resolvedImg.source === 'ai_illustration') && (
                                 <span className="absolute bottom-2 left-2 px-2 py-0.5 text-[10px] font-medium bg-[#FFFDF5]/90 border border-amber-300/80 text-[#6E4E37] rounded-md">
                                   Illustrative preview
                                 </span>
@@ -1399,8 +1508,12 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                       className="w-full h-full object-cover"
                     />
                     {detailImageIdx === 0 &&
-                      (detailProduct.imageSource === 'library' ||
-                        detailProduct.imageSource === 'ai_illustration') && (
+                      (() => {
+                        const resolvedDetail = resolveProductPrimaryImage(detailProduct);
+                        return (
+                          resolvedDetail.source === 'library' || resolvedDetail.source === 'ai_illustration'
+                        );
+                      })() && (
                         <span className="absolute bottom-2.5 left-2.5 px-2.5 py-1 text-[10px] font-medium bg-[#FFFDF5]/95 border border-amber-300 text-[#6E4E37] rounded-lg">
                           Illustrative preview
                         </span>
@@ -1512,15 +1625,36 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
             ) : (
               <>
                 <div className="space-y-2 max-h-48 overflow-y-auto">
-                  {cartLines.map((l) => (
+                  {cartLines.map((l) => {
+                    const resolvedCartImg = resolveProductPrimaryImage(l.product);
+                    const showCartThumb =
+                      isSafeImageUrl(resolvedCartImg.url) && !brokenImages[`cart_${l.product.id}`];
+                    return (
                     <div
                       key={l.product.id}
                       className="flex items-center justify-between gap-2 p-2.5 bg-[#FFFDF5] border border-amber-200/80 rounded-xl text-xs"
                     >
-                      <div className="min-w-0">
-                        <div className="font-semibold text-[#291D14] truncate">{l.product.name}</div>
-                        <div className="text-[#6E4E37] tabular-nums">
-                          {l.quantity} {l.product.unit} × ₹{l.product.sellingPrice}
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {showCartThumb ? (
+                          <img
+                            src={resolvedCartImg.url}
+                            alt={l.product.name}
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setBrokenImages((prev) => ({ ...prev, [`cart_${l.product.id}`]: true }))
+                            }
+                            className="w-10 h-10 rounded-lg object-cover border border-amber-200 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                            <Package className="w-4 h-4 text-amber-700/60" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[#291D14] truncate">{l.product.name}</div>
+                          <div className="text-[#6E4E37] tabular-nums">
+                            {l.quantity} {l.product.unit} × ₹{l.product.sellingPrice}
+                          </div>
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
@@ -1558,7 +1692,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 <form onSubmit={handlePlaceOrder} className="space-y-3 text-xs">

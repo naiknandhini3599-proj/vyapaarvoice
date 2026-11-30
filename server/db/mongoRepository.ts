@@ -40,6 +40,7 @@ import {
   roundQty,
 } from '../../shared/finance.ts';
 import { buildSnapshotFromRaw, type CreateSaleInput } from '../demoStore.ts';
+import { resolveProductPrimaryImage } from '../../shared/productImageCatalog.ts';
 import {
   getMongoDb,
   MONGO_COLLECTIONS,
@@ -756,37 +757,41 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
 
     const customerNameMap = new Map(customers.map((c) => [c.id, c.name]));
 
-    const products: ProductRecord[] = productRows.map((p) => ({
-      id: String(p.id),
-      businessId: String(p.businessId),
-      name: String(p.name),
-      brand: typeof p.brand === 'string' ? p.brand : '',
-      sku: typeof p.sku === 'string' ? p.sku : '',
-      barcode: typeof p.barcode === 'string' ? p.barcode : '',
-      aliases: Array.isArray(p.aliases) ? p.aliases.map(String) : [],
-      category: String(p.category || 'General Groceries'),
-      unit: String(p.unit || 'pcs'),
-      purchasePrice: num(p.purchasePrice),
-      sellingPrice: num(p.sellingPrice),
-      originalPrice: p.originalPrice !== undefined && p.originalPrice !== null ? num(p.originalPrice) : undefined,
-      openingStock: num(p.openingStock),
-      availableStock: num(p.availableStock),
-      minStockLevel: num(p.minStockLevel),
-      isActive: p.isActive !== false,
-      description: typeof p.description === 'string' ? p.description : '',
-      imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
-      imageSource: (typeof p.imageSource === 'string'
-        ? p.imageSource
-        : p.imageUrl
-          ? 'uploaded'
-          : 'placeholder') as ProductRecord['imageSource'],
-      additionalImages: Array.isArray(p.additionalImages)
+    const products: ProductRecord[] = productRows.map((p) => {
+      const rawAdditional = Array.isArray(p.additionalImages)
         ? p.additionalImages.filter((x): x is string => typeof x === 'string')
-        : [],
-      showInStorefront: p.showInStorefront !== false,
-      availableForOrdering: p.availableForOrdering !== false,
-      updatedAt: String(p.updatedAt),
-    }));
+        : [];
+      const resolvedImg = resolveProductPrimaryImage({
+        imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
+        imageSource: (typeof p.imageSource === 'string' ? p.imageSource : undefined) as ProductRecord['imageSource'],
+        additionalImages: rawAdditional,
+      });
+      return {
+        id: String(p.id),
+        businessId: String(p.businessId),
+        name: String(p.name),
+        brand: typeof p.brand === 'string' ? p.brand : '',
+        sku: typeof p.sku === 'string' ? p.sku : '',
+        barcode: typeof p.barcode === 'string' ? p.barcode : '',
+        aliases: Array.isArray(p.aliases) ? p.aliases.map(String) : [],
+        category: String(p.category || 'General Groceries'),
+        unit: String(p.unit || 'pcs'),
+        purchasePrice: num(p.purchasePrice),
+        sellingPrice: num(p.sellingPrice),
+        originalPrice: p.originalPrice !== undefined && p.originalPrice !== null ? num(p.originalPrice) : undefined,
+        openingStock: num(p.openingStock),
+        availableStock: num(p.availableStock),
+        minStockLevel: num(p.minStockLevel),
+        isActive: p.isActive !== false,
+        description: typeof p.description === 'string' ? p.description : '',
+        imageUrl: resolvedImg.url,
+        imageSource: resolvedImg.source,
+        additionalImages: rawAdditional,
+        showInStorefront: p.showInStorefront !== false,
+        availableForOrdering: p.availableForOrdering !== false,
+        updatedAt: String(p.updatedAt),
+      };
+    });
 
     const productNameMap = new Map(products.map((p) => [p.id, p.name]));
 
@@ -2172,10 +2177,35 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           if (input.originalPrice !== undefined) updates.originalPrice = roundCurrency(input.originalPrice);
           if (input.minStockLevel !== undefined) updates.minStockLevel = roundQty(input.minStockLevel);
           if (input.description !== undefined) updates.description = input.description.trim();
-          if (input.imageUrl !== undefined) updates.imageUrl = input.imageUrl.trim();
-          if (input.imageSource !== undefined) updates.imageSource = input.imageSource;
+          const nextAdditionalImages = Array.isArray(input.additionalImages)
+            ? input.additionalImages.filter(Boolean).slice(0, 5)
+            : Array.isArray(existing.additionalImages)
+              ? existing.additionalImages.filter((x): x is string => typeof x === 'string')
+              : [];
           if (Array.isArray(input.additionalImages)) {
-            updates.additionalImages = input.additionalImages.filter(Boolean).slice(0, 5);
+            updates.additionalImages = nextAdditionalImages;
+          }
+          if (
+            input.imageUrl !== undefined ||
+            input.imageSource !== undefined ||
+            Array.isArray(input.additionalImages)
+          ) {
+            const candidateUrl =
+              input.imageUrl !== undefined
+                ? input.imageUrl.trim()
+                : typeof existing.imageUrl === 'string'
+                  ? existing.imageUrl
+                  : '';
+            const candidateSource = (input.imageSource ?? existing.imageSource) as ProductRecord['imageSource'];
+            const resolvedImg = resolveProductPrimaryImage({
+              imageUrl: candidateUrl,
+              imageSource: candidateSource,
+              additionalImages: nextAdditionalImages,
+            });
+            if (input.imageUrl !== undefined || resolvedImg.url) {
+              updates.imageUrl = resolvedImg.url;
+              updates.imageSource = resolvedImg.source;
+            }
           }
           if (typeof input.showInStorefront === 'boolean') updates.showInStorefront = input.showInStorefront;
           if (typeof input.availableForOrdering === 'boolean') {
@@ -2210,6 +2240,14 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           }
         } else {
           const stock = Math.max(0, roundQty(input.availableStock));
+          const cleanAdditional = Array.isArray(input.additionalImages)
+            ? input.additionalImages.filter(Boolean).slice(0, 5)
+            : [];
+          const resolvedImg = resolveProductPrimaryImage({
+            imageUrl: input.imageUrl?.trim() || '',
+            imageSource: input.imageSource,
+            additionalImages: cleanAdditional,
+          });
           const prodId = newId();
           const now = nowIso();
           await col(db, MONGO_COLLECTIONS.products).insertOne(
@@ -2231,11 +2269,9 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               minStockLevel: roundQty(input.minStockLevel ?? 5),
               isActive: input.isActive !== false,
               description: input.description?.trim() || '',
-              imageUrl: input.imageUrl?.trim() || '',
-              imageSource: input.imageSource || (input.imageUrl?.trim() ? 'uploaded' : 'placeholder'),
-              additionalImages: Array.isArray(input.additionalImages)
-                ? input.additionalImages.filter(Boolean).slice(0, 5)
-                : [],
+              imageUrl: resolvedImg.url,
+              imageSource: resolvedImg.source,
+              additionalImages: cleanAdditional,
               showInStorefront: input.showInStorefront !== false,
               availableForOrdering: input.availableForOrdering !== false,
               createdAt: now,
@@ -2848,20 +2884,24 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           .filter((p) => p.showInStorefront !== false)
           .map((p) => {
             const stock = num(p.availableStock);
+            const rawAdditional = Array.isArray(p.additionalImages)
+              ? p.additionalImages.filter((x): x is string => typeof x === 'string')
+              : [];
+            const resolvedImg = resolveProductPrimaryImage({
+              imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
+              imageSource: (typeof p.imageSource === 'string'
+                ? p.imageSource
+                : undefined) as ProductRecord['imageSource'],
+              additionalImages: rawAdditional,
+            });
             return {
               id: String(p.id),
               name: String(p.name),
               brand: typeof p.brand === 'string' ? p.brand : '',
               description: typeof p.description === 'string' ? p.description : '',
-              imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
-              imageSource: (typeof p.imageSource === 'string'
-                ? p.imageSource
-                : p.imageUrl
-                  ? 'uploaded'
-                  : 'placeholder') as ProductRecord['imageSource'],
-              additionalImages: Array.isArray(p.additionalImages)
-                ? p.additionalImages.filter((x): x is string => typeof x === 'string')
-                : [],
+              imageUrl: resolvedImg.url,
+              imageSource: resolvedImg.source,
+              additionalImages: rawAdditional,
               category: String(p.category || 'General Groceries'),
               unit: String(p.unit || 'pcs'),
               sellingPrice: num(p.sellingPrice),
@@ -3467,19 +3507,30 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         };
         await col(db, MONGO_COLLECTIONS.storefront_orders).insertOne(orderDoc, sessionOpts(session));
 
-        const itemDocs = prepared.map((p) => ({
-          id: newId(),
-          orderId,
-          businessId: bizId,
-          productId: String(p.product.id),
-          productName: String(p.product.name),
-          imageUrl: typeof p.product.imageUrl === 'string' ? p.product.imageUrl : '',
-          quantity: p.quantity,
-          unit: String(p.product.unit || 'pcs'),
-          unitPrice: p.unitPrice,
-          lineTotal: p.lineTotal,
-          createdAt: now,
-        }));
+        const itemDocs = prepared.map((p) => {
+          const resolvedImg = resolveProductPrimaryImage({
+            imageUrl: typeof p.product.imageUrl === 'string' ? p.product.imageUrl : '',
+            imageSource: (typeof p.product.imageSource === 'string'
+              ? p.product.imageSource
+              : undefined) as ProductRecord['imageSource'],
+            additionalImages: Array.isArray(p.product.additionalImages)
+              ? p.product.additionalImages.filter((x): x is string => typeof x === 'string')
+              : [],
+          });
+          return {
+            id: newId(),
+            orderId,
+            businessId: bizId,
+            productId: String(p.product.id),
+            productName: String(p.product.name),
+            imageUrl: resolvedImg.url,
+            quantity: p.quantity,
+            unit: String(p.product.unit || 'pcs'),
+            unitPrice: p.unitPrice,
+            lineTotal: p.lineTotal,
+            createdAt: now,
+          };
+        });
         await col(db, MONGO_COLLECTIONS.storefront_order_items).insertMany(itemDocs, sessionOpts(session));
 
         for (const p of prepared) {

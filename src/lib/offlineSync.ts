@@ -1,4 +1,5 @@
-import type { BusinessWorkspaceSnapshot } from '../../shared/types.ts';
+import type { BusinessWorkspaceSnapshot, ProductImageSource } from '../../shared/types.ts';
+import { resolveProductPrimaryImage } from '../../shared/productImageCatalog.ts';
 import { apiFetchJson, ApiRequestError } from './api.ts';
 import {
   addOutboxItem,
@@ -184,6 +185,20 @@ export function applyOptimisticOfflineMutation(
   } else if (url === '/api/products' && method === 'POST' && body) {
     const id = typeof body.id === 'string' ? body.id : generateClientId('offline_prod');
     const existingIdx = next.products.findIndex((p) => p.id === id);
+    const additionalImages = Array.isArray(body.additionalImages)
+      ? body.additionalImages.filter((x): x is string => typeof x === 'string')
+      : existingIdx >= 0
+        ? next.products[existingIdx].additionalImages || []
+        : [];
+    const resolvedImg = resolveProductPrimaryImage({
+      imageUrl: typeof body.imageUrl === 'string' ? body.imageUrl : existingIdx >= 0 ? next.products[existingIdx].imageUrl : undefined,
+      imageSource: (typeof body.imageSource === 'string'
+        ? body.imageSource
+        : existingIdx >= 0
+          ? next.products[existingIdx].imageSource
+          : undefined) as ProductImageSource | undefined,
+      additionalImages,
+    });
     const updated = {
       id,
       businessId: snapshot.business.id,
@@ -201,7 +216,9 @@ export function applyOptimisticOfflineMutation(
       minStockLevel: Number(body.minStockLevel || 5),
       isActive: true,
       description: typeof body.description === 'string' ? body.description : undefined,
-      imageUrl: typeof body.imageUrl === 'string' ? body.imageUrl : undefined,
+      imageUrl: resolvedImg.url || undefined,
+      imageSource: resolvedImg.source,
+      additionalImages,
       showInStorefront: typeof body.showInStorefront === 'boolean' ? body.showInStorefront : true,
       updatedAt: nowIso,
     };

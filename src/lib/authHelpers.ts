@@ -1,18 +1,56 @@
 export const GOOGLE_SIGN_IN_ENABLED = false;
 
 let runtimeAppUrl = '';
+let runtimePublicAppUrl = '';
+
+function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
 
 export function isTemporaryPreviewOrigin(rawUrl?: string | null): boolean {
   if (!rawUrl || !rawUrl.trim()) return true;
   try {
     const parsed = new URL(rawUrl.trim());
     const host = parsed.hostname.toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1') return true;
+    if (isPrivateOrLocalHostname(host)) return true;
     if (/(^|\.)aistudio\.google\.com$/i.test(host)) return true;
-    if (/^ais-dev-/i.test(host)) return true;
+    if (/^ais-(?:dev|pre)-/i.test(host)) return true;
     return false;
   } catch {
     return true;
+  }
+}
+
+export function isPublicHttpsOrigin(rawUrl?: string | null): boolean {
+  if (!rawUrl || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    return !isTemporaryPreviewOrigin(parsed.origin);
+  } catch {
+    return false;
   }
 }
 
@@ -129,6 +167,41 @@ export function setRuntimeAppUrl(url?: string | null): void {
   if (clean) {
     runtimeAppUrl = clean;
   }
+}
+
+export function setRuntimePublicAppUrl(url?: string | null): void {
+  const clean = sanitizeOriginUrl(url);
+  runtimePublicAppUrl = clean && isPublicHttpsOrigin(clean) ? clean : '';
+}
+
+export function getPublicStorefrontOrigin(windowOriginOverride?: string): string | undefined {
+  const metaEnv = (
+    import.meta as unknown as {
+      env?: { VITE_PUBLIC_APP_URL?: string; VITE_APP_URL?: string };
+    }
+  ).env;
+
+  const envPublic = sanitizeOriginUrl(metaEnv?.VITE_PUBLIC_APP_URL);
+  if (envPublic && isPublicHttpsOrigin(envPublic)) return envPublic;
+
+  if (runtimePublicAppUrl && isPublicHttpsOrigin(runtimePublicAppUrl)) {
+    return runtimePublicAppUrl;
+  }
+
+  const envApp = sanitizeOriginUrl(metaEnv?.VITE_APP_URL);
+  if (envApp && isPublicHttpsOrigin(envApp)) return envApp;
+
+  const rawBrowserOrigin =
+    windowOriginOverride !== undefined
+      ? windowOriginOverride
+      : typeof window !== 'undefined'
+        ? window.location.origin
+        : '';
+  const browserOrigin = sanitizeOriginUrl(rawBrowserOrigin);
+  if (browserOrigin && isPublicHttpsOrigin(browserOrigin)) {
+    return browserOrigin;
+  }
+  return undefined;
 }
 
 export function isEmbeddedFrame(): boolean {

@@ -1,3 +1,5 @@
+import type { ProductImageSource } from './types.ts';
+
 export interface ProductImageLibraryItem {
   id: string;
   label: string;
@@ -121,6 +123,105 @@ export const PRODUCT_IMAGE_LIBRARY: ProductImageLibraryItem[] = [
   },
 ];
 
+export function isSafeProductImageUrl(url?: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) return true;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isLibraryOrIllustrationUrl(url: string): boolean {
+  return url.trim().startsWith('/product-library/');
+}
+
+/**
+ * Resolves a product's primary image using strict priority:
+ * 1. Owner-uploaded image (primary uploaded image or first uploaded gallery photo)
+ * 2. Previously saved and approved product image (library / AI illustration)
+ * 3. Empty string with 'placeholder' source so default category/library icon renders only when no image exists
+ */
+export function resolveProductPrimaryImage(product?: {
+  imageUrl?: string;
+  imageSource?: ProductImageSource;
+  additionalImages?: string[];
+} | null): { url: string; source: ProductImageSource } {
+  if (!product) return { url: '', source: 'placeholder' };
+
+  const primary = isSafeProductImageUrl(product.imageUrl) ? product.imageUrl.trim() : '';
+  const gallery = (Array.isArray(product.additionalImages) ? product.additionalImages : [])
+    .map((u) => (typeof u === 'string' ? u.trim() : ''))
+    .filter((u): u is string => isSafeProductImageUrl(u));
+
+  const primaryIsUploaded =
+    Boolean(primary) &&
+    (product.imageSource === 'uploaded' ||
+      (!isLibraryOrIllustrationUrl(primary) &&
+        product.imageSource !== 'library' &&
+        product.imageSource !== 'ai_illustration' &&
+        product.imageSource !== 'placeholder'));
+
+  if (primaryIsUploaded) {
+    return { url: primary, source: 'uploaded' };
+  }
+
+  const uploadedFromGallery = gallery.find((u) => !isLibraryOrIllustrationUrl(u));
+  if (uploadedFromGallery) {
+    return { url: uploadedFromGallery, source: 'uploaded' };
+  }
+
+  if (primary) {
+    const resolvedSource: ProductImageSource =
+      product.imageSource && product.imageSource !== 'placeholder'
+        ? product.imageSource
+        : isLibraryOrIllustrationUrl(primary)
+          ? 'library'
+          : 'uploaded';
+    return { url: primary, source: resolvedSource };
+  }
+
+  if (gallery.length > 0) {
+    const first = gallery[0];
+    return {
+      url: first,
+      source: isLibraryOrIllustrationUrl(first) ? 'library' : 'uploaded',
+    };
+  }
+
+  return { url: '', source: 'placeholder' };
+}
+
+export function buildProductImageGallery(product?: {
+  imageUrl?: string;
+  imageSource?: ProductImageSource;
+  additionalImages?: string[];
+} | null): string[] {
+  if (!product) return [];
+  const primary = resolveProductPrimaryImage(product);
+  const candidates = [
+    primary.url,
+    isSafeProductImageUrl(product.imageUrl) ? product.imageUrl.trim() : '',
+    ...(Array.isArray(product.additionalImages) ? product.additionalImages : []),
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of candidates) {
+    if (!isSafeProductImageUrl(item)) continue;
+    const clean = item.trim();
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 export function suggestLibraryProductImage(
   productName?: string,
   category?: string
@@ -158,3 +259,4 @@ export function suggestLibraryProductImage(
 
   return PRODUCT_IMAGE_LIBRARY[PRODUCT_IMAGE_LIBRARY.length - 1];
 }
+

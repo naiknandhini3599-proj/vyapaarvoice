@@ -39,6 +39,7 @@ import {
 } from '../shared/finance.ts';
 import { getSupabaseAdminClient } from './supabase.ts';
 import { buildSnapshotFromRaw, type CreateSaleInput } from './demoStore.ts';
+import { resolveProductPrimaryImage } from '../shared/productImageCatalog.ts';
 
 function requireAdmin(): SupabaseClient {
   const admin = getSupabaseAdminClient();
@@ -434,35 +435,41 @@ export async function fetchWorkspaceSnapshot(
 
   const customerNameMap = new Map(customers.map((c) => [c.id, c.name]));
 
-  const products: ProductRecord[] = (productsRes.data || []).map((p) => ({
-    id: p.id,
-    businessId: p.business_id,
-    name: p.name,
-    brand: typeof p.brand === 'string' ? p.brand : '',
-    sku: typeof p.sku === 'string' ? p.sku : '',
-    barcode: typeof p.barcode === 'string' ? p.barcode : '',
-    aliases: Array.isArray(p.aliases) ? p.aliases : [],
-    category: p.category || 'General Groceries',
-    unit: p.unit || 'pcs',
-    purchasePrice: num(p.purchase_price),
-    sellingPrice: num(p.selling_price),
-    originalPrice: p.original_price !== null && p.original_price !== undefined ? num(p.original_price) : undefined,
-    openingStock: num(p.opening_stock),
-    availableStock: num(p.available_stock),
-    minStockLevel: num(p.min_stock_level),
-    isActive: p.is_active !== false,
-    description: typeof p.description === 'string' ? p.description : '',
-    imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
-    imageSource: (typeof p.image_source === 'string'
-      ? p.image_source
-      : p.image_url
-        ? 'uploaded'
-        : 'placeholder') as ProductRecord['imageSource'],
-    additionalImages: Array.isArray(p.additional_images) ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string') : [],
-    showInStorefront: p.show_in_storefront !== false,
-    availableForOrdering: p.available_for_ordering !== false,
-    updatedAt: p.updated_at,
-  }));
+  const products: ProductRecord[] = (productsRes.data || []).map((p) => {
+    const rawAdditional = Array.isArray(p.additional_images)
+      ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string')
+      : [];
+    const resolvedImg = resolveProductPrimaryImage({
+      imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+      imageSource: (typeof p.image_source === 'string' ? p.image_source : undefined) as ProductRecord['imageSource'],
+      additionalImages: rawAdditional,
+    });
+    return {
+      id: p.id,
+      businessId: p.business_id,
+      name: p.name,
+      brand: typeof p.brand === 'string' ? p.brand : '',
+      sku: typeof p.sku === 'string' ? p.sku : '',
+      barcode: typeof p.barcode === 'string' ? p.barcode : '',
+      aliases: Array.isArray(p.aliases) ? p.aliases : [],
+      category: p.category || 'General Groceries',
+      unit: p.unit || 'pcs',
+      purchasePrice: num(p.purchase_price),
+      sellingPrice: num(p.selling_price),
+      originalPrice: p.original_price !== null && p.original_price !== undefined ? num(p.original_price) : undefined,
+      openingStock: num(p.opening_stock),
+      availableStock: num(p.available_stock),
+      minStockLevel: num(p.min_stock_level),
+      isActive: p.is_active !== false,
+      description: typeof p.description === 'string' ? p.description : '',
+      imageUrl: resolvedImg.url,
+      imageSource: resolvedImg.source,
+      additionalImages: rawAdditional,
+      showInStorefront: p.show_in_storefront !== false,
+      availableForOrdering: p.available_for_ordering !== false,
+      updatedAt: p.updated_at,
+    };
+  });
 
   const productNameMap = new Map(products.map((p) => [p.id, p.name]));
 
@@ -1587,9 +1594,25 @@ export async function dbUpsertProduct(
     }
     if (input.minStockLevel !== undefined) updates.min_stock_level = roundQty(input.minStockLevel);
     if (input.description !== undefined) updates.description = input.description.trim();
-    if (input.imageUrl !== undefined) updates.image_url = input.imageUrl.trim();
-    if (input.imageSource !== undefined) updates.image_source = input.imageSource;
-    if (Array.isArray(input.additionalImages)) updates.additional_images = input.additionalImages.slice(0, 5);
+    const nextAdditionalImages = Array.isArray(input.additionalImages)
+      ? input.additionalImages.filter(Boolean).slice(0, 5)
+      : Array.isArray(existing.additional_images)
+        ? existing.additional_images.filter((x: unknown): x is string => typeof x === 'string')
+        : [];
+    if (Array.isArray(input.additionalImages)) updates.additional_images = nextAdditionalImages;
+    if (input.imageUrl !== undefined || input.imageSource !== undefined || Array.isArray(input.additionalImages)) {
+      const candidateImageUrl = input.imageUrl !== undefined ? input.imageUrl.trim() : typeof existing.image_url === 'string' ? existing.image_url : '';
+      const candidateImageSource = (input.imageSource ?? existing.image_source) as ProductRecord['imageSource'];
+      const resolvedImg = resolveProductPrimaryImage({
+        imageUrl: candidateImageUrl,
+        imageSource: candidateImageSource,
+        additionalImages: nextAdditionalImages,
+      });
+      if (input.imageUrl !== undefined || resolvedImg.url) {
+        updates.image_url = resolvedImg.url;
+        updates.image_source = resolvedImg.source;
+      }
+    }
     if (typeof input.showInStorefront === 'boolean') updates.show_in_storefront = input.showInStorefront;
     if (typeof input.availableForOrdering === 'boolean') updates.available_for_ordering = input.availableForOrdering;
     if (typeof input.isActive === 'boolean') updates.is_active = input.isActive;
@@ -1627,6 +1650,14 @@ export async function dbUpsertProduct(
     }
   } else {
     const stock = Math.max(0, roundQty(input.availableStock));
+    const cleanAdditional = Array.isArray(input.additionalImages)
+      ? input.additionalImages.filter(Boolean).slice(0, 5)
+      : [];
+    const resolvedImg = resolveProductPrimaryImage({
+      imageUrl: input.imageUrl?.trim() || '',
+      imageSource: input.imageSource,
+      additionalImages: cleanAdditional,
+    });
     const insertRow: Record<string, unknown> = {
       business_id: biz.id,
       name: input.name.trim(),
@@ -1644,9 +1675,9 @@ export async function dbUpsertProduct(
       min_stock_level: roundQty(input.minStockLevel ?? 5),
       is_active: input.isActive !== false,
       description: input.description?.trim() || '',
-      image_url: input.imageUrl?.trim() || '',
-      image_source: input.imageSource || (input.imageUrl?.trim() ? 'uploaded' : 'placeholder'),
-      additional_images: Array.isArray(input.additionalImages) ? input.additionalImages.slice(0, 5) : [],
+      image_url: resolvedImg.url,
+      image_source: resolvedImg.source,
+      additional_images: cleanAdditional,
       show_in_storefront: input.showInStorefront !== false,
       available_for_ordering: input.availableForOrdering !== false,
     };
@@ -2221,20 +2252,22 @@ export async function dbFetchPublicStorefront(
       .filter((p) => p.show_in_storefront !== false)
       .map((p) => {
         const stock = num(p.available_stock);
+        const rawAdditional = Array.isArray(p.additional_images)
+          ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string')
+          : [];
+        const resolvedImg = resolveProductPrimaryImage({
+          imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+          imageSource: (typeof p.image_source === 'string' ? p.image_source : undefined) as ProductRecord['imageSource'],
+          additionalImages: rawAdditional,
+        });
         return {
           id: p.id,
           name: p.name,
           brand: typeof p.brand === 'string' ? p.brand : '',
           description: typeof p.description === 'string' ? p.description : '',
-          imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
-          imageSource: (typeof p.image_source === 'string'
-            ? p.image_source
-            : p.image_url
-              ? 'uploaded'
-              : 'placeholder') as ProductRecord['imageSource'],
-          additionalImages: Array.isArray(p.additional_images)
-            ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string')
-            : [],
+          imageUrl: resolvedImg.url,
+          imageSource: resolvedImg.source,
+          additionalImages: rawAdditional,
           category: p.category,
           unit: p.unit,
           sellingPrice: num(p.selling_price),
@@ -2440,6 +2473,14 @@ export async function dbFindProductByBarcode(
     (p) => String(p.barcode || '').trim().toLowerCase() === lower || String(p.sku || '').trim().toLowerCase() === lower
   );
   if (!hit) return null;
+  const rawAdditional = Array.isArray(hit.additional_images)
+    ? hit.additional_images.filter((x: unknown): x is string => typeof x === 'string')
+    : [];
+  const resolvedImg = resolveProductPrimaryImage({
+    imageUrl: typeof hit.image_url === 'string' ? hit.image_url : '',
+    imageSource: (typeof hit.image_source === 'string' ? hit.image_source : undefined) as ProductRecord['imageSource'],
+    additionalImages: rawAdditional,
+  });
   return {
     id: hit.id,
     businessId: hit.business_id,
@@ -2457,7 +2498,9 @@ export async function dbFindProductByBarcode(
     minStockLevel: num(hit.min_stock_level),
     isActive: hit.is_active !== false,
     description: hit.description || '',
-    imageUrl: hit.image_url || '',
+    imageUrl: resolvedImg.url,
+    imageSource: resolvedImg.source,
+    additionalImages: rawAdditional,
     showInStorefront: hit.show_in_storefront !== false,
     updatedAt: hit.updated_at,
   };
@@ -2932,17 +2975,28 @@ export async function dbCreatePublicStorefrontOrder(
     throw new Error(orderErr?.message || 'Unable to place online order.');
   }
 
-  const itemInserts: Array<Record<string, unknown>> = prepared.map((p) => ({
-    order_id: orderRow.id,
-    business_id: bizId,
-    product_id: p.product.id,
-    product_name: p.product.name,
-    image_url: typeof p.product.image_url === 'string' ? p.product.image_url : '',
-    quantity: p.quantity,
-    unit: p.product.unit || 'pcs',
-    unit_price: p.unitPrice,
-    line_total: p.lineTotal,
-  }));
+  const itemInserts: Array<Record<string, unknown>> = prepared.map((p) => {
+    const resolvedImg = resolveProductPrimaryImage({
+      imageUrl: typeof p.product.image_url === 'string' ? p.product.image_url : '',
+      imageSource: (typeof p.product.image_source === 'string'
+        ? p.product.image_source
+        : undefined) as ProductRecord['imageSource'],
+      additionalImages: Array.isArray(p.product.additional_images)
+        ? p.product.additional_images.filter((x: unknown): x is string => typeof x === 'string')
+        : [],
+    });
+    return {
+      order_id: orderRow.id,
+      business_id: bizId,
+      product_id: p.product.id,
+      product_name: p.product.name,
+      image_url: resolvedImg.url,
+      quantity: p.quantity,
+      unit: p.product.unit || 'pcs',
+      unit_price: p.unitPrice,
+      line_total: p.lineTotal,
+    };
+  });
   let { data: insertedItems, error: itemsErr } = await admin
     .from('storefront_order_items')
     .insert(itemInserts)

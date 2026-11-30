@@ -35,7 +35,9 @@ import type {
   ProductRecord,
 } from '../../../shared/types.ts';
 import {
+  buildProductImageGallery,
   PRODUCT_IMAGE_LIBRARY,
+  resolveProductPrimaryImage,
   suggestLibraryProductImage,
 } from '../../../shared/productImageCatalog.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
@@ -225,6 +227,8 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [inventoryFilter, setInventoryFilter] = useState<'active' | 'low' | 'archived'>('active');
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+  const [detailProduct, setDetailProduct] = useState<ProductRecord | null>(null);
+  const [detailImageIdx, setDetailImageIdx] = useState(0);
 
   // Inventory form
   const [editingProdId, setEditingProdId] = useState<string | null>(null);
@@ -350,8 +354,9 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setProdStock(String(p.availableStock));
     setProdMin(String(p.minStockLevel));
     setProdDesc(p.description || '');
-    setProdImageUrl(p.imageUrl || '');
-    setProdImageSource(p.imageSource || (p.imageUrl ? 'uploaded' : 'placeholder'));
+    const resolvedImg = resolveProductPrimaryImage(p);
+    setProdImageUrl(resolvedImg.url);
+    setProdImageSource(resolvedImg.source);
     setProdAdditionalImages(Array.isArray(p.additionalImages) ? p.additionalImages.slice(0, 5) : []);
     setProdShowInStorefront(p.showInStorefront !== false);
     setProdAvailableForOrdering(p.availableForOrdering !== false);
@@ -386,7 +391,14 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
 
   const uploadProductImageFile = async (file: File): Promise<string> => {
     const allowedMime = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-    const lowerType = (file.type || '').toLowerCase();
+    let lowerType = (file.type || '').toLowerCase();
+    if (!lowerType) {
+      const extMatch = /\.(jpe?g|png|webp)$/i.exec(file.name || '');
+      if (extMatch) {
+        const ext = extMatch[1].toLowerCase();
+        lowerType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      }
+    }
     if (!allowedMime.includes(lowerType)) {
       throw new Error('Only JPEG, PNG, and WebP photos are allowed.');
     }
@@ -425,6 +437,14 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     if (!urlToDelete || (!urlToDelete.startsWith('/api/storage/file/') && !urlToDelete.includes('supabase.co/storage'))) {
       return;
     }
+    const savedProd = editingProdId ? snapshot.products.find((p) => p.id === editingProdId) : undefined;
+    if (
+      savedProd &&
+      (savedProd.imageUrl === urlToDelete ||
+        (Array.isArray(savedProd.additionalImages) && savedProd.additionalImages.includes(urlToDelete)))
+    ) {
+      return;
+    }
     await apiFetchJson('/api/storage/asset', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json', ...apiHeaders },
@@ -444,7 +464,10 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       setProdImageUrl(url);
       setProdImageSource('uploaded');
       setAssistHint(null);
-      if (previousUrl && previousUrl !== url) {
+      if (editingProdId) {
+        setBrokenImages((prev) => ({ ...prev, [editingProdId]: false }));
+      }
+      if (previousUrl && previousUrl !== url && !prodAdditionalImages.includes(previousUrl)) {
         void cleanupRemovedStorageAsset(previousUrl);
       }
       setStatusMsg('Product photo uploaded and linked to inventory.');
@@ -514,8 +537,16 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
         const url = await uploadProductImageFile(file);
         uploadedUrls.push(url);
       }
-      setProdAdditionalImages((prev) => [...prev, ...uploadedUrls].slice(0, 5));
-      setStatusMsg(`Uploaded ${uploadedUrls.length} gallery photo(s).`);
+      setProdAdditionalImages((prev) => Array.from(new Set([...prev, ...uploadedUrls])).slice(0, 5));
+      if (uploadedUrls.length > 0 && (!prodImageUrl.trim() || prodImageSource !== 'uploaded')) {
+        setProdImageUrl(uploadedUrls[0]);
+        setProdImageSource('uploaded');
+        setAssistHint(null);
+      }
+      if (editingProdId) {
+        setBrokenImages((prev) => ({ ...prev, [editingProdId]: false }));
+      }
+      setStatusMsg(`Uploaded ${uploadedUrls.length} gallery photo(s) and linked to product.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to upload gallery image.');
     } finally {
@@ -534,6 +565,11 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       setError('Original Price / MRP must be a valid non-negative number.');
       return;
     }
+    const resolvedImg = resolveProductPrimaryImage({
+      imageUrl: prodImageUrl.trim() || undefined,
+      imageSource: prodImageUrl.trim() ? prodImageSource : 'placeholder',
+      additionalImages: prodAdditionalImages,
+    });
     setBusy(true);
     try {
       const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
@@ -557,8 +593,8 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
           availableStock: Number(prodStock),
           minStockLevel: Number(prodMin) || 5,
           description: prodDesc.trim() || undefined,
-          imageUrl: prodImageUrl.trim() || undefined,
-          imageSource: prodImageUrl.trim() ? prodImageSource : 'placeholder',
+          imageUrl: resolvedImg.url,
+          imageSource: resolvedImg.url ? resolvedImg.source : 'placeholder',
           additionalImages: prodAdditionalImages,
           showInStorefront: prodShowInStorefront,
           availableForOrdering: prodAvailableForOrdering,
@@ -2087,8 +2123,16 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setProdAdditionalImages((prev) => prev.filter((_, i) => i !== idx));
-                        void cleanupRemovedStorageAsset(imgUrl);
+                        const nextGallery = prodAdditionalImages.filter((_, i) => i !== idx);
+                        setProdAdditionalImages(nextGallery);
+                        if (prodImageUrl === imgUrl) {
+                          const fallback = resolveProductPrimaryImage({ additionalImages: nextGallery });
+                          setProdImageUrl(fallback.url);
+                          setProdImageSource(fallback.source);
+                        }
+                        if (!nextGallery.includes(imgUrl)) {
+                          void cleanupRemovedStorageAsset(imgUrl);
+                        }
                       }}
                       className="absolute -top-1.5 -right-1.5 w-4 h-4 bg-red-600 text-white rounded-full flex items-center justify-center text-[10px]"
                       title="Remove gallery photo"
@@ -2216,33 +2260,54 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 <tbody className="divide-y divide-stone-100">
                   {visibleProducts.map((p) => {
                     const isLow = p.availableStock <= p.minStockLevel;
-                    const hasValidThumb = isSafeImageSrc(p.imageUrl) && !brokenImages[p.id];
+                    const resolvedThumb = resolveProductPrimaryImage(p);
+                    const hasValidThumb = isSafeImageSrc(resolvedThumb.url) && !brokenImages[p.id];
                     return (
                       <tr key={p.id} className={p.isActive === false ? 'opacity-70 bg-stone-50/60' : ''}>
                         <td className="py-2.5 pr-3 font-semibold text-stone-900">
                           <div className="flex items-center gap-2.5">
-                            {hasValidThumb ? (
-                              <img
-                                src={p.imageUrl}
-                                alt={p.name}
-                                referrerPolicy="no-referrer"
-                                onError={() => setBrokenImages((prev) => ({ ...prev, [p.id]: true }))}
-                                className="w-10 h-10 rounded-lg object-cover border border-amber-200 shrink-0"
-                              />
-                            ) : (
-                              <div className="w-10 h-10 rounded-lg border border-amber-200 bg-amber-50/70 flex items-center justify-center shrink-0">
-                                <Package className="w-4 h-4 text-amber-700/70" />
-                              </div>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDetailProduct(p);
+                                setDetailImageIdx(0);
+                              }}
+                              className="shrink-0 focus:outline-none"
+                              title="View product details"
+                            >
+                              {hasValidThumb ? (
+                                <img
+                                  src={resolvedThumb.url}
+                                  alt={p.name}
+                                  referrerPolicy="no-referrer"
+                                  onError={() => setBrokenImages((prev) => ({ ...prev, [p.id]: true }))}
+                                  className="w-10 h-10 rounded-lg object-cover border border-amber-200 hover:border-orange-500 transition-colors"
+                                />
+                              ) : (
+                                <div className="w-10 h-10 rounded-lg border border-amber-200 bg-amber-50/70 flex items-center justify-center">
+                                  <Package className="w-4 h-4 text-amber-700/70" />
+                                </div>
+                              )}
+                            </button>
                             <div>
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span>{p.name}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDetailProduct(p);
+                                    setDetailImageIdx(0);
+                                  }}
+                                  className="text-left hover:text-[#C2410C]"
+                                >
+                                  {p.name}
+                                </button>
                                 {p.brand && <span className="text-stone-500 font-normal">({p.brand})</span>}
-                                {hasValidThumb && (p.imageSource === 'library' || p.imageSource === 'ai_illustration') && (
-                                  <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-100 text-[#9A3412]">
-                                    {p.imageSource === 'ai_illustration' ? 'AI Preview' : 'Library'}
-                                  </span>
-                                )}
+                                {hasValidThumb &&
+                                  (resolvedThumb.source === 'library' || resolvedThumb.source === 'ai_illustration') && (
+                                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-100 text-[#9A3412]">
+                                      {resolvedThumb.source === 'ai_illustration' ? 'AI Preview' : 'Library'}
+                                    </span>
+                                  )}
                                 {isLow && p.isActive !== false && (
                                   <span className="text-orange-700 font-semibold text-[11px]">· Low Stock</span>
                                 )}
@@ -2374,7 +2439,116 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
             </div>
           )}
         </div>
-      </div>
+
+      {/* Inventory Product Details Modal */}
+      {detailProduct && (() => {
+        const gallery = buildProductImageGallery(detailProduct);
+        const activeImg = gallery[detailImageIdx] || gallery[0] || '';
+        const resolvedPrimary = resolveProductPrimaryImage(detailProduct);
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#291D14]/45 backdrop-blur-xs">
+            <div className="vv-surface-3d rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4">
+              <div className="flex items-center justify-between border-b border-amber-200/70 pb-3">
+                <div className="text-xs font-bold text-[#9A3412] truncate">
+                  {detailProduct.brand ? `${detailProduct.brand} · ` : ''}
+                  {detailProduct.category}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailProduct(null)}
+                  className="p-1.5 text-stone-500 hover:text-stone-900 rounded-lg"
+                  aria-label="Close product details"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="relative aspect-[4/3] w-full rounded-2xl overflow-hidden bg-amber-50 border border-amber-200 flex items-center justify-center">
+                {activeImg ? (
+                  <img
+                    src={activeImg}
+                    alt={detailProduct.name}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <Package className="w-12 h-12 text-amber-700/50" />
+                )}
+              </div>
+
+              {gallery.length > 1 && (
+                <div className="flex flex-wrap gap-2">
+                  {gallery.map((imgUrl, idx) => (
+                    <button
+                      key={`${imgUrl}-${idx}`}
+                      type="button"
+                      onClick={() => setDetailImageIdx(idx)}
+                      className={`w-14 h-14 rounded-xl overflow-hidden border-2 ${
+                        detailImageIdx === idx ? 'border-orange-600' : 'border-amber-200'
+                      }`}
+                    >
+                      <img src={imgUrl} alt="" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xl font-bold text-stone-900">{detailProduct.name}</h3>
+                  {resolvedPrimary.url &&
+                    (resolvedPrimary.source === 'library' || resolvedPrimary.source === 'ai_illustration') && (
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-amber-100 text-[#9A3412]">
+                        {resolvedPrimary.source === 'ai_illustration' ? 'AI Preview' : 'Library'}
+                      </span>
+                    )}
+                </div>
+                {detailProduct.description && (
+                  <p className="text-xs text-stone-600 leading-relaxed">{detailProduct.description}</p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 p-3 bg-[#FFFDF5] border border-amber-200 rounded-2xl text-xs">
+                <div>
+                  <div className="text-stone-500">Selling Price</div>
+                  <div className="font-mono font-bold text-base text-[#C2410C] tabular-nums">
+                    ₹{detailProduct.sellingPrice.toLocaleString('en-IN')} / {detailProduct.unit}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-stone-500">Available Stock</div>
+                  <div className="font-mono font-bold text-base text-stone-900 tabular-nums">
+                    {detailProduct.availableStock} {detailProduct.unit}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDetailProduct(null)}
+                  className="px-4 py-2 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 rounded-xl"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = detailProduct;
+                    setDetailProduct(null);
+                    handleStartEditProduct(target);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit Product</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
     );
   }
 
