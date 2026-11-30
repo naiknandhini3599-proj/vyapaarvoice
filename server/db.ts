@@ -3,6 +3,8 @@ import type { SupabaseClient, User } from '@supabase/supabase-js';
 import type {
   AiConversationRecord,
   AiMessageRecord,
+  AppModuleId,
+  AppNotificationRecord,
   AuditLogRecord,
   AuthorizedBusinessSummary,
   BulkImportResult,
@@ -17,10 +19,15 @@ import type {
   FeedbackRequestRecord,
   IssueReportRecord,
   LanguageCode,
+  NotificationCategory,
+  NotificationDeliveryStatus,
+  NotificationPreferences,
+  NotificationPriority,
   PaymentRecord,
   ProductRecord,
   PublicStorefrontPayload,
   PublicStorefrontUnavailablePayload,
+  PushSubscriptionDevice,
   SaleItemRecord,
   SaleRecord,
   SalesReturnRecord,
@@ -31,6 +38,11 @@ import type {
   StorefrontOrderStatusHistoryEntry,
   SupportTicketItem,
 } from '../shared/types.ts';
+import {
+  buildDefaultNotificationPreferences,
+  deriveDeviceLabel,
+  normalizeNotificationPreferences,
+} from '../shared/notifications.ts';
 import {
   calculateLineTotal,
   detectAccountingIssues,
@@ -3294,23 +3306,32 @@ export async function dbUpdateOrderStatus(
 // Web Push Subscriptions (Supabase)
 export async function dbSavePushSubscription(
   user: User,
-  sub: { endpoint: string; p256dh: string; auth: string; userAgent?: string },
+  sub: { endpoint: string; p256dh: string; auth: string; userAgent?: string; deviceLabel?: string },
   requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
   const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
-  const { error } = await admin.from('push_subscriptions').upsert(
-    {
-      business_id: biz.id,
-      user_id: user.id,
-      endpoint: sub.endpoint,
-      p256dh: sub.p256dh,
-      auth: sub.auth,
-      user_agent: (sub.userAgent || '').slice(0, 250),
-    },
-    { onConflict: 'endpoint' }
-  );
-  if (error && !/schema cache|does not exist/i.test(error.message)) {
+  const userAgent = (sub.userAgent || '').slice(0, 250);
+  const deviceLabel = (sub.deviceLabel || deriveDeviceLabel(userAgent)).slice(0, 120);
+  const payload: Record<string, unknown> = {
+    business_id: biz.id,
+    user_id: user.id,
+    endpoint: sub.endpoint,
+    p256dh: sub.p256dh,
+    auth: sub.auth,
+    user_agent: userAgent,
+    device_label: deviceLabel,
+    is_active: true,
+    last_used_at: new Date().toISOString(),
+  };
+  let { error } = await admin.from('push_subscriptions').upsert(payload, { onConflict: 'endpoint' });
+  if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+    delete payload.device_label;
+    delete payload.is_active;
+    delete payload.last_used_at;
+    ({ error } = await admin.from('push_subscriptions').upsert(payload, { onConflict: 'endpoint' }));
+  }
+  if (error && !/does not exist/i.test(error.message)) {
     throw new Error(error.message);
   }
   return biz.id;
@@ -3331,6 +3352,405 @@ export async function dbListPushSubscriptionsForBusiness(businessId: string) {
     .eq('business_id', businessId);
   if (error || !data) return [];
   return data;
+}
+
+export async function dbListPushSubscriptionDevices(
+  user: User,
+  requestedBusinessId?: string
+): Promise<PushSubscriptionDevice[]> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data, error } = await admin
+    .from('push_subscriptions')
+    .select('*')
+    .eq('business_id', biz.id)
+    .order('updated_at', { ascending: false });
+  if (error || !data) return [];
+  return data
+    .filter((row) => !row.user_id || row.user_id === user.id)
+    .map((row) => ({
+      id: String(row.id),
+      businessId: String(row.business_id),
+      userId: row.user_id ? String(row.user_id) : null,
+      endpoint: String(row.endpoint),
+      userAgent: String(row.user_agent || ''),
+      deviceLabel: String(row.device_label || deriveDeviceLabel(String(row.user_agent || ''))),
+      createdAt: String(row.created_at),
+      lastUsedAt: row.last_used_at ? String(row.last_used_at) : null,
+      isActive: row.is_active !== false,
+    }));
+}
+
+export async function dbRemovePushSubscriptionById(
+  user: User,
+  subscriptionId: string,
+  requestedBusinessId?: string
+): Promise<boolean> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data: row } = await admin
+    .from('push_subscriptions')
+    .select('id, user_id')
+    .eq('id', subscriptionId)
+    .eq('business_id', biz.id)
+    .maybeSingle();
+  if (!row) return false;
+  if (row.user_id && row.user_id !== user.id) return false;
+  await admin.from('push_subscriptions').delete().eq('id', subscriptionId).eq('business_id', biz.id);
+  return true;
+}
+
+export async function dbListBusinessRecipientUserIds(businessId: string): Promise<string[]> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return [];
+  const [{ data: biz }, { data: members }] = await Promise.all([
+    admin.from('businesses').select('owner_id').eq('id', businessId).maybeSingle(),
+    admin.from('business_members').select('user_id').eq('business_id', businessId),
+  ]);
+  const ids = new Set<string>();
+  if (biz?.owner_id) ids.add(String(biz.owner_id));
+  for (const m of members || []) {
+    if (m.user_id) ids.add(String(m.user_id));
+  }
+  return [...ids];
+}
+
+export interface CreateAppNotificationInput {
+  businessId: string;
+  userId: string;
+  eventType: string;
+  eventKey: string;
+  category: NotificationCategory;
+  title: string;
+  description: string;
+  relatedRecordId?: string | null;
+  relatedRecordType?: string | null;
+  targetModule: AppModuleId;
+  priority: NotificationPriority;
+  deliveryStatus?: NotificationDeliveryStatus;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ListNotificationsOptions {
+  status?: 'all' | 'unread' | 'read';
+  category?: string;
+  search?: string;
+  since?: string;
+  limit?: number;
+}
+
+function mapPgNotification(row: Record<string, unknown>): AppNotificationRecord {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    businessId: String(row.business_id),
+    eventType: String(row.event_type),
+    eventKey: String(row.event_key),
+    category: (row.category || 'system') as NotificationCategory,
+    title: String(row.title),
+    description: String(row.description || ''),
+    relatedRecordId: row.related_record_id ? String(row.related_record_id) : null,
+    relatedRecordType: row.related_record_type ? String(row.related_record_type) : null,
+    targetModule: (row.target_module || 'overview') as AppModuleId,
+    priority: (row.priority === 'high' || row.priority === 'low' ? row.priority : 'normal') as NotificationPriority,
+    isRead: Boolean(row.is_read),
+    createdAt: String(row.created_at),
+    readAt: row.read_at ? String(row.read_at) : null,
+    deliveryStatus: (row.delivery_status === 'push_sent' || row.delivery_status === 'push_failed'
+      ? row.delivery_status
+      : 'in_app') as NotificationDeliveryStatus,
+    metadata:
+      row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+        ? (row.metadata as Record<string, unknown>)
+        : {},
+  };
+}
+
+export async function dbListNotifications(
+  user: User,
+  options: ListNotificationsOptions = {},
+  requestedBusinessId?: string
+): Promise<{ notifications: AppNotificationRecord[]; unreadCount: number }> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const limit = Math.max(1, Math.min(200, Number(options.limit || 100)));
+
+  const { data: unreadCountRows, error: unreadErr } = await admin
+    .from('app_notifications')
+    .select('id', { count: 'exact', head: true })
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .eq('is_read', false);
+  if (unreadErr && /schema cache|does not exist/i.test(unreadErr.message)) {
+    return { notifications: [], unreadCount: 0 };
+  }
+
+  let query = admin
+    .from('app_notifications')
+    .select('*')
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (options.status === 'unread') query = query.eq('is_read', false);
+  else if (options.status === 'read') query = query.eq('is_read', true);
+  if (options.category && options.category !== 'all') query = query.eq('category', options.category);
+  if (options.since) query = query.gt('created_at', options.since);
+
+  const { data: rows, error } = await query;
+  if (error) {
+    if (/schema cache|does not exist/i.test(error.message)) {
+      return { notifications: [], unreadCount: 0 };
+    }
+    throw new Error(error.message);
+  }
+
+  let mapped = (rows || []).map((r) => mapPgNotification(r as Record<string, unknown>));
+  const searchTerm = (options.search || '').trim().toLowerCase();
+  if (searchTerm) {
+    mapped = mapped.filter(
+      (n) =>
+        n.title.toLowerCase().includes(searchTerm) ||
+        n.description.toLowerCase().includes(searchTerm) ||
+        n.category.toLowerCase().includes(searchTerm)
+    );
+  }
+
+  const { count } = await admin
+    .from('app_notifications')
+    .select('id', { count: 'exact', head: true })
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .eq('is_read', false);
+  void unreadCountRows;
+
+  return {
+    notifications: mapped,
+    unreadCount: count ?? mapped.filter((n) => !n.isRead).length,
+  };
+}
+
+export async function dbCreateNotification(
+  input: CreateAppNotificationInput
+): Promise<{ notification: AppNotificationRecord; created: boolean }> {
+  const admin = requireAdmin();
+  const { data: existing } = await admin
+    .from('app_notifications')
+    .select('*')
+    .eq('business_id', input.businessId)
+    .eq('user_id', input.userId)
+    .eq('event_key', input.eventKey)
+    .maybeSingle();
+
+  if (existing) {
+    return {
+      notification: mapPgNotification(existing as Record<string, unknown>),
+      created: false,
+    };
+  }
+
+  const { data: inserted, error } = await admin
+    .from('app_notifications')
+    .insert({
+      business_id: input.businessId,
+      user_id: input.userId,
+      event_type: input.eventType,
+      event_key: input.eventKey,
+      category: input.category,
+      title: input.title,
+      description: input.description,
+      related_record_id: input.relatedRecordId || null,
+      related_record_type: input.relatedRecordType || null,
+      target_module: input.targetModule,
+      priority: input.priority,
+      is_read: false,
+      delivery_status: input.deliveryStatus || 'in_app',
+      metadata: input.metadata || {},
+    })
+    .select('*')
+    .single();
+
+  if (error) {
+    if (error.code === '23505') {
+      const { data: dupRow } = await admin
+        .from('app_notifications')
+        .select('*')
+        .eq('business_id', input.businessId)
+        .eq('user_id', input.userId)
+        .eq('event_key', input.eventKey)
+        .maybeSingle();
+      if (dupRow) {
+        return {
+          notification: mapPgNotification(dupRow as Record<string, unknown>),
+          created: false,
+        };
+      }
+    }
+    throw new Error(error.message);
+  }
+
+  return {
+    notification: mapPgNotification(inserted as Record<string, unknown>),
+    created: true,
+  };
+}
+
+export async function dbUpdateNotificationDeliveryStatus(
+  notificationId: string,
+  status: NotificationDeliveryStatus
+): Promise<void> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return;
+  await admin.from('app_notifications').update({ delivery_status: status }).eq('id', notificationId);
+}
+
+export async function dbMarkNotificationRead(
+  user: User,
+  notificationId: string,
+  requestedBusinessId?: string
+): Promise<AppNotificationRecord | null> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const nowIso = new Date().toISOString();
+  const { data, error } = await admin
+    .from('app_notifications')
+    .update({ is_read: true, read_at: nowIso })
+    .eq('id', notificationId)
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .select('*')
+    .maybeSingle();
+  if (error) {
+    if (/schema cache|does not exist/i.test(error.message)) return null;
+    throw new Error(error.message);
+  }
+  return data ? mapPgNotification(data as Record<string, unknown>) : null;
+}
+
+export async function dbMarkAllNotificationsRead(
+  user: User,
+  requestedBusinessId?: string
+): Promise<{ updatedCount: number }> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const nowIso = new Date().toISOString();
+  const { data, error } = await admin
+    .from('app_notifications')
+    .update({ is_read: true, read_at: nowIso })
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .eq('is_read', false)
+    .select('id');
+  if (error) {
+    if (/schema cache|does not exist/i.test(error.message)) return { updatedCount: 0 };
+    throw new Error(error.message);
+  }
+  return { updatedCount: (data || []).length };
+}
+
+export async function dbDeleteNotification(
+  user: User,
+  notificationId: string,
+  requestedBusinessId?: string
+): Promise<boolean> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const { data, error } = await admin
+    .from('app_notifications')
+    .delete()
+    .eq('id', notificationId)
+    .eq('business_id', biz.id)
+    .eq('user_id', user.id)
+    .select('id');
+  if (error) {
+    if (/schema cache|does not exist/i.test(error.message)) return false;
+    throw new Error(error.message);
+  }
+  return (data || []).length > 0;
+}
+
+export async function dbGetNotificationPreferencesForRecipient(
+  userId: string,
+  businessId: string
+): Promise<NotificationPreferences> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return buildDefaultNotificationPreferences(userId, businessId);
+  const { data, error } = await admin
+    .from('notification_preferences')
+    .select('*')
+    .eq('business_id', businessId)
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (error || !data) {
+    return buildDefaultNotificationPreferences(userId, businessId);
+  }
+  return normalizeNotificationPreferences(
+    {
+      userId: String(data.user_id),
+      businessId: String(data.business_id),
+      onboardingStatus: data.onboarding_status as NotificationPreferences['onboardingStatus'],
+      soundEnabled: Boolean(data.sound_enabled),
+      volume: num(data.volume, 80),
+      soundCategories: data.sound_categories as NotificationPreferences['soundCategories'],
+      categoryToggles: data.category_toggles as NotificationPreferences['categoryToggles'],
+      lowStockThresholdOverride:
+        data.low_stock_threshold_override !== null && data.low_stock_threshold_override !== undefined
+          ? num(data.low_stock_threshold_override)
+          : null,
+      updatedAt: String(data.updated_at || new Date().toISOString()),
+    },
+    userId,
+    businessId
+  );
+}
+
+export async function dbGetNotificationPreferences(
+  user: User,
+  requestedBusinessId?: string
+): Promise<NotificationPreferences> {
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  return dbGetNotificationPreferencesForRecipient(user.id, biz.id);
+}
+
+export async function dbUpsertNotificationPreferences(
+  user: User,
+  patch: Partial<NotificationPreferences>,
+  requestedBusinessId?: string
+): Promise<NotificationPreferences> {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const current = await dbGetNotificationPreferencesForRecipient(user.id, biz.id);
+  const merged = normalizeNotificationPreferences(
+    {
+      ...current,
+      ...patch,
+      soundCategories: { ...current.soundCategories, ...(patch.soundCategories || {}) },
+      categoryToggles: { ...current.categoryToggles, ...(patch.categoryToggles || {}) },
+      updatedAt: new Date().toISOString(),
+    },
+    user.id,
+    biz.id
+  );
+
+  const { error } = await admin.from('notification_preferences').upsert(
+    {
+      business_id: biz.id,
+      user_id: user.id,
+      onboarding_status: merged.onboardingStatus,
+      sound_enabled: merged.soundEnabled,
+      volume: merged.volume,
+      sound_categories: merged.soundCategories,
+      category_toggles: merged.categoryToggles,
+      low_stock_threshold_override: merged.lowStockThresholdOverride ?? null,
+    },
+    { onConflict: 'business_id,user_id' }
+  );
+
+  if (error && !/schema cache|does not exist/i.test(error.message)) {
+    throw new Error(error.message);
+  }
+  return merged;
 }
 
 export async function dbListDuePushJobs() {
@@ -3381,3 +3801,51 @@ export async function dbListDuePushJobs() {
     },
   }));
 }
+
+export async function dbListProductsForBusiness(businessId: string): Promise<ProductRecord[]> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return [];
+  const { data, error } = await admin
+    .from('products')
+    .select('*')
+    .eq('business_id', businessId);
+  if (error || !data) return [];
+  return data.map((p) => {
+    const rawAdditional = Array.isArray(p.additional_images)
+      ? p.additional_images.filter((x: unknown): x is string => typeof x === 'string')
+      : [];
+    const resolvedImg = resolveProductPrimaryImage({
+      imageUrl: typeof p.image_url === 'string' ? p.image_url : '',
+      imageSource: (typeof p.image_source === 'string'
+        ? p.image_source
+        : undefined) as ProductRecord['imageSource'],
+      additionalImages: rawAdditional,
+    });
+    return {
+      id: p.id,
+      businessId: p.business_id,
+      name: p.name,
+      brand: typeof p.brand === 'string' ? p.brand : '',
+      sku: typeof p.sku === 'string' ? p.sku : '',
+      barcode: typeof p.barcode === 'string' ? p.barcode : '',
+      aliases: Array.isArray(p.aliases) ? p.aliases : [],
+      category: p.category || 'General Groceries',
+      unit: p.unit || 'pcs',
+      purchasePrice: num(p.purchase_price),
+      sellingPrice: num(p.selling_price),
+      originalPrice: p.original_price !== null && p.original_price !== undefined ? num(p.original_price) : undefined,
+      openingStock: num(p.opening_stock),
+      availableStock: num(p.available_stock),
+      minStockLevel: num(p.min_stock_level),
+      isActive: p.is_active !== false,
+      description: typeof p.description === 'string' ? p.description : '',
+      imageUrl: resolvedImg.url,
+      imageSource: resolvedImg.source,
+      additionalImages: rawAdditional,
+      showInStorefront: p.show_in_storefront !== false,
+      availableForOrdering: p.available_for_ordering !== false,
+      updatedAt: p.updated_at,
+    };
+  });
+}
+

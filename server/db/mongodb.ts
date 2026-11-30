@@ -611,11 +611,84 @@ export const MONGO_COLLECTION_VALIDATORS: Record<MongoCollectionName, Document> 
         p256dh: { bsonType: 'string' },
         auth: { bsonType: 'string' },
         userAgent: { bsonType: 'string' },
+        deviceLabel: { bsonType: 'string' },
+        lastUsedAt: { bsonType: ['string', 'null'] },
+        isActive: { bsonType: 'bool' },
         createdAt: { bsonType: 'string' },
         updatedAt: { bsonType: 'string' },
       },
     },
   },
+};
+
+export const NOTIFICATION_MONGO_COLLECTIONS = {
+  appNotifications: 'appNotifications',
+  notificationPreferences: 'notificationPreferences',
+} as const;
+
+export const NOTIFICATION_MONGO_VALIDATORS: Record<
+  (typeof NOTIFICATION_MONGO_COLLECTIONS)[keyof typeof NOTIFICATION_MONGO_COLLECTIONS],
+  Document
+> = {
+  appNotifications: {
+    $jsonSchema: {
+      bsonType: 'object',
+      required: ['id', 'userId', 'businessId', 'eventType', 'eventKey', 'category', 'title', 'targetModule', 'priority', 'isRead', 'createdAt'],
+      properties: {
+        id: { bsonType: 'string' },
+        userId: { bsonType: 'string' },
+        businessId: { bsonType: 'string' },
+        eventType: { bsonType: 'string' },
+        eventKey: { bsonType: 'string' },
+        category: { bsonType: 'string' },
+        title: { bsonType: 'string' },
+        description: { bsonType: 'string' },
+        relatedRecordId: { bsonType: ['string', 'null'] },
+        relatedRecordType: { bsonType: ['string', 'null'] },
+        targetModule: { bsonType: 'string' },
+        priority: { enum: ['high', 'normal', 'low'] },
+        isRead: { bsonType: 'bool' },
+        readAt: { bsonType: ['string', 'null'] },
+        deliveryStatus: { enum: ['in_app', 'push_sent', 'push_failed'] },
+        metadata: { bsonType: 'object' },
+        createdAt: { bsonType: 'string' },
+      },
+    },
+  },
+  notificationPreferences: {
+    $jsonSchema: {
+      bsonType: 'object',
+      required: ['id', 'userId', 'businessId', 'onboardingStatus', 'soundEnabled', 'volume', 'updatedAt'],
+      properties: {
+        id: { bsonType: 'string' },
+        userId: { bsonType: 'string' },
+        businessId: { bsonType: 'string' },
+        onboardingStatus: { enum: ['pending', 'enabled', 'later'] },
+        soundEnabled: { bsonType: 'bool' },
+        volume: { bsonType: 'number', minimum: 0, maximum: 100 },
+        soundCategories: { bsonType: 'object' },
+        categoryToggles: { bsonType: 'object' },
+        lowStockThresholdOverride: { bsonType: ['number', 'null'] },
+        createdAt: { bsonType: 'string' },
+        updatedAt: { bsonType: 'string' },
+      },
+    },
+  },
+};
+
+export const NOTIFICATION_MONGO_INDEXES: Record<
+  (typeof NOTIFICATION_MONGO_COLLECTIONS)[keyof typeof NOTIFICATION_MONGO_COLLECTIONS],
+  MongoIndexSpec[]
+> = {
+  appNotifications: [
+    { key: { id: 1 }, options: { unique: true, name: 'uq_app_notif_id' } },
+    { key: { businessId: 1, userId: 1, eventKey: 1 }, options: { unique: true, name: 'uq_app_notif_event' } },
+    { key: { businessId: 1, userId: 1, isRead: 1, createdAt: -1 }, options: { name: 'idx_app_notif_inbox' } },
+  ],
+  notificationPreferences: [
+    { key: { id: 1 }, options: { unique: true, name: 'uq_notif_pref_id' } },
+    { key: { businessId: 1, userId: 1 }, options: { unique: true, name: 'uq_notif_pref_biz_user' } },
+  ],
 };
 
 export const MONGO_INDEX_DEFINITIONS: Record<MongoCollectionName, MongoIndexSpec[]> = {
@@ -869,6 +942,25 @@ export async function ensureMongoCollectionsAndIndexes(db: Db): Promise<{
   return { collectionsEnsured, indexesEnsured };
 }
 
+export async function ensureNotificationCollectionsAndIndexes(db: Db): Promise<void> {
+  const existing = await db.listCollections({}, { nameOnly: true }).toArray();
+  const existingNames = new Set(existing.map((c) => c.name));
+  for (const collectionName of Object.values(NOTIFICATION_MONGO_COLLECTIONS)) {
+    const validator = NOTIFICATION_MONGO_VALIDATORS[collectionName];
+    if (!existingNames.has(collectionName)) {
+      await db.createCollection(collectionName, {
+        validator,
+        validationLevel: 'moderate',
+        validationAction: 'error',
+      });
+    }
+    const col: Collection<Document> = db.collection(collectionName);
+    for (const idx of NOTIFICATION_MONGO_INDEXES[collectionName] || []) {
+      await col.createIndex(idx.key, idx.options);
+    }
+  }
+}
+
 export async function getMongoDb(options: { skipBootstrap?: boolean } = {}): Promise<Db> {
   const { dbName } = getMongoConfig();
   const client = await getMongoClient();
@@ -876,6 +968,7 @@ export async function getMongoDb(options: { skipBootstrap?: boolean } = {}): Pro
 
   if (!options.skipBootstrap && cachedBootstrappedDbKey !== dbName) {
     await ensureMongoCollectionsAndIndexes(db);
+    await ensureNotificationCollectionsAndIndexes(db);
     cachedBootstrappedDbKey = dbName;
   }
 
@@ -894,6 +987,7 @@ export async function withMongoTransaction<T>(
   const db = client.db(dbName);
   if (cachedBootstrappedDbKey !== dbName) {
     await ensureMongoCollectionsAndIndexes(db);
+    await ensureNotificationCollectionsAndIndexes(db);
     cachedBootstrappedDbKey = dbName;
   }
 

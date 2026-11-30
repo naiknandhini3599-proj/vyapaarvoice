@@ -2,15 +2,29 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { EmailOtpType, Session } from '@supabase/supabase-js';
 import type {
   AppModuleId,
+  AppNotificationRecord,
   AuthUserProfile,
   BusinessWorkspaceSnapshot,
   LanguageCode,
+  NotificationPreferences,
   BusinessReminderRecord,
   StorefrontOrderRecord,
   SystemDiagnostics,
 } from '../shared/types.ts';
+import { buildDefaultNotificationPreferences } from '../shared/notifications.ts';
 import { SUPPORTED_LANGUAGES, TRANSLATIONS } from './i18n/translations.ts';
 import { apiFetchJson, ApiRequestError } from './lib/api.ts';
+import {
+  connectNotificationStream,
+  deleteNotificationRecord,
+  fetchNotificationPreferences,
+  fetchNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+  triggerReminderAlert,
+  triggerTestNotification,
+  updateNotificationPreferences,
+} from './lib/notificationsClient.ts';
 import {
   buildAppRoutePath,
   clearIntendedDestination,
@@ -45,7 +59,9 @@ import {
   getSnoozedMap,
   isReminderDueNow,
   markReminderNotified,
+  playNotificationChime,
   playReminderChimeDetailed,
+  showBrowserAlertNotification,
   showReminderNotification,
   snoozeReminderForMinutes,
 } from './utils/notifications.ts';
@@ -54,6 +70,8 @@ import { LandingPage } from './components/LandingPage.tsx';
 import { PublicStorefrontView } from './components/PublicStorefrontView.tsx';
 import { AuthScreen } from './components/AuthScreen.tsx';
 import { LayoutShell } from './components/LayoutShell.tsx';
+import { NotificationOnboardingModal } from './components/NotificationOnboardingModal.tsx';
+import { NotificationsView } from './components/NotificationsView.tsx';
 import { DashboardView } from './components/views/DashboardView.tsx';
 import { SalesExpensesView } from './components/views/SalesExpensesView.tsx';
 import { CustomersUdhaarView } from './components/views/CustomersUdhaarView.tsx';
@@ -104,6 +122,7 @@ const VALID_APP_MODULES: ReadonlySet<string> = new Set([
   'business_card',
   'storefront',
   'reminders',
+  'notifications',
   'feedback',
   'profile',
   'settings',
@@ -326,6 +345,14 @@ export function App() {
   const [newOrderAlerts, setNewOrderAlerts] = useState<StorefrontOrderRecord[]>([]);
   const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState(false);
 
+  // Smart Notification & Alert System states
+  const [notifications, setNotifications] = useState<AppNotificationRecord[]>([]);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState<number>(0);
+  const [notificationsLoading, setNotificationsLoading] = useState<boolean>(false);
+  const [notifPreferences, setNotifPreferences] = useState<NotificationPreferences | null>(null);
+  const [onboardingDismissedSession, setOnboardingDismissedSession] = useState<boolean>(false);
+  const [liveToastNotifications, setLiveToastNotifications] = useState<AppNotificationRecord[]>([]);
+
   const passwordRecoveryModeRef = useRef(false);
   const manualSignOutRef = useRef(false);
   const authModeRef = useRef<'supabase' | 'demo' | null>(null);
@@ -333,6 +360,13 @@ export function App() {
   const loadedWorkspaceKeyRef = useRef<string | null>(null);
   const knownOrderIdsRef = useRef<Set<string>>(new Set());
   const seededOrdersScopeRef = useRef<string | null>(null);
+  const notifPreferencesRef = useRef<NotificationPreferences | null>(null);
+  const lastNotifSyncTsRef = useRef<string | null>(null);
+  const sseNotifiedOrderIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    notifPreferencesRef.current = notifPreferences;
+  }, [notifPreferences]);
 
   useEffect(() => {
     authModeRef.current = authUser?.mode || null;
@@ -628,13 +662,13 @@ export function App() {
         }
       }
       const sp = new URLSearchParams(window.location.search);
-      const mod = sp.get('module');
+      const targetMod = sanitizeModuleId(sp.get('module'));
       const remId = sp.get('reminderId');
-      if (mod === 'reminders') {
-        setActiveModule('reminders');
-        if (remId) setHighlightReminderId(remId);
-      } else if (mod === 'orders') {
-        setActiveModule('orders');
+      if (targetMod) {
+        setActiveModule(targetMod);
+      }
+      if (remId) {
+        setHighlightReminderId(remId);
       }
     };
 
@@ -653,11 +687,50 @@ export function App() {
       setActiveModule('reminders');
       setHighlightReminderId(detail?.reminderId || null);
     };
+    const handleNavNotification = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          module?: string | null;
+          reminderId?: string | null;
+          notificationId?: string | null;
+        }>
+      ).detail;
+      const targetMod = sanitizeModuleId(detail?.module) || 'notifications';
+      setActiveModule(targetMod);
+      if (detail?.reminderId) setHighlightReminderId(detail.reminderId);
+      if (detail?.notificationId) {
+        void markNotificationRead(apiHeaders, detail.notificationId)
+          .then((res) => {
+            setNotifications((prev) =>
+              prev.map((item) => (item.id === res.notification.id ? res.notification : item))
+            );
+            setUnreadNotificationCount((prev) => Math.max(0, prev - 1));
+          })
+          .catch(() => {});
+      }
+    };
     const handleSwMessage = (ev: MessageEvent) => {
-      const data = ev.data as { type?: string; reminderId?: string | null; url?: string } | null;
+      const data = ev.data as {
+        type?: string;
+        module?: string | null;
+        reminderId?: string | null;
+        notificationId?: string | null;
+        url?: string;
+      } | null;
       if (data?.type === 'VV_NOTIFICATION_CLICK') {
-        setActiveModule('reminders');
+        const targetMod = sanitizeModuleId(data.module) || (data.reminderId ? 'reminders' : 'notifications');
+        setActiveModule(targetMod);
         if (data.reminderId) setHighlightReminderId(data.reminderId);
+        if (data.notificationId) {
+          void markNotificationRead(apiHeaders, data.notificationId)
+            .then((res) => {
+              setNotifications((prev) =>
+                prev.map((item) => (item.id === res.notification.id ? res.notification : item))
+              );
+              setUnreadNotificationCount((prev) => Math.max(0, prev - 1));
+            })
+            .catch(() => {});
+        }
       }
     };
 
@@ -666,6 +739,7 @@ export function App() {
     window.addEventListener('offline', handleOffline);
     window.addEventListener('vv-outbox-changed', handleOutboxChanged);
     window.addEventListener('vv-navigate-reminder', handleNavReminder);
+    window.addEventListener('vv-navigate-notification', handleNavNotification);
     navigator.serviceWorker?.addEventListener('message', handleSwMessage);
 
     return () => {
@@ -674,9 +748,10 @@ export function App() {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('vv-outbox-changed', handleOutboxChanged);
       window.removeEventListener('vv-navigate-reminder', handleNavReminder);
+      window.removeEventListener('vv-navigate-notification', handleNavNotification);
       navigator.serviceWorker?.removeEventListener('message', handleSwMessage);
     };
-  }, [handleSyncNow, refreshOutboxList]);
+  }, [handleSyncNow, refreshOutboxList, apiHeaders]);
 
   useEffect(() => {
     void refreshOutboxList();
@@ -984,7 +1059,263 @@ export function App() {
     void loadWorkspace(authUser.mode, accessToken, requestedBusinessId);
   }, [authUser, accessToken, requestedBusinessId, loadWorkspace]);
 
-  // Global due-reminder scheduler (checks every 15s, plays sound + browser/SW notification + banner)
+  const loadNotificationState = useCallback(async () => {
+    if (!snapshot || publicStoreSlug || !authUser) return;
+    setNotificationsLoading(true);
+    try {
+      const [notifRes, prefRes] = await Promise.all([
+        fetchNotifications(apiHeaders, { limit: 100 }),
+        fetchNotificationPreferences(apiHeaders),
+      ]);
+      setNotifications(notifRes.notifications || []);
+      setUnreadNotificationCount(notifRes.unreadCount || 0);
+      if (notifRes.notifications?.[0]?.createdAt) {
+        lastNotifSyncTsRef.current = notifRes.notifications[0].createdAt;
+      }
+      if (prefRes.preferences) {
+        setNotifPreferences(prefRes.preferences);
+      }
+    } catch {
+      setNotifPreferences((prev) =>
+        prev || buildDefaultNotificationPreferences(authUser.id, snapshot.business.id)
+      );
+    } finally {
+      setNotificationsLoading(false);
+    }
+  }, [snapshot?.business.id, publicStoreSlug, authUser?.id, apiHeaders]);
+
+  const handleUpdateNotificationPreferences = useCallback(
+    async (patch: Partial<NotificationPreferences>) => {
+      if (!snapshot || !authUser) return;
+      setNotifPreferences((prev) => {
+        const base = prev || buildDefaultNotificationPreferences(authUser.id, snapshot.business.id);
+        return {
+          ...base,
+          ...patch,
+          soundCategories: patch.soundCategories
+            ? { ...base.soundCategories, ...patch.soundCategories }
+            : base.soundCategories,
+          categoryToggles: patch.categoryToggles
+            ? { ...base.categoryToggles, ...patch.categoryToggles }
+            : base.categoryToggles,
+        };
+      });
+      try {
+        const res = await updateNotificationPreferences(apiHeaders, patch);
+        if (res.preferences) {
+          setNotifPreferences(res.preferences);
+        }
+      } catch {
+        // Re-sync cleanly if offline fails
+      }
+    },
+    [snapshot?.business.id, authUser?.id, apiHeaders]
+  );
+
+  const handleMarkNotificationRead = useCallback(
+    async (id: string) => {
+      let decremented = false;
+      setNotifications((prev) =>
+        prev.map((item) => {
+          if (item.id === id && !item.isRead) {
+            decremented = true;
+            return { ...item, isRead: true, readAt: new Date().toISOString() };
+          }
+          return item;
+        })
+      );
+      if (decremented) {
+        setUnreadNotificationCount((prev) => Math.max(0, prev - 1));
+      }
+      try {
+        const res = await markNotificationRead(apiHeaders, id);
+        setNotifications((prev) =>
+          prev.map((item) => (item.id === id ? res.notification : item))
+        );
+      } catch {
+        void loadNotificationState();
+      }
+    },
+    [apiHeaders, loadNotificationState]
+  );
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    const nowIso = new Date().toISOString();
+    setNotifications((prev) => prev.map((item) => (item.isRead ? item : { ...item, isRead: true, readAt: nowIso })));
+    setUnreadNotificationCount(0);
+    try {
+      await markAllNotificationsRead(apiHeaders);
+    } catch {
+      void loadNotificationState();
+    }
+  }, [apiHeaders, loadNotificationState]);
+
+  const handleDeleteNotification = useCallback(
+    async (id: string) => {
+      let wasUnread = false;
+      setNotifications((prev) => {
+        const target = prev.find((item) => item.id === id);
+        if (target && !target.isRead) wasUnread = true;
+        return prev.filter((item) => item.id !== id);
+      });
+      if (wasUnread) {
+        setUnreadNotificationCount((prev) => Math.max(0, prev - 1));
+      }
+      setLiveToastNotifications((prev) => prev.filter((item) => item.id !== id));
+      try {
+        await deleteNotificationRecord(apiHeaders, id);
+      } catch {
+        void loadNotificationState();
+      }
+    },
+    [apiHeaders, loadNotificationState]
+  );
+
+  const handleOpenNotification = useCallback(
+    async (notif: AppNotificationRecord) => {
+      if (!notif.isRead) {
+        void handleMarkNotificationRead(notif.id);
+      }
+      setLiveToastNotifications((prev) => prev.filter((item) => item.id !== notif.id));
+      const targetMod = sanitizeModuleId(notif.targetModule) || 'notifications';
+      setActiveModule(targetMod);
+      if (notif.relatedRecordType === 'reminder' && notif.relatedRecordId) {
+        setHighlightReminderId(notif.relatedRecordId);
+      }
+      if (notif.category === 'orders') {
+        setNewOrderAlerts([]);
+      }
+    },
+    [handleMarkNotificationRead]
+  );
+
+  const handleSendTestNotification = useCallback(async () => {
+    const res = await triggerTestNotification(apiHeaders, { sendPush: true });
+    if (res.notification) {
+      const created = res.notification;
+      setNotifications((prev) => {
+        if (prev.some((n) => n.id === created.id)) return prev;
+        return [created, ...prev];
+      });
+    }
+  }, [apiHeaders]);
+
+  // Real-time authenticated SSE notification stream & workspace notification loading
+  useEffect(() => {
+    if (!snapshot || publicStoreSlug || !authUser || !isOnline) {
+      if (!snapshot || !authUser) {
+        setNotifications([]);
+        setUnreadNotificationCount(0);
+        setNotifPreferences(null);
+        setLiveToastNotifications([]);
+        setOnboardingDismissedSession(false);
+      }
+      return;
+    }
+
+    void loadNotificationState();
+
+    const stream = connectNotificationStream({
+      apiHeaders,
+      onConnected: (info) => {
+        setUnreadNotificationCount(info.unreadCount);
+        if (info.isReconnect) {
+          void fetchNotifications(apiHeaders, {
+            since: lastNotifSyncTsRef.current || undefined,
+            limit: 50,
+          })
+            .then((catchup) => {
+              setUnreadNotificationCount(catchup.unreadCount);
+              if (catchup.notifications.length > 0) {
+                lastNotifSyncTsRef.current = catchup.notifications[0].createdAt;
+                setNotifications((prev) => {
+                  const existing = new Set(prev.map((x) => x.id));
+                  const fresh = catchup.notifications.filter((x) => !existing.has(x.id));
+                  return fresh.length > 0 ? [...fresh, ...prev].slice(0, 150) : prev;
+                });
+              }
+            })
+            .catch(() => {});
+        }
+      },
+      onNotification: (incoming) => {
+        lastNotifSyncTsRef.current = incoming.createdAt;
+        if (incoming.relatedRecordType === 'order' && incoming.relatedRecordId) {
+          sseNotifiedOrderIdsRef.current.add(incoming.relatedRecordId);
+        }
+
+        let isNew = false;
+        setNotifications((prev) => {
+          if (prev.some((n) => n.id === incoming.id)) return prev;
+          isNew = true;
+          return [incoming, ...prev].slice(0, 150);
+        });
+        if (!incoming.isRead) {
+          setUnreadNotificationCount((prev) => (isNew ? prev + 1 : prev));
+        }
+
+        setLiveToastNotifications((prev) => {
+          if (prev.some((x) => x.id === incoming.id)) return prev;
+          return [incoming, ...prev].slice(0, 4);
+        });
+
+        if (incoming.priority !== 'high') {
+          window.setTimeout(() => {
+            setLiveToastNotifications((prev) => prev.filter((x) => x.id !== incoming.id));
+          }, 10000);
+        }
+
+        void playNotificationChime({
+          priority: incoming.priority,
+          category: incoming.category,
+          prefs: notifPreferencesRef.current,
+          notificationId: incoming.id,
+        }).then((chime) => {
+          if (chime.blockedByAutoplay) {
+            setAudioAutoplayBlocked(true);
+          } else if (chime.played) {
+            setAudioAutoplayBlocked(false);
+          }
+        });
+
+        if (
+          typeof document !== 'undefined' &&
+          document.hidden &&
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          window.Notification.permission === 'granted'
+        ) {
+          void showBrowserAlertNotification({
+            title: incoming.title,
+            body: incoming.description,
+            tag: `vv-notif-${incoming.id}`,
+            notificationId: incoming.id,
+            module: incoming.targetModule,
+            relatedRecordId: incoming.relatedRecordId,
+            reminderId: incoming.relatedRecordType === 'reminder' ? incoming.relatedRecordId : null,
+          });
+        }
+
+        if (incoming.category === 'orders') {
+          void apiFetchJson<{ orders?: StorefrontOrderRecord[] }>('/api/orders', {
+            headers: { ...apiHeaders },
+          })
+            .then((res) => {
+              if (Array.isArray(res.orders)) {
+                setSnapshot((prev) => (prev ? { ...prev, orders: res.orders! } : prev));
+              }
+            })
+            .catch(() => {});
+        }
+      },
+    });
+
+    return () => {
+      stream.close();
+    };
+  }, [snapshot?.business.id, snapshot?.mode, publicStoreSlug, authUser?.id, isOnline, apiHeaders, loadNotificationState]);
+
+  // Global due-reminder scheduler (checks every 15s, triggers central hub alert + banner)
   useEffect(() => {
     if (!snapshot || publicStoreSlug) {
       setDueAlertReminders([]);
@@ -1007,23 +1338,31 @@ export function App() {
       const visibleAlerts = dueList.filter((r) => !dismissedReminderIds[r.id]);
       setDueAlertReminders(visibleAlerts);
 
-      let newlyTriggered = false;
+      let newlyTriggeredOffline = false;
       for (const r of dueList) {
         const snoozeBucket = snoozed[r.id] ? String(snoozed[r.id]) : '0';
         const key = `${r.id}:${r.dueDate}:${r.dueTime || '09:00'}:${snoozeBucket}`;
         if (!notified.has(key)) {
           markReminderNotified(key);
-          newlyTriggered = true;
-          void showReminderNotification(
-            `VyapaarVoice Reminder (${r.category})`,
-            `${r.title} · Due ${r.dueDate}${r.dueTime ? ` at ${r.dueTime}` : ''}`,
-            `vv-rem-${r.id}`,
-            r.id
-          );
+          if (isOnline) {
+            void triggerReminderAlert(apiHeaders, r.id, key).catch(() => {});
+          } else {
+            newlyTriggeredOffline = true;
+            void showReminderNotification(
+              `VyapaarVoice Reminder (${r.category})`,
+              `${r.title} · Due ${r.dueDate}${r.dueTime ? ` at ${r.dueTime}` : ''}`,
+              `vv-rem-${r.id}`,
+              r.id
+            );
+          }
         }
       }
-      if (newlyTriggered) {
-        void playReminderChimeDetailed(false).then((res) => {
+      if (newlyTriggeredOffline) {
+        void playNotificationChime({
+          priority: 'normal',
+          category: 'reminders',
+          prefs: notifPreferencesRef.current,
+        }).then((res) => {
           if (res.blockedByAutoplay) {
             setAudioAutoplayBlocked(true);
           } else if (res.played) {
@@ -1036,7 +1375,7 @@ export function App() {
     checkDueReminders();
     const timer = window.setInterval(checkDueReminders, 15000);
     return () => window.clearInterval(timer);
-  }, [snapshot, publicStoreSlug, dismissedReminderIds]);
+  }, [snapshot, publicStoreSlug, dismissedReminderIds, isOnline, apiHeaders]);
 
   // Seed seen order IDs when switching business workspace and poll every 15s for live online orders
   useEffect(() => {
@@ -1073,7 +1412,7 @@ export function App() {
         for (const ord of incoming) {
           if (!knownOrderIdsRef.current.has(ord.id)) {
             knownOrderIdsRef.current.add(ord.id);
-            if (ord.status === 'pending') {
+            if (ord.status === 'pending' && !sseNotifiedOrderIdsRef.current.has(ord.id)) {
               freshPending.push(ord);
             }
           }
@@ -1093,13 +1432,19 @@ export function App() {
             return [...freshPending.filter((x) => !existingIds.has(x.id)), ...prev].slice(0, 5);
           });
           for (const ord of freshPending) {
-            void showReminderNotification(
-              `New Online Order: ${ord.orderCode}`,
-              `${ord.customerName} · ₹${ord.totalAmount.toLocaleString('en-IN')} (${ord.fulfillmentType})`,
-              `vv-order-${ord.id}`
-            );
+            void showBrowserAlertNotification({
+              title: `New Online Order: ${ord.orderCode}`,
+              body: `${ord.customerName} · ₹${ord.totalAmount.toLocaleString('en-IN')} (${ord.fulfillmentType})`,
+              tag: `vv-order-${ord.id}`,
+              module: 'orders',
+              relatedRecordId: ord.id,
+            });
           }
-          void playReminderChimeDetailed(false).then((chime) => {
+          void playNotificationChime({
+            priority: 'high',
+            category: 'orders',
+            prefs: notifPreferencesRef.current,
+          }).then((chime) => {
             if (chime.blockedByAutoplay) setAudioAutoplayBlocked(true);
             else if (chime.played) setAudioAutoplayBlocked(false);
           });
@@ -1188,6 +1533,11 @@ export function App() {
     setErrorMsg(null);
     setAuthBannerMsg(null);
     setAuthInfoMsg(null);
+    setNotifications([]);
+    setUnreadNotificationCount(0);
+    setNotifPreferences(null);
+    setLiveToastNotifications([]);
+    setOnboardingDismissedSession(false);
     setActiveModule('overview');
     setAuthInitialView('login');
     setScreenMode('auth');
@@ -1512,6 +1862,23 @@ export function App() {
       );
     }
 
+    if (activeModule === 'notifications') {
+      return (
+        <NotificationsView
+          notifications={notifications}
+          unreadCount={unreadNotificationCount}
+          loading={notificationsLoading}
+          onRefresh={loadNotificationState}
+          onMarkRead={handleMarkNotificationRead}
+          onMarkAllRead={handleMarkAllNotificationsRead}
+          onDelete={handleDeleteNotification}
+          onOpenNotification={handleOpenNotification}
+          onSendTestNotification={handleSendTestNotification}
+          onOpenSettings={() => setActiveModule('settings')}
+        />
+      );
+    }
+
     return (
       <CardStorefrontOpsView
         mode={activeModule}
@@ -1525,6 +1892,10 @@ export function App() {
         onOpenPublicStore={handleOpenPublicStore}
         highlightReminderId={highlightReminderId}
         onClearHighlightReminder={() => setHighlightReminderId(null)}
+        notificationPreferences={notifPreferences}
+        onUpdateNotificationPreferences={handleUpdateNotificationPreferences}
+        onSendTestNotification={handleSendTestNotification}
+        onOpenNotificationHistory={() => setActiveModule('notifications')}
       />
     );
   };
@@ -1556,7 +1927,91 @@ export function App() {
       onSyncNow={() => void handleSyncNow()}
       onRetryOutboxItem={(item) => void handleRetryOutboxItem(item)}
       onDiscardOutboxItem={(id) => void handleDiscardOutboxItem(id)}
+      notifications={notifications}
+      unreadNotificationCount={unreadNotificationCount}
+      onOpenNotification={(notif) => void handleOpenNotification(notif)}
+      onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
+      onMarkAllNotificationsRead={() => void handleMarkAllNotificationsRead()}
+      onViewAllNotifications={() => setActiveModule('notifications')}
     >
+      {snapshot &&
+        !needsBusinessSetup &&
+        !schemaNotReady &&
+        notifPreferences?.onboardingStatus === 'pending' &&
+        !onboardingDismissedSession && (
+          <NotificationOnboardingModal
+            businessName={snapshot.business.name}
+            apiHeaders={apiHeaders}
+            preferences={notifPreferences}
+            diagnosticsPushConfigured={diagnostics?.pushStatus === 'configured'}
+            onSavePreferences={handleUpdateNotificationPreferences}
+            onClose={() => setOnboardingDismissedSession(true)}
+          />
+        )}
+
+      {liveToastNotifications.length > 0 && (
+        <div className="no-print space-y-2">
+          {liveToastNotifications.map((toast) => (
+            <div
+              key={toast.id}
+              className={`rounded-2xl px-4 py-3 border flex flex-wrap items-center justify-between gap-3 text-xs shadow-xs ${
+                toast.priority === 'high'
+                  ? 'vv-surface-apricot border-orange-500 text-[#291D14]'
+                  : 'bg-[#FFFDF5] border-amber-300/90 text-[#291D14]'
+              }`}
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-[#9A3412]">{toast.title}</span>
+                  {toast.priority === 'high' && (
+                    <span className="text-[10px] font-bold uppercase tracking-wide text-red-700">
+                      Priority Alert
+                    </span>
+                  )}
+                </div>
+                <div className="text-[#4A321F] truncate sm:whitespace-normal">{toast.description}</div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {audioAutoplayBlocked && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void playNotificationChime({
+                        priority: toast.priority,
+                        category: toast.category,
+                        prefs: notifPreferencesRef.current,
+                        force: true,
+                      }).then((res) => {
+                        if (res.played) setAudioAutoplayBlocked(false);
+                      });
+                    }}
+                    className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold bg-amber-100 text-amber-950 rounded-lg whitespace-nowrap"
+                  >
+                    Tap to Play Sound
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleOpenNotification(toast)}
+                  className="px-3 py-1.5 min-h-[34px] text-[11px] font-semibold text-white vv-amber-glow rounded-lg whitespace-nowrap"
+                >
+                  {toast.category === 'orders' ? 'View Order' : 'Open'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLiveToastNotifications((prev) => prev.filter((item) => item.id !== toast.id))
+                  }
+                  className="px-2 py-1.5 min-h-[34px] text-[11px] text-[#6E4E37] hover:text-[#291D14]"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       {newOrderAlerts.length > 0 && (
         <div className="no-print vv-surface-apricot border border-orange-400/90 rounded-2xl px-4 py-3 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">

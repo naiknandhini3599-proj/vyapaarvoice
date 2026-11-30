@@ -69,7 +69,20 @@ const POSTGRES_REPOSITORY: DbRepository = {
   dbSavePushSubscription: pgDb.dbSavePushSubscription,
   dbRemovePushSubscription: pgDb.dbRemovePushSubscription,
   dbListPushSubscriptionsForBusiness: pgDb.dbListPushSubscriptionsForBusiness,
+  dbListPushSubscriptionDevices: pgDb.dbListPushSubscriptionDevices,
+  dbRemovePushSubscriptionById: pgDb.dbRemovePushSubscriptionById,
+  dbListBusinessRecipientUserIds: pgDb.dbListBusinessRecipientUserIds,
+  dbListNotifications: pgDb.dbListNotifications,
+  dbCreateNotification: pgDb.dbCreateNotification,
+  dbUpdateNotificationDeliveryStatus: pgDb.dbUpdateNotificationDeliveryStatus,
+  dbMarkNotificationRead: pgDb.dbMarkNotificationRead,
+  dbMarkAllNotificationsRead: pgDb.dbMarkAllNotificationsRead,
+  dbDeleteNotification: pgDb.dbDeleteNotification,
+  dbGetNotificationPreferencesForRecipient: pgDb.dbGetNotificationPreferencesForRecipient,
+  dbGetNotificationPreferences: pgDb.dbGetNotificationPreferences,
+  dbUpsertNotificationPreferences: pgDb.dbUpsertNotificationPreferences,
   dbListDuePushJobs: pgDb.dbListDuePushJobs,
+  dbListProductsForBusiness: pgDb.dbListProductsForBusiness,
 };
 
 const MONGO_REPOSITORY: DbRepository = {
@@ -114,7 +127,20 @@ const MONGO_REPOSITORY: DbRepository = {
   dbSavePushSubscription: mongoDb.dbSavePushSubscription,
   dbRemovePushSubscription: mongoDb.dbRemovePushSubscription,
   dbListPushSubscriptionsForBusiness: mongoDb.dbListPushSubscriptionsForBusiness,
+  dbListPushSubscriptionDevices: mongoDb.dbListPushSubscriptionDevices,
+  dbRemovePushSubscriptionById: mongoDb.dbRemovePushSubscriptionById,
+  dbListBusinessRecipientUserIds: mongoDb.dbListBusinessRecipientUserIds,
+  dbListNotifications: mongoDb.dbListNotifications,
+  dbCreateNotification: mongoDb.dbCreateNotification,
+  dbUpdateNotificationDeliveryStatus: mongoDb.dbUpdateNotificationDeliveryStatus,
+  dbMarkNotificationRead: mongoDb.dbMarkNotificationRead,
+  dbMarkAllNotificationsRead: mongoDb.dbMarkAllNotificationsRead,
+  dbDeleteNotification: mongoDb.dbDeleteNotification,
+  dbGetNotificationPreferencesForRecipient: mongoDb.dbGetNotificationPreferencesForRecipient,
+  dbGetNotificationPreferences: mongoDb.dbGetNotificationPreferences,
+  dbUpsertNotificationPreferences: mongoDb.dbUpsertNotificationPreferences,
   dbListDuePushJobs: mongoDb.dbListDuePushJobs,
+  dbListProductsForBusiness: mongoDb.dbListProductsForBusiness,
 };
 
 export function getRepositoryForBackend(backend: DatabaseBackend): DbRepository {
@@ -312,5 +338,32 @@ export const dbRemovePushSubscription: DbRepository['dbRemovePushSubscription'] 
   getActiveRepository().dbRemovePushSubscription(...args);
 export const dbListPushSubscriptionsForBusiness: DbRepository['dbListPushSubscriptionsForBusiness'] = (...args) =>
   getActiveRepository().dbListPushSubscriptionsForBusiness(...args);
+export const dbListPushSubscriptionDevices: DbRepository['dbListPushSubscriptionDevices'] = (...args) =>
+  getActiveRepository().dbListPushSubscriptionDevices(...args);
+export const dbRemovePushSubscriptionById: DbRepository['dbRemovePushSubscriptionById'] = (...args) =>
+  getActiveRepository().dbRemovePushSubscriptionById(...args);
+export const dbListBusinessRecipientUserIds: DbRepository['dbListBusinessRecipientUserIds'] = (...args) =>
+  getActiveRepository().dbListBusinessRecipientUserIds(...args);
+export const dbListNotifications: DbRepository['dbListNotifications'] = (...args) =>
+  getActiveRepository().dbListNotifications(...args);
+export const dbCreateNotification: DbRepository['dbCreateNotification'] = (...args) =>
+  getActiveRepository().dbCreateNotification(...args);
+export const dbUpdateNotificationDeliveryStatus: DbRepository['dbUpdateNotificationDeliveryStatus'] = (...args) =>
+  getActiveRepository().dbUpdateNotificationDeliveryStatus(...args);
+export const dbMarkNotificationRead: DbRepository['dbMarkNotificationRead'] = (...args) =>
+  getActiveRepository().dbMarkNotificationRead(...args);
+export const dbMarkAllNotificationsRead: DbRepository['dbMarkAllNotificationsRead'] = (...args) =>
+  getActiveRepository().dbMarkAllNotificationsRead(...args);
+export const dbDeleteNotification: DbRepository['dbDeleteNotification'] = (...args) =>
+  getActiveRepository().dbDeleteNotification(...args);
+export const dbGetNotificationPreferencesForRecipient: DbRepository['dbGetNotificationPreferencesForRecipient'] = (
+  ...args
+) => getActiveRepository().dbGetNotificationPreferencesForRecipient(...args);
+export const dbGetNotificationPreferences: DbRepository['dbGetNotificationPreferences'] = (...args) =>
+  getActiveRepository().dbGetNotificationPreferences(...args);
+export const dbUpsertNotificationPreferences: DbRepository['dbUpsertNotificationPreferences'] = (...args) =>
+  getActiveRepository().dbUpsertNotificationPreferences(...args);
 export const dbListDuePushJobs: DbRepository['dbListDuePushJobs'] = (...args) =>
   getActiveRepository().dbListDuePushJobs(...args);
+export const dbListProductsForBusiness: DbRepository['dbListProductsForBusiness'] = (...args) =>
+  getActiveRepository().dbListProductsForBusiness(...args);

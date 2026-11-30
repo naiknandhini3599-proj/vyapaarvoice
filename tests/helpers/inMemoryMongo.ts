@@ -199,6 +199,23 @@ class InMemoryCollection {
     return { acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
   }
 
+  async updateMany(filter: Filter<Document>, update: UpdateFilter<Document>) {
+    const rows = this.rows();
+    const u = update as { $set?: Document };
+    let matchedCount = 0;
+    let modifiedCount = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (!matchesFilter(rows[i], filter)) continue;
+      matchedCount += 1;
+      const updated = cloneDoc(rows[i]);
+      if (u.$set) Object.assign(updated, cloneDoc(u.$set));
+      this.enforceUniqueIndexes(updated, i);
+      rows[i] = updated;
+      modifiedCount += 1;
+    }
+    return { acknowledged: true, matchedCount, modifiedCount };
+  }
+
   async deleteOne(filter: Filter<Document>) {
     const rows = this.rows();
     const idx = rows.findIndex((d) => matchesFilter(d, filter));

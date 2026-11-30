@@ -6,6 +6,7 @@ import {
   Bell,
   BookOpen,
   Bot,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   ClipboardList,
@@ -15,6 +16,7 @@ import {
   FileSpreadsheet,
   FileText,
   Globe,
+  Inbox,
   IndianRupee,
   LayoutDashboard,
   Loader2,
@@ -42,12 +44,14 @@ import {
 } from 'lucide-react';
 import type {
   AppModuleId,
+  AppNotificationRecord,
   AuthorizedBusinessSummary,
   AuthUserProfile,
   LanguageCode,
 } from '../../shared/types.ts';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../i18n/translations.ts';
 import type { OfflineMutationItem } from '../lib/offlineDb.ts';
+import { formatRelativeNotificationTime, getCategoryIcon } from './NotificationsView.tsx';
 import { VyapaarLogo } from './VyapaarLogo.tsx';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -175,6 +179,12 @@ interface LayoutShellProps {
   onSyncNow?: () => void;
   onRetryOutboxItem?: (item: OfflineMutationItem) => void;
   onDiscardOutboxItem?: (id: string) => void;
+  notifications?: AppNotificationRecord[];
+  unreadNotificationCount?: number;
+  onOpenNotification?: (notification: AppNotificationRecord) => void;
+  onMarkNotificationRead?: (id: string) => void;
+  onMarkAllNotificationsRead?: () => void;
+  onViewAllNotifications?: () => void;
   children: React.ReactNode;
 }
 
@@ -235,6 +245,7 @@ const NAV_GROUPS: NavGroupDef[] = [
   {
     key: 'account',
     items: [
+      { id: 'notifications', icon: Inbox },
       { id: 'reminders', icon: Bell },
       { id: 'feedback', icon: MessageSquare },
       { id: 'profile', icon: Store },
@@ -262,11 +273,39 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   onSyncNow,
   onRetryOutboxItem,
   onDiscardOutboxItem,
+  notifications = [],
+  unreadNotificationCount = 0,
+  onOpenNotification,
+  onMarkNotificationRead,
+  onMarkAllNotificationsRead,
+  onViewAllNotifications,
   children,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showSyncDrawer, setShowSyncDrawer] = useState(false);
+  const [showNotifPopover, setShowNotifPopover] = useState(false);
+  const notifContainerRef = React.useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showNotifPopover) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (notifContainerRef.current && !notifContainerRef.current.contains(ev.target as Node)) {
+        setShowNotifPopover(false);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setShowNotifPopover(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showNotifPopover]);
 
   const toggleGroup = (key: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -295,7 +334,12 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 {group.items.map((item) => {
                   const Icon = item.icon;
                   const active = activeModule === item.id;
-                  const showOrderBadge = item.id === 'orders' && pendingOrderCount > 0;
+                  const badgeCount =
+                    item.id === 'orders'
+                      ? pendingOrderCount
+                      : item.id === 'notifications'
+                        ? unreadNotificationCount
+                        : 0;
                   return (
                     <button
                       key={item.id}
@@ -314,13 +358,13 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                         <Icon className="w-4 h-4 shrink-0" />
                         <span className="truncate">{t.nav[item.id]}</span>
                       </span>
-                      {showOrderBadge && (
+                      {badgeCount > 0 && (
                         <span
                           className={`px-1.5 py-0.5 text-[10px] font-bold rounded-full tabular-nums ${
                             active ? 'bg-white text-orange-700' : 'bg-orange-600 text-white'
                           }`}
                         >
-                          {pendingOrderCount}
+                          {badgeCount > 99 ? '99+' : badgeCount}
                         </span>
                       )}
                     </button>
@@ -484,6 +528,136 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 </>
               )}
             </button>
+
+            {/* Notification Centre Bell & Dropdown */}
+            <div ref={notifContainerRef} className="relative">
+              <button
+                type="button"
+                aria-label="Notifications"
+                aria-expanded={showNotifPopover}
+                onClick={() => setShowNotifPopover((prev) => !prev)}
+                className="relative inline-flex items-center justify-center min-w-[40px] min-h-[40px] px-2.5 py-2 bg-[#FFFDF4] border border-amber-300/80 text-[#3B2313] hover:bg-[#FEF3C7] rounded-xl shadow-xs transition-colors shrink-0"
+              >
+                <Bell className="w-4 h-4 text-orange-600" />
+                {unreadNotificationCount > 0 && (
+                  <span className="ml-1 px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-orange-600 text-white tabular-nums leading-none">
+                    {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                  </span>
+                )}
+              </button>
+
+              {showNotifPopover && (
+                <div className="absolute right-0 mt-2 w-[330px] sm:w-[390px] max-w-[92vw] vv-surface-3d rounded-2xl border border-amber-300/80 shadow-xl z-50 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-amber-200/70 flex items-center justify-between gap-2 bg-[#FFFDF5]">
+                    <div>
+                      <div className="text-xs font-bold text-[#291D14]">
+                        Notifications {unreadNotificationCount > 0 ? `(${unreadNotificationCount} unread)` : ''}
+                      </div>
+                      <div className="text-[11px] text-[#6E4E37]">Recent real-time shop alerts</div>
+                    </div>
+                    {unreadNotificationCount > 0 && onMarkAllNotificationsRead && (
+                      <button
+                        type="button"
+                        onClick={() => onMarkAllNotificationsRead()}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C2410C] hover:underline whitespace-nowrap shrink-0"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5" />
+                        <span>Mark all read</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-80 overflow-y-auto divide-y divide-amber-100/80 bg-[#FFFDF5]">
+                    {notifications.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-[#6E4E37]">
+                        No alerts yet. Real-time updates for orders, payments, and stock will appear here.
+                      </div>
+                    ) : (
+                      notifications.slice(0, 8).map((item) => {
+                        const Icon = getCategoryIcon(item.category);
+                        return (
+                          <div
+                            key={item.id}
+                            className={`px-3.5 py-2.5 flex items-start gap-2.5 transition-colors hover:bg-amber-50/70 ${
+                              !item.isRead ? 'bg-[#FFF7E0]' : ''
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onOpenNotification?.(item);
+                                setShowNotifPopover(false);
+                              }}
+                              className="flex-1 flex items-start gap-2.5 text-left min-w-0"
+                            >
+                              <div
+                                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                                  item.priority === 'high' && !item.isRead
+                                    ? 'vv-amber-glow text-white'
+                                    : 'bg-amber-100 text-orange-700'
+                                }`}
+                              >
+                                <Icon className="w-3.5 h-3.5" />
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-bold text-[#291D14] truncate">{item.title}</span>
+                                  {!item.isRead && (
+                                    <span className="text-[10px] font-bold text-orange-700 shrink-0">New</span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-[#4A321F] line-clamp-2 leading-snug">
+                                  {item.description}
+                                </p>
+                                <div className="text-[10px] text-[#6E4E37] tabular-nums">
+                                  {formatRelativeNotificationTime(item.createdAt)}
+                                </div>
+                              </div>
+                            </button>
+                            {!item.isRead && onMarkNotificationRead && (
+                              <button
+                                type="button"
+                                title="Mark read"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onMarkNotificationRead(item.id);
+                                }}
+                                className="px-1.5 py-1 text-[10px] font-semibold text-[#9A3412] hover:bg-amber-100 rounded-md shrink-0"
+                              >
+                                Read
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="px-4 py-2.5 border-t border-amber-200/70 bg-[#FFF8EB] flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onViewAllNotifications?.();
+                        setShowNotifPopover(false);
+                      }}
+                      className="text-xs font-bold text-[#C2410C] hover:underline"
+                    >
+                      View All Notifications
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectModule('settings');
+                        setShowNotifPopover(false);
+                      }}
+                      className="text-[11px] font-medium text-[#5C4328] hover:text-[#291D14]"
+                    >
+                      Alert Settings
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
 
             <PWAInstallButton />
 

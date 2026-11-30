@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp, isViteHmrDisabled } from './server/app.ts';
 import { getDemoWorkspaceSnapshot } from './server/demoStore.ts';
-import { closeMongoConnection, dbListDuePushJobs } from './server/db/index.ts';
+import { closeMongoConnection, dbListDuePushJobs, getActiveRepository } from './server/db/index.ts';
 import {
   initPushService,
   listLocalPushSubscriptions,
@@ -12,6 +12,7 @@ import {
   startReminderPushScheduler,
   stopReminderPushScheduler,
 } from './server/push.ts';
+import { createNotificationHub } from './server/notifications.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -311,23 +312,36 @@ export class ErrorOverlay {
 
   try {
     initPushService();
-    startReminderPushScheduler(async () => {
-      const jobs = [];
-      const demoSnap = getDemoWorkspaceSnapshot();
-      const demoSubs = listLocalPushSubscriptions(demoSnap.business.id);
-      if (demoSubs.length > 0) {
-        jobs.push({
-          businessId: demoSnap.business.id,
-          businessName: demoSnap.business.name,
-          reminders: demoSnap.reminders,
-          subscriptions: demoSubs,
-          onExpired: removeLocalPushSubscription,
+    const notifHub = createNotificationHub(getActiveRepository());
+    startReminderPushScheduler(
+      async () => {
+        const jobs = [];
+        const demoSnap = getDemoWorkspaceSnapshot();
+        const demoSubs = listLocalPushSubscriptions(demoSnap.business.id);
+        if (demoSubs.length > 0) {
+          jobs.push({
+            businessId: demoSnap.business.id,
+            businessName: demoSnap.business.name,
+            reminders: demoSnap.reminders,
+            subscriptions: demoSubs,
+            onExpired: removeLocalPushSubscription,
+          });
+        }
+        const dbJobs = await dbListDuePushJobs();
+        jobs.push(...dbJobs);
+        return jobs;
+      },
+      async ({ businessId, businessName }, reminder) => {
+        const demoSnap = getDemoWorkspaceSnapshot();
+        const mode = businessId === demoSnap.business.id ? 'demo' : 'supabase';
+        await notifHub.notifyReminderDue({
+          mode,
+          businessId,
+          businessName,
+          reminder,
         });
       }
-      const dbJobs = await dbListDuePushJobs();
-      jobs.push(...dbJobs);
-      return jobs;
-    });
+    );
   } catch (pushErr) {
     console.warn(
       '[push] Push initialization skipped:',

@@ -83,5 +83,18 @@ export interface DbRepository {
   dbSavePushSubscription: typeof pgDb.dbSavePushSubscription;
   dbRemovePushSubscription: typeof pgDb.dbRemovePushSubscription;
   dbListPushSubscriptionsForBusiness: typeof pgDb.dbListPushSubscriptionsForBusiness;
+  dbListPushSubscriptionDevices: typeof pgDb.dbListPushSubscriptionDevices;
+  dbRemovePushSubscriptionById: typeof pgDb.dbRemovePushSubscriptionById;
+  dbListBusinessRecipientUserIds: typeof pgDb.dbListBusinessRecipientUserIds;
+  dbListNotifications: typeof pgDb.dbListNotifications;
+  dbCreateNotification: typeof pgDb.dbCreateNotification;
+  dbUpdateNotificationDeliveryStatus: typeof pgDb.dbUpdateNotificationDeliveryStatus;
+  dbMarkNotificationRead: typeof pgDb.dbMarkNotificationRead;
+  dbMarkAllNotificationsRead: typeof pgDb.dbMarkAllNotificationsRead;
+  dbDeleteNotification: typeof pgDb.dbDeleteNotification;
+  dbGetNotificationPreferencesForRecipient: typeof pgDb.dbGetNotificationPreferencesForRecipient;
+  dbGetNotificationPreferences: typeof pgDb.dbGetNotificationPreferences;
+  dbUpsertNotificationPreferences: typeof pgDb.dbUpsertNotificationPreferences;
   dbListDuePushJobs: typeof pgDb.dbListDuePushJobs;
+  dbListProductsForBusiness: typeof pgDb.dbListProductsForBusiness;
 }

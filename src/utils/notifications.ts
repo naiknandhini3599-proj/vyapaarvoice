@@ -1,9 +1,18 @@
-import type { BusinessReminderRecord } from '../../shared/types.ts';
+import type {
+  AppModuleId,
+  BusinessReminderRecord,
+  NotificationCategory,
+  NotificationPreferences,
+  NotificationPriority,
+} from '../../shared/types.ts';
+import { deriveDeviceLabel } from '../../shared/notifications.ts';
 import { apiFetchJson } from '../lib/api.ts';
 
 const SOUND_MUTE_KEY = 'vv_reminder_sound_muted';
 const SNOOZED_MAP_KEY = 'vv_reminder_snoozed';
 const NOTIFIED_SET_KEY = 'vv_reminder_notified';
+
+const playedNotificationIds = new Set<string>();
 
 export function isReminderSoundMuted(): boolean {
   if (typeof window === 'undefined') return false;
@@ -48,15 +57,55 @@ export function markReminderNotified(key: string): void {
   window.localStorage.setItem(NOTIFIED_SET_KEY, JSON.stringify(Array.from(set).slice(-100)));
 }
 
-export async function playReminderChimeDetailed(
-  ignoreMute = false
-): Promise<{ played: boolean; blockedByAutoplay: boolean; reason?: string }> {
-  if (!ignoreMute && isReminderSoundMuted()) {
-    return { played: false, blockedByAutoplay: false, reason: 'muted' };
+function shouldPlayCategorySound(
+  category: NotificationCategory | undefined,
+  prefs?: NotificationPreferences | null
+): boolean {
+  if (!prefs) return true;
+  if (!prefs.soundEnabled) return false;
+  if (prefs.volume <= 0) return false;
+  if (!category) return true;
+  if (category === 'orders') return prefs.soundCategories.orders;
+  if (category === 'payments') return prefs.soundCategories.payments;
+  if (category === 'reminders') return prefs.soundCategories.reminders;
+  if (category === 'inventory') return prefs.soundCategories.inventory;
+  return true;
+}
+
+export async function playNotificationChime(options?: {
+  priority?: NotificationPriority;
+  category?: NotificationCategory;
+  prefs?: NotificationPreferences | null;
+  force?: boolean;
+  notificationId?: string;
+}): Promise<{ played: boolean; blockedByAutoplay: boolean; skipped?: boolean; reason?: string }> {
+  const force = Boolean(options?.force);
+  const notifId = options?.notificationId;
+  if (notifId && !force) {
+    if (playedNotificationIds.has(notifId)) {
+      return { played: false, blockedByAutoplay: false, skipped: true, reason: 'duplicate' };
+    }
+    playedNotificationIds.add(notifId);
+    if (playedNotificationIds.size > 300) {
+      const oldest = playedNotificationIds.values().next().value;
+      if (oldest) playedNotificationIds.delete(oldest);
+    }
   }
+
+  if (!force) {
+    if (options?.prefs) {
+      if (!shouldPlayCategorySound(options.category, options.prefs)) {
+        return { played: false, blockedByAutoplay: false, skipped: true, reason: 'muted_by_preferences' };
+      }
+    } else if (isReminderSoundMuted()) {
+      return { played: false, blockedByAutoplay: false, skipped: true, reason: 'muted' };
+    }
+  }
+
   if (typeof window === 'undefined') {
     return { played: false, blockedByAutoplay: false, reason: 'no_window' };
   }
+
   try {
     const AudioCtx =
       window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -75,30 +124,55 @@ export async function playReminderChimeDetailed(
         reason: 'Browser paused audio until you interact with the page.',
       };
     }
+
+    const volumePct = typeof options?.prefs?.volume === 'number' ? options.prefs.volume : 80;
+    const clampedPct = Math.max(5, Math.min(100, volumePct));
+    const peakGain = (clampedPct / 100) * 0.22;
+
     const now = ctx.currentTime;
-    const playTone = (freq: number, start: number, duration: number) => {
+    const playTone = (freq: number, start: number, duration: number, type: OscillatorType = 'sine') => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = 'sine';
+      osc.type = type;
       osc.frequency.setValueAtTime(freq, start);
       gain.gain.setValueAtTime(0.001, start);
-      gain.gain.exponentialRampToValueAtTime(0.18, start + 0.03);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.01, peakGain), start + 0.025);
       gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start(start);
       osc.stop(start + duration);
     };
-    playTone(659.25, now, 0.22); // E5
-    playTone(880.0, now + 0.2, 0.35); // A5
+
+    if (options?.priority === 'high') {
+      // Bright urgent three-tone alert chime (G5 -> B5 -> D6)
+      playTone(783.99, now, 0.16, 'triangle');
+      playTone(987.77, now + 0.14, 0.18, 'triangle');
+      playTone(1174.66, now + 0.29, 0.34, 'sine');
+    } else {
+      // Warm gentle two-tone chime (E5 -> A5)
+      playTone(659.25, now, 0.2, 'sine');
+      playTone(880.0, now + 0.18, 0.32, 'sine');
+    }
+
     window.setTimeout(() => {
       ctx.close().catch(() => {});
-    }, 900);
+    }, 950);
     return { played: true, blockedByAutoplay: false };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Autoplay blocked';
     return { played: false, blockedByAutoplay: true, reason: msg };
   }
+}
+
+export async function playReminderChimeDetailed(
+  ignoreMute = false
+): Promise<{ played: boolean; blockedByAutoplay: boolean; reason?: string }> {
+  return playNotificationChime({
+    priority: 'normal',
+    category: 'reminders',
+    force: ignoreMute,
+  });
 }
 
 export async function playReminderChime(ignoreMute = false): Promise<boolean> {
@@ -127,10 +201,156 @@ export function getBrowserNotificationPermission(): NotificationPermission | 'un
   return window.Notification.permission;
 }
 
+export interface NotificationPermissionUiState {
+  permission: NotificationPermission | 'unsupported';
+  label:
+    | 'Notifications Enabled'
+    | 'Notifications Not Yet Enabled'
+    | 'Notifications Blocked by Browser'
+    | 'Browser Notifications Not Supported';
+  description: string;
+}
+
+export function getNotificationPermissionUiState(): NotificationPermissionUiState {
+  const permission = getBrowserNotificationPermission();
+  if (permission === 'granted') {
+    return {
+      permission,
+      label: 'Notifications Enabled',
+      description: 'Your browser allows native alerts from VyapaarVoice when important updates happen.',
+    };
+  }
+  if (permission === 'denied') {
+    return {
+      permission,
+      label: 'Notifications Blocked by Browser',
+      description:
+        'Browser notifications are currently blocked. You can enable them from your browser\'s site settings.',
+    };
+  }
+  if (permission === 'default') {
+    return {
+      permission,
+      label: 'Notifications Not Yet Enabled',
+      description: 'Allow notifications to get instant order, payment, reminder, and low-stock desktop/mobile alerts.',
+    };
+  }
+  return {
+    permission: 'unsupported',
+    label: 'Browser Notifications Not Supported',
+    description:
+      'This browser or window does not support native Notification APIs. In-app alerts and sound chimes still work.',
+  };
+}
+
+export interface BrowserInstructionItem {
+  browser: string;
+  steps: string[];
+}
+
+export function getBrowserEnableNotificationSteps(): BrowserInstructionItem[] {
+  return [
+    {
+      browser: 'Chrome / Edge (Desktop)',
+      steps: [
+        'Click the Lock or Tune (Site Information) icon on the left side of the address bar.',
+        'Find "Notifications" in the permissions list and change it from "Block" to "Allow".',
+        'Reload or return to this tab — VyapaarVoice will detect the updated permission automatically.',
+      ],
+    },
+    {
+      browser: 'Safari (macOS)',
+      steps: [
+        'Open Safari → Settings (or Preferences) → Websites tab → Notifications.',
+        'Locate this site in the list and switch its permission from "Deny" to "Allow".',
+      ],
+    },
+    {
+      browser: 'Firefox (Desktop)',
+      steps: [
+        'Click the Lock / Shield icon in the address bar next to the URL.',
+        'Click the "x" next to "Blocked" beside Notifications, then refresh and click Enable Notifications.',
+      ],
+    },
+    {
+      browser: 'Mobile Chrome / Android PWA',
+      steps: [
+        'Tap the Tune / Lock icon in Chrome\'s address bar → Permissions → Notifications → Allow.',
+        'If using an installed app icon, open Android App Info → Notifications → Enable All VyapaarVoice notifications.',
+      ],
+    },
+  ];
+}
+
 export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
   if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
   await ensureNotificationServiceWorker();
   return window.Notification.requestPermission();
+}
+
+export async function showBrowserAlertNotification(options: {
+  title: string;
+  body: string;
+  tag: string;
+  url?: string;
+  notificationId?: string;
+  module?: AppModuleId;
+  relatedRecordId?: string | null;
+  reminderId?: string | null;
+}): Promise<boolean> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (window.Notification.permission !== 'granted') return false;
+  const targetModule = options.module || (options.reminderId ? 'reminders' : 'notifications');
+  const targetUrl =
+    options.url ||
+    (options.reminderId
+      ? `/?module=reminders&reminderId=${encodeURIComponent(options.reminderId)}`
+      : `/?module=${encodeURIComponent(targetModule)}${
+          options.relatedRecordId ? `&recordId=${encodeURIComponent(options.relatedRecordId)}` : ''
+        }`);
+
+  try {
+    const reg = await ensureNotificationServiceWorker();
+    if (reg && 'showNotification' in reg) {
+      await reg.showNotification(options.title, {
+        body: options.body,
+        tag: options.tag,
+        icon: '/pwa-192x192.png',
+        badge: '/pwa-192x192.png',
+        data: {
+          url: targetUrl,
+          module: targetModule,
+          notificationId: options.notificationId || null,
+          reminderId: options.reminderId || null,
+          relatedRecordId: options.relatedRecordId || null,
+        },
+      });
+      return true;
+    }
+    const notif = new window.Notification(options.title, {
+      body: options.body,
+      tag: options.tag,
+      icon: '/pwa-192x192.png',
+    });
+    notif.onclick = () => {
+      window.focus();
+      window.history.pushState({}, '', targetUrl);
+      window.dispatchEvent(
+        new CustomEvent('vv-navigate-notification', {
+          detail: {
+            url: targetUrl,
+            module: targetModule,
+            notificationId: options.notificationId || null,
+            reminderId: options.reminderId || null,
+            recordId: options.relatedRecordId || null,
+          },
+        })
+      );
+    };
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function showReminderNotification(
@@ -139,33 +359,13 @@ export async function showReminderNotification(
   tag: string,
   reminderId?: string
 ): Promise<boolean> {
-  if (typeof window === 'undefined' || !('Notification' in window)) return false;
-  if (window.Notification.permission !== 'granted') return false;
-  const targetUrl = reminderId
-    ? `/?module=reminders&reminderId=${encodeURIComponent(reminderId)}`
-    : '/?module=reminders';
-  try {
-    const reg = await ensureNotificationServiceWorker();
-    if (reg && 'showNotification' in reg) {
-      await reg.showNotification(title, {
-        body,
-        tag,
-        icon: '/pwa-192x192.png',
-        badge: '/pwa-192x192.png',
-        data: { url: targetUrl, reminderId: reminderId || null },
-      });
-      return true;
-    }
-    const notif = new window.Notification(title, { body, tag, icon: '/pwa-192x192.png' });
-    notif.onclick = () => {
-      window.focus();
-      window.history.pushState({}, '', targetUrl);
-      window.dispatchEvent(new CustomEvent('vv-navigate-reminder', { detail: { reminderId: reminderId || null } }));
-    };
-    return true;
-  } catch {
-    return false;
-  }
+  return showBrowserAlertNotification({
+    title,
+    body,
+    tag,
+    module: 'reminders',
+    reminderId: reminderId || null,
+  });
 }
 
 export function isReminderDueNow(reminder: BusinessReminderRecord, nowMs = Date.now()): boolean {
@@ -243,7 +443,8 @@ export async function subscribeBrowserToPush(apiHeaders: Record<string, string>)
       return {
         subscribed: false,
         permission,
-        error: 'Production Service Worker (/sw.js) is not active yet. Open the built production app to enable Background Web Push.',
+        error:
+          'Production Service Worker (/sw.js) is not active yet. Open the built production app to enable Background Web Push.',
       };
     }
     let sub = await reg.pushManager.getSubscription();
@@ -261,6 +462,7 @@ export async function subscribeBrowserToPush(apiHeaders: Record<string, string>)
       body: JSON.stringify({
         endpoint: sub.endpoint,
         keys: subJson.keys,
+        deviceLabel: deriveDeviceLabel(typeof navigator !== 'undefined' ? navigator.userAgent : ''),
       }),
     });
     return { subscribed: true, permission };
@@ -298,4 +500,3 @@ export async function sendTestPushNotification(apiHeaders: Record<string, string
     headers: { ...apiHeaders },
   });
 }
-

@@ -5,6 +5,8 @@ import type {
   AccountingIssue,
   AiConversationRecord,
   AiMessageRecord,
+  AppModuleId,
+  AppNotificationRecord,
   BulkImportResult,
   BulkProductImportRow,
   BusinessCardRecord,
@@ -17,6 +19,10 @@ import type {
   FeedbackRequestRecord,
   IssueReportRecord,
   LanguageCode,
+  NotificationCategory,
+  NotificationDeliveryStatus,
+  NotificationPreferences,
+  NotificationPriority,
   PaymentMode,
   PaymentRecord,
   ProductRecord,
@@ -33,6 +39,10 @@ import type {
   SupportTicketItem,
   AuditLogRecord,
 } from '../shared/types.ts';
+import {
+  buildDefaultNotificationPreferences,
+  normalizeNotificationPreferences,
+} from '../shared/notifications.ts';
 import {
   calculateLineTotal,
   calculateOutstandingCredit,
@@ -63,8 +73,8 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-const DEMO_BIZ_ID = 'demo-business-001';
-const DEMO_USER_ID = 'demo-user-001';
+export const DEMO_BIZ_ID = 'demo-business-001';
+export const DEMO_USER_ID = 'demo-user-001';
 
 interface DemoRawState {
   business: BusinessProfile;
@@ -83,6 +93,8 @@ interface DemoRawState {
   feedbackRequests: FeedbackRequestRecord[];
   issueReports: IssueReportRecord[];
   auditLogs: AuditLogRecord[];
+  appNotifications?: AppNotificationRecord[];
+  notificationPreferences?: NotificationPreferences;
 }
 
 const demoState: DemoRawState = {
@@ -732,6 +744,14 @@ function hydrateDemoStateFromDisk() {
     if (Array.isArray(parsed.feedbackRequests)) demoState.feedbackRequests = parsed.feedbackRequests;
     if (Array.isArray(parsed.issueReports)) demoState.issueReports = parsed.issueReports;
     if (Array.isArray(parsed.auditLogs)) demoState.auditLogs = parsed.auditLogs;
+    if (Array.isArray(parsed.appNotifications)) demoState.appNotifications = parsed.appNotifications;
+    if (parsed.notificationPreferences) {
+      demoState.notificationPreferences = normalizeNotificationPreferences(
+        parsed.notificationPreferences,
+        DEMO_USER_ID,
+        DEMO_BIZ_ID
+      );
+    }
   } catch (err) {
     console.warn('[VyapaarVoice] Failed to load persisted local workspace state:', err);
   }
@@ -2710,3 +2730,173 @@ export function demoUpdateOrderStatus(
   persistDemoStateToDisk();
   return getDemoWorkspaceSnapshot();
 }
+
+export function demoListNotifications(options: {
+  status?: 'all' | 'unread' | 'read';
+  category?: string;
+  search?: string;
+  since?: string;
+  limit?: number;
+} = {}): { notifications: AppNotificationRecord[]; unreadCount: number } {
+  if (!Array.isArray(demoState.appNotifications)) demoState.appNotifications = [];
+  const allForBiz = demoState.appNotifications.filter(
+    (n) => n.businessId === DEMO_BIZ_ID && n.userId === DEMO_USER_ID
+  );
+  const unreadCount = allForBiz.filter((n) => !n.isRead).length;
+  let filtered = [...allForBiz];
+  if (options.status === 'unread') filtered = filtered.filter((n) => !n.isRead);
+  else if (options.status === 'read') filtered = filtered.filter((n) => n.isRead);
+  if (options.category && options.category !== 'all') {
+    filtered = filtered.filter((n) => n.category === options.category);
+  }
+  if (options.since) {
+    filtered = filtered.filter((n) => n.createdAt > options.since!);
+  }
+  const search = (options.search || '').trim().toLowerCase();
+  if (search) {
+    filtered = filtered.filter(
+      (n) =>
+        n.title.toLowerCase().includes(search) ||
+        n.description.toLowerCase().includes(search) ||
+        n.category.toLowerCase().includes(search)
+    );
+  }
+  filtered.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const limit = Math.max(1, Math.min(200, Number(options.limit || 100)));
+  return {
+    notifications: filtered.slice(0, limit),
+    unreadCount,
+  };
+}
+
+export function demoCreateNotification(input: {
+  businessId?: string;
+  userId?: string;
+  eventType: string;
+  eventKey: string;
+  category: NotificationCategory;
+  title: string;
+  description: string;
+  relatedRecordId?: string | null;
+  relatedRecordType?: string | null;
+  targetModule: AppModuleId;
+  priority: NotificationPriority;
+  deliveryStatus?: NotificationDeliveryStatus;
+  metadata?: Record<string, unknown>;
+}): { notification: AppNotificationRecord; created: boolean } {
+  if (!Array.isArray(demoState.appNotifications)) demoState.appNotifications = [];
+  const bizId = input.businessId || DEMO_BIZ_ID;
+  const userId = input.userId || DEMO_USER_ID;
+  const existing = demoState.appNotifications.find(
+    (n) => n.businessId === bizId && n.userId === userId && n.eventKey === input.eventKey
+  );
+  if (existing) {
+    return { notification: existing, created: false };
+  }
+  const now = new Date().toISOString();
+  const record: AppNotificationRecord = {
+    id: makeId('notif'),
+    userId,
+    businessId: bizId,
+    eventType: input.eventType,
+    eventKey: input.eventKey,
+    category: input.category,
+    title: input.title,
+    description: input.description,
+    relatedRecordId: input.relatedRecordId ?? null,
+    relatedRecordType: input.relatedRecordType ?? null,
+    targetModule: input.targetModule,
+    priority: input.priority,
+    isRead: false,
+    createdAt: now,
+    readAt: null,
+    deliveryStatus: input.deliveryStatus || 'in_app',
+    metadata: input.metadata || {},
+  };
+  demoState.appNotifications.unshift(record);
+  if (demoState.appNotifications.length > 500) {
+    demoState.appNotifications = demoState.appNotifications.slice(0, 500);
+  }
+  persistDemoStateToDisk();
+  return { notification: record, created: true };
+}
+
+export function demoUpdateNotificationDeliveryStatus(
+  notificationId: string,
+  status: NotificationDeliveryStatus
+): void {
+  if (!Array.isArray(demoState.appNotifications)) return;
+  const found = demoState.appNotifications.find((n) => n.id === notificationId);
+  if (found) {
+    found.deliveryStatus = status;
+    persistDemoStateToDisk();
+  }
+}
+
+export function demoMarkNotificationRead(notificationId: string): AppNotificationRecord | null {
+  if (!Array.isArray(demoState.appNotifications)) return null;
+  const found = demoState.appNotifications.find(
+    (n) => n.id === notificationId && n.businessId === DEMO_BIZ_ID && n.userId === DEMO_USER_ID
+  );
+  if (!found) return null;
+  if (!found.isRead) {
+    found.isRead = true;
+    found.readAt = new Date().toISOString();
+    persistDemoStateToDisk();
+  }
+  return found;
+}
+
+export function demoMarkAllNotificationsRead(): { updatedCount: number } {
+  if (!Array.isArray(demoState.appNotifications)) return { updatedCount: 0 };
+  const now = new Date().toISOString();
+  let updatedCount = 0;
+  for (const n of demoState.appNotifications) {
+    if (n.businessId === DEMO_BIZ_ID && n.userId === DEMO_USER_ID && !n.isRead) {
+      n.isRead = true;
+      n.readAt = now;
+      updatedCount += 1;
+    }
+  }
+  if (updatedCount > 0) persistDemoStateToDisk();
+  return { updatedCount };
+}
+
+export function demoDeleteNotification(notificationId: string): boolean {
+  if (!Array.isArray(demoState.appNotifications)) return false;
+  const before = demoState.appNotifications.length;
+  demoState.appNotifications = demoState.appNotifications.filter(
+    (n) => !(n.id === notificationId && n.businessId === DEMO_BIZ_ID && n.userId === DEMO_USER_ID)
+  );
+  const changed = demoState.appNotifications.length !== before;
+  if (changed) persistDemoStateToDisk();
+  return changed;
+}
+
+export function demoGetNotificationPreferences(): NotificationPreferences {
+  if (!demoState.notificationPreferences) {
+    demoState.notificationPreferences = buildDefaultNotificationPreferences(DEMO_USER_ID, DEMO_BIZ_ID);
+  }
+  return normalizeNotificationPreferences(demoState.notificationPreferences, DEMO_USER_ID, DEMO_BIZ_ID);
+}
+
+export function demoUpsertNotificationPreferences(
+  patch: Partial<NotificationPreferences>
+): NotificationPreferences {
+  const current = demoGetNotificationPreferences();
+  const merged = normalizeNotificationPreferences(
+    {
+      ...current,
+      ...patch,
+      soundCategories: { ...current.soundCategories, ...(patch.soundCategories || {}) },
+      categoryToggles: { ...current.categoryToggles, ...(patch.categoryToggles || {}) },
+      updatedAt: new Date().toISOString(),
+    },
+    DEMO_USER_ID,
+    DEMO_BIZ_ID
+  );
+  demoState.notificationPreferences = merged;
+  persistDemoStateToDisk();
+  return merged;
+}
+

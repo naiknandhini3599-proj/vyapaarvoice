@@ -39,9 +39,11 @@ import type {
   BusinessReminderRecord,
   BusinessWorkspaceSnapshot,
   LanguageCode,
+  NotificationPreferences,
   SupportTicketItem,
   SystemDiagnostics,
 } from '../../../shared/types.ts';
+import { NotificationSettingsSection } from '../NotificationSettingsSection.tsx';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
 import { resolveProductPrimaryImage } from '../../../shared/productImageCatalog.ts';
 import { apiFetchJson } from '../../lib/api.ts';
@@ -85,6 +87,10 @@ interface CardStorefrontOpsViewProps {
   onOpenPublicStore: (slug: string) => void;
   highlightReminderId?: string | null;
   onClearHighlightReminder?: () => void;
+  notificationPreferences?: NotificationPreferences | null;
+  onUpdateNotificationPreferences?: (patch: Partial<NotificationPreferences>) => Promise<void>;
+  onSendTestNotification?: () => Promise<void>;
+  onOpenNotificationHistory?: () => void;
 }
 
 export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
@@ -99,6 +105,10 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   onOpenPublicStore,
   highlightReminderId,
   onClearHighlightReminder,
+  notificationPreferences,
+  onUpdateNotificationPreferences,
+  onSendTestNotification,
+  onOpenNotificationHistory,
 }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -2609,6 +2619,17 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
             ))}
           </div>
         </div>
+
+        {notificationPreferences && onUpdateNotificationPreferences && (
+          <NotificationSettingsSection
+            apiHeaders={apiHeaders}
+            preferences={notificationPreferences}
+            diagnostics={diagnostics}
+            onUpdatePreferences={onUpdateNotificationPreferences}
+            onSendTestInAppNotification={onSendTestNotification || (async () => {})}
+            onOpenNotificationHistory={onOpenNotificationHistory || (() => {})}
+          />
+        )}
 
         <div className="pt-4 border-t border-amber-200/60 space-y-2.5 text-xs">
           <div className="font-bold text-[#291D14]">Environment &amp; Database Diagnostics</div>

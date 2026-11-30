@@ -2,15 +2,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { generateVAPIDKeys, sendNotification, setVapidDetails } from 'web-push';
-import type { BusinessReminderRecord } from '../shared/types.ts';
+import { deriveDeviceLabel } from '../shared/notifications.ts';
+import type { BusinessReminderRecord, PushSubscriptionDevice } from '../shared/types.ts';
 
 export interface StoredPushSubscription {
+  id?: string;
   endpoint: string;
   p256dh: string;
   auth: string;
   businessId: string;
   userId?: string;
   userAgent?: string;
+  deviceLabel?: string;
+  createdAt?: string;
+  lastUsedAt?: string | null;
+  isActive?: boolean;
   updatedAt: string;
 }
 
@@ -489,7 +495,17 @@ export function generateValidatedVapidKeys(): {
 }
 
 export function saveLocalPushSubscription(sub: StoredPushSubscription) {
-  localSubscriptions.set(sub.endpoint, sub);
+  const existing = localSubscriptions.get(sub.endpoint);
+  const now = new Date().toISOString();
+  localSubscriptions.set(sub.endpoint, {
+    ...sub,
+    id: sub.id || existing?.id || crypto.randomUUID(),
+    deviceLabel: sub.deviceLabel || deriveDeviceLabel(sub.userAgent),
+    createdAt: sub.createdAt || existing?.createdAt || now,
+    lastUsedAt: sub.lastUsedAt ?? existing?.lastUsedAt ?? null,
+    isActive: sub.isActive !== false,
+    updatedAt: sub.updatedAt || now,
+  });
   persistLocalSubscriptions();
 }
 
@@ -498,21 +514,59 @@ export function removeLocalPushSubscription(endpoint: string) {
   persistLocalSubscriptions();
 }
 
+export function removeLocalPushSubscriptionById(businessId: string, id: string, userId?: string): boolean {
+  for (const [ep, sub] of localSubscriptions.entries()) {
+    if (sub.businessId !== businessId) continue;
+    if (userId && sub.userId && sub.userId !== userId) continue;
+    if ((sub.id || '') === id) {
+      localSubscriptions.delete(ep);
+      persistLocalSubscriptions();
+      return true;
+    }
+  }
+  return false;
+}
+
 export function listLocalPushSubscriptions(businessId?: string): StoredPushSubscription[] {
   const all = [...localSubscriptions.values()];
   return businessId ? all.filter((s) => s.businessId === businessId) : all;
 }
 
+export function listLocalPushSubscriptionDevices(businessId: string, userId?: string): PushSubscriptionDevice[] {
+  return [...localSubscriptions.values()]
+    .filter((s) => s.businessId === businessId && (!userId || !s.userId || s.userId === userId))
+    .map((s) => ({
+      id: s.id || crypto.createHash('sha256').update(s.endpoint).digest('hex').slice(0, 16),
+      businessId: s.businessId,
+      userId: s.userId || null,
+      endpoint: s.endpoint,
+      userAgent: s.userAgent || '',
+      deviceLabel: s.deviceLabel || deriveDeviceLabel(s.userAgent),
+      createdAt: s.createdAt || s.updatedAt,
+      lastUsedAt: s.lastUsedAt ?? null,
+      isActive: s.isActive !== false,
+    }));
+}
+
+export interface WebPushPayload {
+  title: string;
+  body: string;
+  tag?: string;
+  url?: string;
+  reminderId?: string;
+  notificationId?: string;
+  businessName?: string;
+  category?: string;
+  relatedRecordId?: string | null;
+  relatedRecordType?: string | null;
+  module?: string;
+}
+
 export async function sendPushNotificationToTargets(
   targets: Array<{ endpoint: string; p256dh: string; auth: string }>,
-  payload: {
-    title: string;
-    body: string;
-    tag?: string;
-    url?: string;
-    reminderId?: string;
-  },
-  onInvalidEndpoint?: (endpoint: string) => Promise<void> | void
+  payload: WebPushPayload,
+  onInvalidEndpoint?: (endpoint: string) => Promise<void> | void,
+  sendFn: typeof sendNotification = sendNotification
 ): Promise<{ sent: number; failed: number; removed: number }> {
   const status = evaluateCurrentEnvAndApply();
   if (status.status !== 'configured' || !cachedInternalKeys) {
@@ -531,7 +585,7 @@ export async function sendPushNotificationToTargets(
   await Promise.all(
     targets.map(async (sub) => {
       try {
-        await sendNotification(
+        await sendFn(
           {
             endpoint: sub.endpoint,
             keys: { p256dh: sub.p256dh, auth: sub.auth },
@@ -576,7 +630,8 @@ export function startReminderPushScheduler(
       onExpired?: (endpoint: string) => Promise<void> | void;
       onNotified?: (reminderId: string) => Promise<void> | void;
     }>
-  >
+  >,
+  onReminderDue?: (job: { businessId: string; businessName: string }, reminder: BusinessReminderRecord) => Promise<void>
 ): PushDiagnostics {
   const status = evaluateCurrentEnvAndApply();
   if (status.status !== 'configured') {
@@ -606,6 +661,9 @@ export function startReminderPushScheduler(
           if (nowMs - prevSentMs < 4 * 60 * 60 * 1000) continue;
 
           sentReminderNotificationMap.set(rem.id, nowMs);
+          if (onReminderDue) {
+            await onReminderDue({ businessId: job.businessId, businessName: job.businessName }, rem).catch(() => {});
+          }
           await sendPushNotificationToTargets(
             job.subscriptions,
             {
@@ -613,6 +671,11 @@ export function startReminderPushScheduler(
               body: `${rem.title} (${rem.category})`,
               tag: `vv-reminder-${rem.id}`,
               reminderId: rem.id,
+              relatedRecordId: rem.id,
+              relatedRecordType: 'reminder',
+              category: 'reminders',
+              businessName: job.businessName,
+              module: 'reminders',
               url: `/?module=reminders&reminderId=${encodeURIComponent(rem.id)}`,
             },
             job.onExpired

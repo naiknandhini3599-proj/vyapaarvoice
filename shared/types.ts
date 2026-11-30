@@ -664,6 +664,76 @@ export type AppModuleId =
   | 'cash_flow'
   | 'stock_prediction'
   | 'reminders'
+  | 'notifications'
   | 'feedback'
   | 'profile'
   | 'settings';
+
+export type NotificationCategory =
+  | 'orders'
+  | 'payments'
+  | 'reminders'
+  | 'inventory'
+  | 'sales'
+  | 'expenses'
+  | 'credit'
+  | 'accounting'
+  | 'feedback'
+  | 'ai_insights'
+  | 'system';
+
+export type NotificationPriority = 'high' | 'normal' | 'low';
+
+export type NotificationDeliveryStatus = 'in_app' | 'push_sent' | 'push_failed';
+
+export interface AppNotificationRecord {
+  id: string;
+  userId: string;
+  businessId: string;
+  eventType: string;
+  eventKey: string;
+  category: NotificationCategory;
+  title: string;
+  description: string;
+  relatedRecordId?: string | null;
+  relatedRecordType?: string | null;
+  targetModule: AppModuleId;
+  priority: NotificationPriority;
+  isRead: boolean;
+  createdAt: string;
+  readAt?: string | null;
+  deliveryStatus: NotificationDeliveryStatus;
+  metadata?: Record<string, unknown>;
+}
+
+export interface NotificationSoundCategories {
+  orders: boolean;
+  payments: boolean;
+  reminders: boolean;
+  inventory: boolean;
+}
+
+export interface NotificationPreferences {
+  userId: string;
+  businessId: string;
+  onboardingStatus: 'pending' | 'enabled' | 'later';
+  soundEnabled: boolean;
+  volume: number;
+  soundCategories: NotificationSoundCategories;
+  categoryToggles: Record<NotificationCategory, boolean>;
+  lowStockThresholdOverride?: number | null;
+  updatedAt: string;
+}
+
+export interface PushSubscriptionDevice {
+  id: string;
+  businessId: string;
+  userId?: string | null;
+  endpoint: string;
+  userAgent: string;
+  deviceLabel: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  isActive: boolean;
+}
+

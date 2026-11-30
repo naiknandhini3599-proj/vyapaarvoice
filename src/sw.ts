@@ -145,6 +145,12 @@ sw.addEventListener('push', (event: {
     tag?: string;
     url?: string;
     reminderId?: string;
+    notificationId?: string;
+    businessName?: string;
+    category?: string;
+    module?: string;
+    relatedRecordId?: string;
+    relatedRecordType?: string;
   } = {};
 
   try {
@@ -152,30 +158,60 @@ sw.addEventListener('push', (event: {
       payload = event.data.json();
     }
   } catch {
-    payload = { body: event.data?.text() || 'Due business reminder' };
+    payload = { body: event.data?.text() || 'New VyapaarVoice alert' };
   }
 
-  const title = payload.title || 'VyapaarVoice Reminder';
-  const body = payload.body || 'You have a business reminder due now.';
-  const targetUrl =
-    payload.url ||
-    (payload.reminderId
-      ? `/?module=reminders&reminderId=${encodeURIComponent(payload.reminderId)}`
-      : '/?module=reminders');
+  const baseTitle = payload.title || 'VyapaarVoice Alert';
+  const title =
+    payload.businessName && !baseTitle.includes(payload.businessName)
+      ? `${baseTitle} — ${payload.businessName}`
+      : baseTitle;
+  const body = payload.body || 'You have an important business update.';
+  const targetModule = payload.module || (payload.reminderId ? 'reminders' : 'notifications');
+  const fallbackQuery = payload.reminderId
+    ? `/?module=reminders&reminderId=${encodeURIComponent(payload.reminderId)}`
+    : `/?module=${encodeURIComponent(targetModule)}${
+        payload.relatedRecordId ? `&recordId=${encodeURIComponent(payload.relatedRecordId)}` : ''
+      }`;
+  const targetUrl = payload.url || fallbackQuery;
 
   event.waitUntil(
     sw.registration.showNotification(title, {
       body,
-      tag: payload.tag || (payload.reminderId ? `vv-rem-${payload.reminderId}` : 'vv-reminder'),
+      tag:
+        payload.tag ||
+        (payload.notificationId
+          ? `vv-notif-${payload.notificationId}`
+          : payload.reminderId
+            ? `vv-rem-${payload.reminderId}`
+            : 'vv-alert'),
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
-      data: { url: targetUrl, reminderId: payload.reminderId || null },
+      data: {
+        url: targetUrl,
+        module: targetModule,
+        notificationId: payload.notificationId || null,
+        reminderId: payload.reminderId || null,
+        relatedRecordId: payload.relatedRecordId || null,
+        relatedRecordType: payload.relatedRecordType || null,
+        category: payload.category || null,
+      },
     })
   );
 });
 
 sw.addEventListener('notificationclick', (event: {
-  notification: { close: () => void; data?: { url?: string; reminderId?: string | null } };
+  notification: {
+    close: () => void;
+    data?: {
+      url?: string;
+      module?: string;
+      notificationId?: string | null;
+      reminderId?: string | null;
+      relatedRecordId?: string | null;
+      relatedRecordType?: string | null;
+    };
+  };
   waitUntil: (p: Promise<unknown>) => void;
 }) => {
   event.notification.close();
@@ -184,7 +220,7 @@ sw.addEventListener('notificationclick', (event: {
     data.url ||
     (data.reminderId
       ? `/?module=reminders&reminderId=${encodeURIComponent(data.reminderId)}`
-      : '/?module=reminders');
+      : `/?module=${encodeURIComponent(data.module || 'notifications')}`);
   const fullTarget = new URL(relativeTarget, sw.location.origin).href;
 
   event.waitUntil(
@@ -195,7 +231,11 @@ sw.addEventListener('notificationclick', (event: {
           client.postMessage?.({
             type: 'VV_NOTIFICATION_CLICK',
             url: relativeTarget,
+            module: data.module || (data.reminderId ? 'reminders' : 'notifications'),
+            notificationId: data.notificationId || null,
             reminderId: data.reminderId || null,
+            recordId: data.relatedRecordId || null,
+            recordType: data.relatedRecordType || null,
           });
           if ('navigate' in client && client.navigate) {
             try {

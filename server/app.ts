@@ -6,16 +6,23 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { User } from '@supabase/supabase-js';
 import type {
+  AppNotificationRecord,
   BulkProductImportRow,
   BusinessWorkspaceSnapshot,
   LanguageCode,
+  NotificationPreferences,
   ParsedVoiceCommand,
   PaymentMode,
+  ProductRecord,
   StorefrontOrderStatus,
   SupportTicketItem,
   SystemDiagnostics,
   VoiceActionResult,
 } from '../shared/types.ts';
+import {
+  ALL_NOTIFICATION_CATEGORIES,
+  deriveDeviceLabel,
+} from '../shared/notifications.ts';
 import {
   getSupabaseAdminClient,
   getSystemDiagnostics,
@@ -50,13 +57,18 @@ import {
   demoCreateSale,
   demoDeleteConversation,
   demoDeleteExpense,
+  demoDeleteNotification,
   demoDeleteProduct,
   demoDeleteReminder,
   demoFetchPublicStorefrontOrderStatus,
   demoFindProduct,
   demoFindProductByBarcode,
+  demoGetNotificationPreferences,
   demoListAllSupportTickets,
   demoListConversations,
+  demoListNotifications,
+  demoMarkAllNotificationsRead,
+  demoMarkNotificationRead,
   demoRecordCredit,
   demoRecordPayment,
   demoRecordSalesReturn,
@@ -69,6 +81,7 @@ import {
   demoUpdateSupportTicket,
   demoUpsertBusinessCard,
   demoUpsertCustomer,
+  demoUpsertNotificationPreferences,
   demoUpsertProduct,
   getDemoPublicStorefront,
   getDemoWorkspaceSnapshot,
@@ -87,34 +100,47 @@ import {
   dbCreateExpense,
   dbCreateFeedback,
   dbCreateIssueReport,
+  dbCreateNotification,
   dbCreatePublicStorefrontOrder,
   dbCreateReminder,
   dbCreateSale,
   dbDeleteConversation,
   dbDeleteExpense,
+  dbDeleteNotification,
   dbDeleteProduct,
   dbDeleteReminder,
   dbFetchPublicStorefront,
   dbFetchPublicStorefrontOrderStatus,
   dbFindProductByBarcode,
+  dbGetNotificationPreferences,
+  dbGetNotificationPreferencesForRecipient,
   dbListAllSupportTickets,
+  dbListBusinessRecipientUserIds,
   dbListConversations,
   dbListDuePushJobs,
+  dbListNotifications,
+  dbListProductsForBusiness,
+  dbListPushSubscriptionDevices,
   dbListPushSubscriptionsForBusiness,
+  dbMarkAllNotificationsRead,
+  dbMarkNotificationRead,
   dbRecordCredit,
   dbRecordPayment,
   dbRecordSalesReturn,
   dbRemovePushSubscription,
+  dbRemovePushSubscriptionById,
   dbRenameConversation,
   dbSavePushSubscription,
   dbSetProductActive,
   dbToggleReminder,
   dbUpdateBusiness,
+  dbUpdateNotificationDeliveryStatus,
   dbUpdateOrderStatus,
   dbUpdateReminder,
   dbUpdateSupportTicket,
   dbUpsertBusinessCard,
   dbUpsertCustomer,
+  dbUpsertNotificationPreferences,
   dbUpsertProduct,
   fetchWorkspaceSnapshot,
   ensureUserBusiness,
@@ -140,11 +166,14 @@ import {
 import {
   getPushDiagnostics,
   getVapidPublicKey,
+  listLocalPushSubscriptionDevices,
   listLocalPushSubscriptions,
   removeLocalPushSubscription,
+  removeLocalPushSubscriptionById,
   saveLocalPushSubscription,
   sendPushNotificationToTargets,
 } from './push.ts';
+import { createNotificationHub, subscribeNotificationStream } from './notifications.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -194,7 +223,20 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
   dbSavePushSubscription: (...args) => dbSavePushSubscription(...args),
   dbRemovePushSubscription: (...args) => dbRemovePushSubscription(...args),
   dbListPushSubscriptionsForBusiness: (...args) => dbListPushSubscriptionsForBusiness(...args),
+  dbListPushSubscriptionDevices: (...args) => dbListPushSubscriptionDevices(...args),
+  dbRemovePushSubscriptionById: (...args) => dbRemovePushSubscriptionById(...args),
+  dbListBusinessRecipientUserIds: (...args) => dbListBusinessRecipientUserIds(...args),
+  dbListNotifications: (...args) => dbListNotifications(...args),
+  dbCreateNotification: (...args) => dbCreateNotification(...args),
+  dbUpdateNotificationDeliveryStatus: (...args) => dbUpdateNotificationDeliveryStatus(...args),
+  dbMarkNotificationRead: (...args) => dbMarkNotificationRead(...args),
+  dbMarkAllNotificationsRead: (...args) => dbMarkAllNotificationsRead(...args),
+  dbDeleteNotification: (...args) => dbDeleteNotification(...args),
+  dbGetNotificationPreferencesForRecipient: (...args) => dbGetNotificationPreferencesForRecipient(...args),
+  dbGetNotificationPreferences: (...args) => dbGetNotificationPreferences(...args),
+  dbUpsertNotificationPreferences: (...args) => dbUpsertNotificationPreferences(...args),
   dbListDuePushJobs: (...args) => dbListDuePushJobs(...args),
+  dbListProductsForBusiness: (...args) => dbListProductsForBusiness(...args),
 };
 
 export interface CreateAppOptions {
@@ -233,6 +275,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const isDbConfiguredFn = options.isDbConfigured ?? (() => isActiveDatabaseConfigured());
   const probePublicUrlFn = options.probePublicUrl ?? verifyPublicStorefrontReachability;
   const rootDir = options.rootDir ?? DEFAULT_ROOT_DIR;
+  const notifHub = createNotificationHub(db);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -604,12 +647,16 @@ export function createApp(options: CreateAppOptions = {}) {
       const sql1Path = path.join(rootDir, 'supabase', 'migrations', '001_initial_schema.sql');
       const sql2Path = path.join(rootDir, 'supabase', 'migrations', '002_storefront_orders_storage.sql');
       const sql3Path = path.join(rootDir, 'supabase', 'migrations', '003_card_cover_socials_image_source.sql');
+      const sql4Path = path.join(rootDir, 'supabase', 'migrations', '004_smart_notifications_system.sql');
       let sql = fs.readFileSync(sql1Path, 'utf8');
       if (fs.existsSync(sql2Path)) {
         sql += `\n\n-- ======================================================\n-- Migration 002: Storefront Orders & Storage\n-- ======================================================\n\n${fs.readFileSync(sql2Path, 'utf8')}`;
       }
       if (fs.existsSync(sql3Path)) {
         sql += `\n\n-- ======================================================\n-- Migration 003: Card Cover, Social Links & Product Image Source\n-- ======================================================\n\n${fs.readFileSync(sql3Path, 'utf8')}`;
+      }
+      if (fs.existsSync(sql4Path)) {
+        sql += `\n\n-- ======================================================\n-- Migration 004: Smart Notification & Alert System\n-- ======================================================\n\n${fs.readFileSync(sql4Path, 'utf8')}`;
       }
       res.json({ sql });
     } catch (err) {
@@ -927,11 +974,61 @@ export function createApp(options: CreateAppOptions = {}) {
 
       const dbOrder = await db.dbCreatePublicStorefrontOrder(slug, payload);
       if (dbOrder) {
+        let shopName = 'VyapaarVoice Store';
+        let updatedProducts: ProductRecord[] | undefined;
+        let previousProducts: ProductRecord[] | undefined;
+        try {
+          const [sf, bizProducts] = await Promise.all([
+            db.dbFetchPublicStorefront(slug).catch(() => null),
+            db.dbListProductsForBusiness(dbOrder.businessId).catch(() => []),
+          ]);
+          if (sf && 'business' in sf) shopName = sf.business.name;
+          const isFreshOrder =
+            !payload.idempotencyKey || Math.abs(Date.now() - Date.parse(dbOrder.createdAt)) < 15_000;
+          if (isFreshOrder && bizProducts.length > 0) {
+            const orderedQtyMap = new Map<string, number>();
+            for (const item of dbOrder.items) {
+              if (item.productId) {
+                orderedQtyMap.set(
+                  item.productId,
+                  (orderedQtyMap.get(item.productId) || 0) + Number(item.quantity || 0)
+                );
+              }
+            }
+            updatedProducts = bizProducts;
+            previousProducts = bizProducts.map((p) => {
+              const deducted = orderedQtyMap.get(p.id) || 0;
+              return deducted > 0 ? { ...p, availableStock: Number(p.availableStock) + deducted } : p;
+            });
+          }
+        } catch {
+          // ignore non-critical notification enrichment errors
+        }
+        await notifHub
+          .notifyOrderCreated({
+            mode: 'supabase',
+            order: dbOrder,
+            businessName: shopName,
+            updatedProducts,
+            previousProducts,
+          })
+          .catch(() => {});
         res.status(201).json({ order: dbOrder });
         return;
       }
+      const prevDemoProducts = [...getDemoWorkspaceSnapshot().products];
       const demoOrder = demoCreatePublicStorefrontOrder(slug, payload);
       if (demoOrder) {
+        const updatedDemoSnap = getDemoWorkspaceSnapshot();
+        await notifHub
+          .notifyOrderCreated({
+            mode: 'demo',
+            order: demoOrder,
+            businessName: updatedDemoSnap.business.name,
+            updatedSnapshot: updatedDemoSnap,
+            previousProducts: prevDemoProducts,
+          })
+          .catch(() => {});
         res.status(201).json({ order: demoOrder });
         return;
       }
@@ -1067,10 +1164,26 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const idempotencyKey = extractIdempotencyKey(req, body as { idempotencyKey?: unknown });
       const payload: CreateSaleInput = idempotencyKey ? { ...body, idempotencyKey } : body;
+      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
       const snapshot =
         ctx.mode === 'demo'
           ? demoCreateSale(payload).snapshot
           : await db.dbCreateSale(ctx.user, payload, ctx.businessId);
+      await notifHub
+        .notifySaleCreated({
+          mode: ctx.mode,
+          previousProducts: prevSnap?.products || [],
+          snapshot,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
+      await notifHub
+        .notifyHighSeverityAccountingIssues({
+          mode: ctx.mode,
+          snapshot,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to record sale.');
@@ -1081,6 +1194,7 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       const ctx = await resolveContext(req, res);
       if (!ctx) return;
+      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
       const snapshot =
         ctx.mode === 'demo'
           ? demoCancelSale(req.params.id)
@@ -1089,6 +1203,15 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(404).json({ error: 'Sale invoice not found or already cancelled.' });
         return;
       }
+      await notifHub
+        .notifySaleCancelled({
+          mode: ctx.mode,
+          snapshot,
+          saleId: req.params.id,
+          previousProducts: prevSnap?.products || [],
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 500, 'Failed to cancel sale.');
@@ -1120,10 +1243,19 @@ export function createApp(options: CreateAppOptions = {}) {
         reason: reason || '',
         ...(idempotencyKey ? { idempotencyKey } : {}),
       };
+      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
       const snapshot =
         ctx.mode === 'demo'
           ? demoRecordSalesReturn(payload).snapshot
           : await db.dbRecordSalesReturn(ctx.user, payload, ctx.businessId);
+      await notifHub
+        .notifySalesReturn({
+          mode: ctx.mode,
+          snapshot,
+          previousProducts: prevSnap?.products || [],
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to process sales return.');
@@ -1164,6 +1296,13 @@ export function createApp(options: CreateAppOptions = {}) {
         ctx.mode === 'demo'
           ? demoCreateExpense(payload).snapshot
           : await db.dbCreateExpense(ctx.user, payload, ctx.businessId);
+      await notifHub
+        .notifyExpenseCreated({
+          mode: ctx.mode,
+          snapshot,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to record expense.');
@@ -1182,6 +1321,14 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(404).json({ error: 'Expense record not found.' });
         return;
       }
+      await notifHub
+        .notifyExpenseCancelled({
+          mode: ctx.mode,
+          snapshot,
+          expenseId: req.params.id,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 500, 'Failed to cancel expense.');
@@ -1208,6 +1355,14 @@ export function createApp(options: CreateAppOptions = {}) {
         ctx.mode === 'demo'
           ? demoUpsertCustomer({ id, name, phone, address, notes }).snapshot
           : await db.dbUpsertCustomer(ctx.user, { id, name, phone, address, notes }, ctx.businessId);
+      await notifHub
+        .notifyCustomerSaved({
+          mode: ctx.mode,
+          snapshot,
+          isNew: !id,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to save customer.');
@@ -1249,6 +1404,14 @@ export function createApp(options: CreateAppOptions = {}) {
         ctx.mode === 'demo'
           ? demoRecordCredit(payload).snapshot
           : await db.dbRecordCredit(ctx.user, payload, ctx.businessId);
+      await notifHub
+        .notifyCreditRecorded({
+          mode: ctx.mode,
+          snapshot,
+          customerName,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to record credit.');
@@ -1292,6 +1455,14 @@ export function createApp(options: CreateAppOptions = {}) {
         ctx.mode === 'demo'
           ? demoRecordPayment(payload).snapshot
           : await db.dbRecordPayment(ctx.user, payload, ctx.businessId);
+      await notifHub
+        .notifyPaymentRecorded({
+          mode: ctx.mode,
+          snapshot,
+          customerName,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to record payment.');
@@ -1402,10 +1573,19 @@ export function createApp(options: CreateAppOptions = {}) {
         isActive: typeof isActive === 'boolean' ? isActive : undefined,
         mode,
       };
+      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
       const snapshot =
         ctx.mode === 'demo'
           ? demoUpsertProduct(payload).snapshot
           : await db.dbUpsertProduct(ctx.user, payload, ctx.businessId);
+      await notifHub
+        .evaluateProductStockNotifications({
+          mode: ctx.mode,
+          previousProducts: prevSnap?.products || [],
+          snapshot,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to save product.');
@@ -1516,10 +1696,21 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
       const mode = duplicateMode === 'replace_stock' || duplicateMode === 'skip' ? duplicateMode : 'add_stock';
+      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
       const outcome =
         ctx.mode === 'demo'
           ? demoBulkImportProducts(rows, mode, note || 'Bulk inventory import')
           : await db.dbBulkImportProducts(ctx.user, rows, mode, note || 'Bulk inventory import', ctx.businessId);
+      if (outcome.snapshot) {
+        await notifHub
+          .evaluateProductStockNotifications({
+            mode: ctx.mode,
+            previousProducts: prevSnap?.products || [],
+            snapshot: outcome.snapshot,
+            fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+          })
+          .catch(() => {});
+      }
       res.status(201).json(outcome);
     } catch (err) {
       sendRouteError(res, err, 400, 'Bulk inventory import failed.');
@@ -1581,6 +1772,7 @@ export function createApp(options: CreateAppOptions = {}) {
       const ctx = await resolveContext(req, res);
       if (!ctx) return;
       const delta = Number((req.body as { delta: number }).delta || 0);
+      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
       const snapshot =
         ctx.mode === 'demo'
           ? demoAdjustStock(req.params.id, delta)?.snapshot
@@ -1589,6 +1781,15 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(404).json({ error: 'Product not found.' });
         return;
       }
+      await notifHub
+        .evaluateProductStockNotifications({
+          mode: ctx.mode,
+          previousProducts: prevSnap?.products || [],
+          snapshot,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+          productIdsFilter: new Set([req.params.id]),
+        })
+        .catch(() => {});
       res.json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to adjust stock.');
@@ -1646,6 +1847,14 @@ export function createApp(options: CreateAppOptions = {}) {
         ctx.mode === 'demo'
           ? demoApplyAccountingFix(issueId)
           : await db.dbApplyAccountingFix(ctx.user, issueId, ctx.businessId);
+      await notifHub
+        .notifyAccountingFixed({
+          mode: ctx.mode,
+          snapshot,
+          issueId,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Unable to apply accounting fix.');
@@ -1680,6 +1889,13 @@ export function createApp(options: CreateAppOptions = {}) {
         ctx.mode === 'demo'
           ? demoCreateReminder(payload).snapshot
           : await db.dbCreateReminder(ctx.user, payload, ctx.businessId);
+      await notifHub
+        .notifyReminderCreated({
+          mode: ctx.mode,
+          snapshot,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to create reminder.');
@@ -1723,9 +1939,45 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(404).json({ error: 'Reminder not found.' });
         return;
       }
+      await notifHub
+        .notifyReminderCompleted({
+          mode: ctx.mode,
+          snapshot,
+          reminderId: req.params.id,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 500, 'Failed to update reminder.');
+    }
+  });
+
+  app.post('/api/reminders/:id/trigger-alert', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const snapshot = await getSnapshotForContext(ctx);
+      const reminder = snapshot.reminders.find((r) => r.id === req.params.id && !r.isCompleted);
+      if (!reminder) {
+        res.status(404).json({ error: 'Active reminder not found.' });
+        return;
+      }
+      const bucketKey =
+        typeof (req.body as { bucketKey?: string })?.bucketKey === 'string'
+          ? (req.body as { bucketKey: string }).bucketKey.trim()
+          : undefined;
+      const created = await notifHub.notifyReminderDue({
+        mode: ctx.mode,
+        businessId: snapshot.business.id,
+        businessName: snapshot.business.name,
+        reminder,
+        fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        bucketKey,
+      });
+      res.json({ notified: created.length > 0, notifications: created });
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to trigger reminder alert.');
     }
   });
 
@@ -1780,6 +2032,7 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(400).json({ error: 'Valid order status is required.' });
         return;
       }
+      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
       const snapshot =
         ctx.mode === 'demo'
           ? demoUpdateOrderStatus(req.params.id, status, note)
@@ -1788,9 +2041,242 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(404).json({ error: 'Order not found.' });
         return;
       }
+      const updatedOrder = (snapshot.orders || []).find((o) => o.id === req.params.id);
+      await notifHub
+        .notifyOrderStatusChanged({
+          mode: ctx.mode,
+          snapshot,
+          order: updatedOrder,
+          status,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
+      if (status === 'rejected' || status === 'cancelled') {
+        await notifHub
+          .evaluateProductStockNotifications({
+            mode: ctx.mode,
+            previousProducts: prevSnap?.products || [],
+            snapshot,
+            fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+          })
+          .catch(() => {});
+      }
       res.json({ snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to update order status.');
+    }
+  });
+
+  // Smart Notifications Centre, Real-Time SSE Stream & Preferences
+  app.get('/api/notifications', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const statusRaw = String(req.query.status || 'all').toLowerCase();
+      const status =
+        statusRaw === 'unread' ? 'unread' : statusRaw === 'read' ? 'read' : ('all' as const);
+      const category = typeof req.query.category === 'string' ? req.query.category.trim() : 'all';
+      const search = typeof req.query.search === 'string' ? req.query.search : '';
+      const since = typeof req.query.since === 'string' ? req.query.since.trim() : undefined;
+      const limit = Number(req.query.limit || 100);
+
+      const data =
+        ctx.mode === 'demo'
+          ? demoListNotifications({ status, category, search, since, limit })
+          : await db.dbListNotifications(ctx.user, { status, category, search, since, limit }, ctx.businessId);
+      res.json(data);
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to fetch notifications.');
+    }
+  });
+
+  app.get('/api/notifications/stream', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+
+      let businessId = 'demo-business-001';
+      let userId = 'demo-user-001';
+      let unreadCount = 0;
+
+      if (ctx.mode === 'demo') {
+        unreadCount = demoListNotifications({ limit: 1 }).unreadCount;
+      } else {
+        const ensured = await db.ensureUserBusiness(ctx.user, ctx.businessId);
+        businessId = ensured.business.id;
+        userId = ctx.user.id;
+        const listed = await db.dbListNotifications(ctx.user, { limit: 1 }, businessId);
+        unreadCount = listed.unreadCount;
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
+      }
+
+      const cleanup = subscribeNotificationStream(businessId, userId, res);
+      res.write(`event: connected\ndata: ${JSON.stringify({ businessId, unreadCount, ts: new Date().toISOString() })}\n\n`);
+
+      req.on('close', () => {
+        cleanup();
+      });
+    } catch (err) {
+      if (!res.headersSent) {
+        sendRouteError(res, err, 500, 'Unable to open live notification stream.');
+      }
+    }
+  });
+
+  app.post('/api/notifications/test', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const snap = await getSnapshotForContext(ctx);
+      const userId = ctx.mode === 'demo' ? 'demo-user-001' : ctx.user.id;
+      const body = (req.body || {}) as { title?: string; description?: string; sendPush?: boolean };
+      const outcome = await notifHub.dispatchToUser({
+        mode: ctx.mode,
+        businessId: snap.business.id,
+        businessName: snap.business.name,
+        userId,
+        eventType: 'test_notification',
+        eventKey: `test:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`,
+        category: 'system',
+        title: String(body.title || `Test Alert — ${snap.business.name}`).slice(0, 120),
+        description: String(
+          body.description ||
+            'Smart Notification & Alert System is active. Real-time alerts and audio chimes are verified!'
+        ).slice(0, 300),
+        targetModule: 'notifications',
+        priority: 'high',
+        bypassCategoryToggle: true,
+        sendPush: body.sendPush !== false,
+      });
+      res.status(201).json({ notification: outcome.notification, created: outcome.created });
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to send test notification.');
+    }
+  });
+
+  app.patch('/api/notifications/read-all', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const result =
+        ctx.mode === 'demo'
+          ? demoMarkAllNotificationsRead()
+          : await db.dbMarkAllNotificationsRead(ctx.user, ctx.businessId);
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to mark all notifications as read.');
+    }
+  });
+
+  app.patch('/api/notifications/:id/read', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const notification =
+        ctx.mode === 'demo'
+          ? demoMarkNotificationRead(req.params.id)
+          : await db.dbMarkNotificationRead(ctx.user, req.params.id, ctx.businessId);
+      if (!notification) {
+        res.status(404).json({ error: 'Notification not found.' });
+        return;
+      }
+      res.json({ notification });
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to mark notification as read.');
+    }
+  });
+
+  app.delete('/api/notifications/:id', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const deleted =
+        ctx.mode === 'demo'
+          ? demoDeleteNotification(req.params.id)
+          : await db.dbDeleteNotification(ctx.user, req.params.id, ctx.businessId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Notification not found.' });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to delete notification.');
+    }
+  });
+
+  app.get('/api/notification-preferences', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const preferences =
+        ctx.mode === 'demo'
+          ? demoGetNotificationPreferences()
+          : await db.dbGetNotificationPreferences(ctx.user, ctx.businessId);
+      res.json({ preferences });
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to load notification preferences.');
+    }
+  });
+
+  app.put('/api/notification-preferences', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const body = (req.body || {}) as Partial<NotificationPreferences>;
+      const patch: Partial<NotificationPreferences> = {};
+      if (
+        body.onboardingStatus === 'pending' ||
+        body.onboardingStatus === 'enabled' ||
+        body.onboardingStatus === 'later'
+      ) {
+        patch.onboardingStatus = body.onboardingStatus;
+      }
+      if (typeof body.soundEnabled === 'boolean') {
+        patch.soundEnabled = body.soundEnabled;
+      }
+      if (body.volume !== undefined && Number.isFinite(Number(body.volume))) {
+        patch.volume = Math.max(0, Math.min(100, Math.round(Number(body.volume))));
+      }
+      if (body.soundCategories && typeof body.soundCategories === 'object') {
+        patch.soundCategories = {
+          orders: Boolean(body.soundCategories.orders ?? true),
+          payments: Boolean(body.soundCategories.payments ?? true),
+          reminders: Boolean(body.soundCategories.reminders ?? true),
+          inventory: Boolean(body.soundCategories.inventory ?? true),
+        };
+      }
+      if (body.categoryToggles && typeof body.categoryToggles === 'object') {
+        const cleaned = {} as Record<string, boolean>;
+        for (const cat of ALL_NOTIFICATION_CATEGORIES) {
+          if (typeof (body.categoryToggles as Record<string, unknown>)[cat] === 'boolean') {
+            cleaned[cat] = Boolean((body.categoryToggles as Record<string, unknown>)[cat]);
+          }
+        }
+        patch.categoryToggles = cleaned as NotificationPreferences['categoryToggles'];
+      }
+      if (body.lowStockThresholdOverride === null) {
+        patch.lowStockThresholdOverride = null;
+      } else if (
+        body.lowStockThresholdOverride !== undefined &&
+        Number.isFinite(Number(body.lowStockThresholdOverride))
+      ) {
+        patch.lowStockThresholdOverride = Math.max(0, Number(body.lowStockThresholdOverride));
+      }
+
+      const preferences =
+        ctx.mode === 'demo'
+          ? demoUpsertNotificationPreferences(patch)
+          : await db.dbUpsertNotificationPreferences(ctx.user, patch, ctx.businessId);
+      res.json({ preferences });
+    } catch (err) {
+      sendRouteError(res, err, 400, 'Failed to save notification preferences.');
     }
   });
 
@@ -1828,22 +2314,25 @@ export function createApp(options: CreateAppOptions = {}) {
         });
         return;
       }
-      const { endpoint, keys } = req.body as {
+      const { endpoint, keys, deviceLabel } = req.body as {
         endpoint?: string;
         keys?: { p256dh?: string; auth?: string };
+        deviceLabel?: string;
       };
       if (!endpoint || !keys?.p256dh || !keys?.auth) {
         res.status(400).json({ error: 'Valid PushSubscription endpoint and keys are required.' });
         return;
       }
       const snap = await getSnapshotForContext(ctx);
+      const userAgent = req.get('user-agent') || '';
       const subRecord = {
         endpoint,
         p256dh: keys.p256dh,
         auth: keys.auth,
         businessId: snap.business.id,
         userId: ctx.mode === 'supabase' ? ctx.user.id : 'demo-user-001',
-        userAgent: req.get('user-agent') || '',
+        userAgent,
+        deviceLabel: (deviceLabel || deriveDeviceLabel(userAgent)).slice(0, 120),
         updatedAt: new Date().toISOString(),
       };
       if (ctx.mode === 'demo') {
@@ -1854,6 +2343,40 @@ export function createApp(options: CreateAppOptions = {}) {
       res.status(201).json({ subscribed: true });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to save push subscription.');
+    }
+  });
+
+  app.get('/api/push/devices', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const snap = await getSnapshotForContext(ctx);
+      const devices =
+        ctx.mode === 'demo'
+          ? listLocalPushSubscriptionDevices(snap.business.id)
+          : await db.dbListPushSubscriptionDevices(ctx.user, ctx.businessId);
+      res.json({ devices });
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to list push devices.');
+    }
+  });
+
+  app.delete('/api/push/devices/:id', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const snap = await getSnapshotForContext(ctx);
+      const removed =
+        ctx.mode === 'demo'
+          ? removeLocalPushSubscriptionById(snap.business.id, req.params.id)
+          : await db.dbRemovePushSubscriptionById(ctx.user, req.params.id, ctx.businessId);
+      if (!removed) {
+        res.status(404).json({ error: 'Registered push device not found.' });
+        return;
+      }
+      res.json({ removed: true });
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Failed to remove push device.');
     }
   });
 
@@ -1905,10 +2428,13 @@ export function createApp(options: CreateAppOptions = {}) {
       const result = await sendPushNotificationToTargets(
         targets,
         {
-          title: `${snap.business.name} — Reminder Alerts Active`,
+          title: `${snap.business.name} — Alerts Active`,
           body: 'Background Web Push notifications are verified and working for your shop!',
           tag: 'vv-push-test',
-          url: '/?module=reminders',
+          url: '/?module=notifications',
+          businessName: snap.business.name,
+          category: 'system',
+          module: 'notifications',
         },
         ctx.mode === 'demo' ? removeLocalPushSubscription : db.dbRemovePushSubscription
       );
@@ -1988,6 +2514,16 @@ export function createApp(options: CreateAppOptions = {}) {
         ctx.mode === 'demo'
           ? demoCreateFeedback({ title, description, category, priority })
           : await db.dbCreateFeedback(ctx.user, { title, description, category, priority }, ctx.businessId);
+      await notifHub
+        .notifySupportSubmitted({
+          mode: ctx.mode,
+          snapshot: result.snapshot,
+          kind: 'feedback',
+          referenceCode: result.referenceCode,
+          title,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ referenceCode: result.referenceCode, snapshot: result.snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to submit feedback.');
@@ -2013,6 +2549,16 @@ export function createApp(options: CreateAppOptions = {}) {
         ctx.mode === 'demo'
           ? demoCreateIssueReport(payload)
           : await db.dbCreateIssueReport(ctx.user, payload, ctx.businessId);
+      await notifHub
+        .notifySupportSubmitted({
+          mode: ctx.mode,
+          snapshot: result.snapshot,
+          kind: 'issue',
+          referenceCode: result.referenceCode,
+          title,
+          fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+        })
+        .catch(() => {});
       res.status(201).json({ referenceCode: result.referenceCode, snapshot: result.snapshot });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to submit issue report.');
@@ -2118,16 +2664,20 @@ export function createApp(options: CreateAppOptions = {}) {
       };
 
       let updated: SupportTicketItem | null = null;
+      let ticketMode: 'demo' | 'supabase' = 'demo';
       if (isDbConfiguredFn()) {
         updated = await db.dbUpdateSupportTicket(kind, id, updates);
+        if (updated) ticketMode = 'supabase';
       }
       if (!updated) {
         updated = demoUpdateSupportTicket(kind, id, updates);
+        ticketMode = 'demo';
       }
       if (!updated) {
         res.status(404).json({ error: 'Support ticket not found.' });
         return;
       }
+      await notifHub.notifySupportTicketUpdated({ mode: ticketMode, ticket: updated }).catch(() => {});
       res.json({ ticket: updated });
     } catch (err) {
       sendRouteError(res, err, 400, 'Failed to update support ticket.');
@@ -2259,6 +2809,14 @@ export function createApp(options: CreateAppOptions = {}) {
             ctx.mode === 'demo'
               ? demoCreateSale(saleInput).snapshot
               : await db.dbCreateSale(ctx.user, saleInput, ctx.businessId);
+          await notifHub
+            .notifySaleCreated({
+              mode: ctx.mode,
+              previousProducts: currentSnap.products,
+              snapshot: updatedSnap,
+              fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+            })
+            .catch(() => {});
           actionSummary = `Recorded Sale: ${saleInput.items[0].productName} · ₹${computedAmount.toLocaleString('en-IN')} (${paymentMode})`;
         } else {
           res.status(400).json({ error: 'A positive Rupee amount is needed before saving this sale.' });
@@ -2278,6 +2836,13 @@ export function createApp(options: CreateAppOptions = {}) {
             ctx.mode === 'demo'
               ? demoCreateExpense(expInput).snapshot
               : await db.dbCreateExpense(ctx.user, expInput, ctx.businessId);
+          await notifHub
+            .notifyExpenseCreated({
+              mode: ctx.mode,
+              snapshot: updatedSnap,
+              fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+            })
+            .catch(() => {});
           actionSummary = `Recorded Expense: ${expInput.title} · ₹${expInput.amount.toLocaleString('en-IN')}`;
         } else {
           actionSummary = 'Amount is needed before saving this expense.';
@@ -2297,6 +2862,14 @@ export function createApp(options: CreateAppOptions = {}) {
             ctx.mode === 'demo'
               ? demoRecordCredit(crInput).snapshot
               : await db.dbRecordCredit(ctx.user, crInput, ctx.businessId);
+          await notifHub
+            .notifyCreditRecorded({
+              mode: ctx.mode,
+              snapshot: updatedSnap,
+              customerName: parsed.customerName,
+              fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+            })
+            .catch(() => {});
           actionSummary = `Recorded Udhaar: ${parsed.customerName} · +₹${parsed.amount.toLocaleString('en-IN')}`;
         } else {
           actionSummary = 'Customer name and amount are needed for Udhaar.';
@@ -2315,6 +2888,14 @@ export function createApp(options: CreateAppOptions = {}) {
             ctx.mode === 'demo'
               ? demoRecordPayment(payInput).snapshot
               : await db.dbRecordPayment(ctx.user, payInput, ctx.businessId);
+          await notifHub
+            .notifyPaymentRecorded({
+              mode: ctx.mode,
+              snapshot: updatedSnap,
+              customerName: parsed.customerName,
+              fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+            })
+            .catch(() => {});
           actionSummary = `Payment Received: ${parsed.customerName} · ₹${parsed.amount.toLocaleString('en-IN')}`;
         } else {
           actionSummary = 'Customer name and amount are needed for payment.';
@@ -2335,6 +2916,14 @@ export function createApp(options: CreateAppOptions = {}) {
             ctx.mode === 'demo'
               ? demoUpsertProduct(prodInput).snapshot
               : await db.dbUpsertProduct(ctx.user, prodInput, ctx.businessId);
+          await notifHub
+            .evaluateProductStockNotifications({
+              mode: ctx.mode,
+              previousProducts: currentSnap.products,
+              snapshot: updatedSnap,
+              fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+            })
+            .catch(() => {});
           actionSummary = `Updated Inventory: ${parsed.itemName} (${op} ${parsed.quantity})`;
         } else {
           actionSummary = 'Product name and quantity are needed to update inventory.';
@@ -2351,6 +2940,13 @@ export function createApp(options: CreateAppOptions = {}) {
           ctx.mode === 'demo'
             ? demoCreateReminder(remInput).snapshot
             : await db.dbCreateReminder(ctx.user, remInput, ctx.businessId);
+        await notifHub
+          .notifyReminderCreated({
+            mode: ctx.mode,
+            snapshot: updatedSnap,
+            fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
+          })
+          .catch(() => {});
         actionSummary = `Reminder Created: ${remInput.title} (${remInput.dueDate})`;
       } else if (parsed.intent === 'QUERY_REPORT') {
         queryReport = {
@@ -2577,6 +3173,14 @@ export function createApp(options: CreateAppOptions = {}) {
       const lang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
       const snapshot = await getSnapshotForContext(ctx);
       const insights = await generateBusinessInsightsWithGemini(snapshot, lang);
+      await notifHub
+        .notifyAiReportReady({
+          mode: ctx.mode,
+          snapshot,
+          userId: ctx.mode === 'demo' ? 'demo-user-001' : ctx.user.id,
+          reportType: 'insights',
+        })
+        .catch(() => {});
       res.json({ insights });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
@@ -2593,6 +3197,14 @@ export function createApp(options: CreateAppOptions = {}) {
       const lang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
       const snapshot = await getSnapshotForContext(ctx);
       const briefing = await generateDailyBriefingWithGemini(snapshot, lang);
+      await notifHub
+        .notifyAiReportReady({
+          mode: ctx.mode,
+          snapshot,
+          userId: ctx.mode === 'demo' ? 'demo-user-001' : ctx.user.id,
+          reportType: 'briefing',
+        })
+        .catch(() => {});
       res.json({ briefing });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;

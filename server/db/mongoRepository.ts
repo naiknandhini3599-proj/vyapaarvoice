@@ -4,6 +4,8 @@ import type { ClientSession, Db, Document, Filter, FindOptions, Sort, UpdateFilt
 import type {
   AiConversationRecord,
   AiMessageRecord,
+  AppModuleId,
+  AppNotificationRecord,
   AuditLogRecord,
   AuthorizedBusinessSummary,
   BulkImportResult,
@@ -18,10 +20,15 @@ import type {
   FeedbackRequestRecord,
   IssueReportRecord,
   LanguageCode,
+  NotificationCategory,
+  NotificationDeliveryStatus,
+  NotificationPreferences,
+  NotificationPriority,
   PaymentRecord,
   ProductRecord,
   PublicStorefrontPayload,
   PublicStorefrontUnavailablePayload,
+  PushSubscriptionDevice,
   SaleItemRecord,
   SaleRecord,
   SalesReturnRecord,
@@ -33,6 +40,12 @@ import type {
   SupportTicketItem,
 } from '../../shared/types.ts';
 import {
+  buildDefaultNotificationPreferences,
+  deriveDeviceLabel,
+  normalizeNotificationPreferences,
+} from '../../shared/notifications.ts';
+import type { CreateAppNotificationInput, ListNotificationsOptions } from '../db.ts';
+import {
   calculateLineTotal,
   calculateOutstandingCredit,
   detectAccountingIssues,
@@ -42,8 +55,10 @@ import {
 import { buildSnapshotFromRaw, type CreateSaleInput } from '../demoStore.ts';
 import { resolveProductPrimaryImage } from '../../shared/productImageCatalog.ts';
 import {
+  ensureNotificationCollectionsAndIndexes,
   getMongoDb,
   MONGO_COLLECTIONS,
+  NOTIFICATION_MONGO_COLLECTIONS,
   withMongoTransaction,
   type MongoCollectionName,
 } from './mongodb.ts';
@@ -184,6 +199,40 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
   };
   const nowIso = () => deps.nowIso!();
   const newId = () => deps.generateId!();
+  const bootstrappedNotifDbs = new WeakSet<Db>();
+
+  async function ensureNotifCollections(db: Db) {
+    if (bootstrappedNotifDbs.has(db)) return;
+    await ensureNotificationCollectionsAndIndexes(db);
+    bootstrappedNotifDbs.add(db);
+  }
+
+  function mapMongoNotification(doc: Document): AppNotificationRecord {
+    return {
+      id: String(doc.id),
+      userId: String(doc.userId),
+      businessId: String(doc.businessId),
+      eventType: String(doc.eventType),
+      eventKey: String(doc.eventKey),
+      category: (doc.category || 'system') as NotificationCategory,
+      title: String(doc.title),
+      description: String(doc.description || ''),
+      relatedRecordId: doc.relatedRecordId ? String(doc.relatedRecordId) : null,
+      relatedRecordType: doc.relatedRecordType ? String(doc.relatedRecordType) : null,
+      targetModule: (doc.targetModule || 'overview') as AppModuleId,
+      priority: (doc.priority === 'high' || doc.priority === 'low' ? doc.priority : 'normal') as NotificationPriority,
+      isRead: Boolean(doc.isRead),
+      createdAt: String(doc.createdAt),
+      readAt: doc.readAt ? String(doc.readAt) : null,
+      deliveryStatus: (doc.deliveryStatus === 'push_sent' || doc.deliveryStatus === 'push_failed'
+        ? doc.deliveryStatus
+        : 'in_app') as NotificationDeliveryStatus,
+      metadata:
+        doc.metadata && typeof doc.metadata === 'object' && !Array.isArray(doc.metadata)
+          ? (doc.metadata as Record<string, unknown>)
+          : {},
+    };
+  }
 
   async function ensureProfileRow(db: Db, user: User, session?: ClientSession) {
     const supabaseUserId = assertPlainString(user.id, 'user id');
@@ -3890,7 +3939,7 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
 
     async dbSavePushSubscription(
       user: User,
-      sub: { endpoint: string; p256dh: string; auth: string; userAgent?: string },
+      sub: { endpoint: string; p256dh: string; auth: string; userAgent?: string; deviceLabel?: string },
       requestedBusinessId?: string
     ) {
       const endpoint = assertPlainString(sub.endpoint, 'endpoint');
@@ -3898,6 +3947,8 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
       const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
       const supabaseUserId = assertPlainString(user.id, 'user id');
       const now = nowIso();
+      const userAgent = (sub.userAgent || '').slice(0, 250);
+      const deviceLabel = (sub.deviceLabel || deriveDeviceLabel(userAgent)).slice(0, 120);
 
       await col(db, MONGO_COLLECTIONS.push_subscriptions).updateOne(
         { endpoint },
@@ -3908,7 +3959,10 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
             endpoint,
             p256dh: sub.p256dh,
             auth: sub.auth,
-            userAgent: (sub.userAgent || '').slice(0, 250),
+            userAgent,
+            deviceLabel,
+            isActive: true,
+            lastUsedAt: now,
             updatedAt: now,
           },
           $setOnInsert: {
@@ -3938,6 +3992,334 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         p256dh: String(r.p256dh),
         auth: String(r.auth),
       }));
+    },
+
+    async dbListPushSubscriptionDevices(
+      user: User,
+      requestedBusinessId?: string
+    ): Promise<PushSubscriptionDevice[]> {
+      const db = await deps.getDb();
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const supabaseUserId = assertPlainString(user.id, 'user id');
+      const rows = await col(db, MONGO_COLLECTIONS.push_subscriptions)
+        .find({ businessId: biz.id }, { sort: { updatedAt: -1 } })
+        .toArray();
+      return rows
+        .filter((r) => !r.supabaseUserId || String(r.supabaseUserId) === supabaseUserId)
+        .map((r) => ({
+          id: String(r.id),
+          businessId: String(r.businessId),
+          userId: r.supabaseUserId ? String(r.supabaseUserId) : null,
+          endpoint: String(r.endpoint),
+          userAgent: String(r.userAgent || ''),
+          deviceLabel: String(r.deviceLabel || deriveDeviceLabel(String(r.userAgent || ''))),
+          createdAt: String(r.createdAt || r.updatedAt || nowIso()),
+          lastUsedAt: r.lastUsedAt ? String(r.lastUsedAt) : null,
+          isActive: r.isActive !== false,
+        }));
+    },
+
+    async dbRemovePushSubscriptionById(
+      user: User,
+      subscriptionId: string,
+      requestedBusinessId?: string
+    ): Promise<boolean> {
+      const safeSubId = assertPlainString(subscriptionId, 'subscriptionId');
+      const db = await deps.getDb();
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const supabaseUserId = assertPlainString(user.id, 'user id');
+      const existing = await col(db, MONGO_COLLECTIONS.push_subscriptions).findOne({
+        id: safeSubId,
+        businessId: biz.id,
+      });
+      if (!existing) return false;
+      if (existing.supabaseUserId && String(existing.supabaseUserId) !== supabaseUserId) {
+        return false;
+      }
+      await col(db, MONGO_COLLECTIONS.push_subscriptions).deleteOne({
+        id: safeSubId,
+        businessId: biz.id,
+      });
+      return true;
+    },
+
+    async dbListBusinessRecipientUserIds(businessId: string): Promise<string[]> {
+      const safeBizId = assertPlainString(businessId, 'businessId');
+      const db = await deps.getDb();
+      const [biz, memberships] = await Promise.all([
+        col(db, MONGO_COLLECTIONS.businesses).findOne({ id: safeBizId }),
+        col(db, MONGO_COLLECTIONS.business_members)
+          .find({ businessId: safeBizId, status: { $ne: 'suspended' } })
+          .toArray(),
+      ]);
+      const ids = new Set<string>();
+      if (biz?.ownerSupabaseUserId) ids.add(String(biz.ownerSupabaseUserId));
+      for (const m of memberships) {
+        if (m.supabaseUserId) ids.add(String(m.supabaseUserId));
+      }
+      return [...ids];
+    },
+
+    async dbListNotifications(
+      user: User,
+      options: ListNotificationsOptions = {},
+      requestedBusinessId?: string
+    ): Promise<{ notifications: AppNotificationRecord[]; unreadCount: number }> {
+      const db = await deps.getDb();
+      await ensureNotifCollections(db);
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const supabaseUserId = assertPlainString(user.id, 'user id');
+      const limit = Math.max(1, Math.min(200, Number(options.limit || 100)));
+      const notifCol = db.collection<Document>(NOTIFICATION_MONGO_COLLECTIONS.appNotifications);
+
+      const filter: Filter<Document> = { businessId: biz.id, userId: supabaseUserId };
+      if (options.status === 'unread') filter.isRead = false;
+      else if (options.status === 'read') filter.isRead = true;
+      if (options.category && options.category !== 'all') filter.category = options.category;
+      if (options.since) filter.createdAt = { $gt: options.since };
+
+      const [rows, unreadRows] = await Promise.all([
+        notifCol.find(filter, { sort: { createdAt: -1 }, limit }).toArray(),
+        notifCol.find({ businessId: biz.id, userId: supabaseUserId, isRead: false }).toArray(),
+      ]);
+
+      let mapped = rows.map(mapMongoNotification);
+      const searchTerm = (options.search || '').trim().toLowerCase();
+      if (searchTerm) {
+        mapped = mapped.filter(
+          (n) =>
+            n.title.toLowerCase().includes(searchTerm) ||
+            n.description.toLowerCase().includes(searchTerm) ||
+            n.category.toLowerCase().includes(searchTerm)
+        );
+      }
+
+      return {
+        notifications: mapped,
+        unreadCount: unreadRows.length,
+      };
+    },
+
+    async dbCreateNotification(
+      input: CreateAppNotificationInput
+    ): Promise<{ notification: AppNotificationRecord; created: boolean }> {
+      const db = await deps.getDb();
+      await ensureNotifCollections(db);
+      const notifCol = db.collection<Document>(NOTIFICATION_MONGO_COLLECTIONS.appNotifications);
+
+      const existing = await notifCol.findOne({
+        businessId: input.businessId,
+        userId: input.userId,
+        eventKey: input.eventKey,
+      });
+      if (existing) {
+        return { notification: mapMongoNotification(existing), created: false };
+      }
+
+      const now = nowIso();
+      const doc: Document = {
+        id: newId(),
+        userId: input.userId,
+        businessId: input.businessId,
+        eventType: input.eventType,
+        eventKey: input.eventKey,
+        category: input.category,
+        title: input.title,
+        description: input.description,
+        relatedRecordId: input.relatedRecordId || null,
+        relatedRecordType: input.relatedRecordType || null,
+        targetModule: input.targetModule,
+        priority: input.priority,
+        isRead: false,
+        createdAt: now,
+        readAt: null,
+        deliveryStatus: input.deliveryStatus || 'in_app',
+        metadata: input.metadata || {},
+      };
+
+      try {
+        await notifCol.insertOne(doc);
+        return { notification: mapMongoNotification(doc), created: true };
+      } catch (err) {
+        if (isMongoDuplicateKeyError(err)) {
+          const dup = await notifCol.findOne({
+            businessId: input.businessId,
+            userId: input.userId,
+            eventKey: input.eventKey,
+          });
+          if (dup) {
+            return { notification: mapMongoNotification(dup), created: false };
+          }
+        }
+        throw err;
+      }
+    },
+
+    async dbUpdateNotificationDeliveryStatus(
+      notificationId: string,
+      status: NotificationDeliveryStatus
+    ): Promise<void> {
+      const db = await deps.getDb();
+      await ensureNotifCollections(db);
+      const notifCol = db.collection<Document>(NOTIFICATION_MONGO_COLLECTIONS.appNotifications);
+      await notifCol.updateOne({ id: notificationId }, { $set: { deliveryStatus: status } });
+    },
+
+    async dbMarkNotificationRead(
+      user: User,
+      notificationId: string,
+      requestedBusinessId?: string
+    ): Promise<AppNotificationRecord | null> {
+      const safeId = assertPlainString(notificationId, 'notificationId');
+      const db = await deps.getDb();
+      await ensureNotifCollections(db);
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const supabaseUserId = assertPlainString(user.id, 'user id');
+      const notifCol = db.collection<Document>(NOTIFICATION_MONGO_COLLECTIONS.appNotifications);
+      const existing = await notifCol.findOne({
+        id: safeId,
+        businessId: biz.id,
+        userId: supabaseUserId,
+      });
+      if (!existing) return null;
+      const readAt = existing.readAt ? String(existing.readAt) : nowIso();
+      await notifCol.updateOne(
+        { id: safeId, businessId: biz.id, userId: supabaseUserId },
+        { $set: { isRead: true, readAt } }
+      );
+      const updated = await notifCol.findOne({ id: safeId, businessId: biz.id, userId: supabaseUserId });
+      return updated ? mapMongoNotification(updated) : null;
+    },
+
+    async dbMarkAllNotificationsRead(
+      user: User,
+      requestedBusinessId?: string
+    ): Promise<{ updatedCount: number }> {
+      const db = await deps.getDb();
+      await ensureNotifCollections(db);
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const supabaseUserId = assertPlainString(user.id, 'user id');
+      const notifCol = db.collection<Document>(NOTIFICATION_MONGO_COLLECTIONS.appNotifications);
+      const unread = await notifCol
+        .find({ businessId: biz.id, userId: supabaseUserId, isRead: false })
+        .toArray();
+      if (unread.length === 0) return { updatedCount: 0 };
+      const now = nowIso();
+      await notifCol.updateMany(
+        { businessId: biz.id, userId: supabaseUserId, isRead: false },
+        { $set: { isRead: true, readAt: now } }
+      );
+      return { updatedCount: unread.length };
+    },
+
+    async dbDeleteNotification(
+      user: User,
+      notificationId: string,
+      requestedBusinessId?: string
+    ): Promise<boolean> {
+      const safeId = assertPlainString(notificationId, 'notificationId');
+      const db = await deps.getDb();
+      await ensureNotifCollections(db);
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const supabaseUserId = assertPlainString(user.id, 'user id');
+      const notifCol = db.collection<Document>(NOTIFICATION_MONGO_COLLECTIONS.appNotifications);
+      const existing = await notifCol.findOne({
+        id: safeId,
+        businessId: biz.id,
+        userId: supabaseUserId,
+      });
+      if (!existing) return false;
+      await notifCol.deleteOne({ id: safeId, businessId: biz.id, userId: supabaseUserId });
+      return true;
+    },
+
+    async dbGetNotificationPreferencesForRecipient(
+      userId: string,
+      businessId: string
+    ): Promise<NotificationPreferences> {
+      const db = await deps.getDb();
+      await ensureNotifCollections(db);
+      const prefCol = db.collection<Document>(NOTIFICATION_MONGO_COLLECTIONS.notificationPreferences);
+      const existing = await prefCol.findOne({ businessId, userId });
+      if (!existing) {
+        return buildDefaultNotificationPreferences(userId, businessId);
+      }
+      return normalizeNotificationPreferences(
+        {
+          userId: String(existing.userId),
+          businessId: String(existing.businessId),
+          onboardingStatus: existing.onboardingStatus as NotificationPreferences['onboardingStatus'],
+          soundEnabled: Boolean(existing.soundEnabled),
+          volume: num(existing.volume, 80),
+          soundCategories: existing.soundCategories as NotificationPreferences['soundCategories'],
+          categoryToggles: existing.categoryToggles as NotificationPreferences['categoryToggles'],
+          lowStockThresholdOverride:
+            existing.lowStockThresholdOverride !== null && existing.lowStockThresholdOverride !== undefined
+              ? num(existing.lowStockThresholdOverride)
+              : null,
+          updatedAt: String(existing.updatedAt || nowIso()),
+        },
+        userId,
+        businessId
+      );
+    },
+
+    async dbGetNotificationPreferences(
+      user: User,
+      requestedBusinessId?: string
+    ): Promise<NotificationPreferences> {
+      const db = await deps.getDb();
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const supabaseUserId = assertPlainString(user.id, 'user id');
+      return this.dbGetNotificationPreferencesForRecipient(supabaseUserId, biz.id);
+    },
+
+    async dbUpsertNotificationPreferences(
+      user: User,
+      patch: Partial<NotificationPreferences>,
+      requestedBusinessId?: string
+    ): Promise<NotificationPreferences> {
+      const db = await deps.getDb();
+      await ensureNotifCollections(db);
+      const { business: biz } = await resolveBusinessContext(db, user, requestedBusinessId);
+      const supabaseUserId = assertPlainString(user.id, 'user id');
+      const current = await this.dbGetNotificationPreferencesForRecipient(supabaseUserId, biz.id);
+      const now = nowIso();
+      const merged = normalizeNotificationPreferences(
+        {
+          ...current,
+          ...patch,
+          soundCategories: { ...current.soundCategories, ...(patch.soundCategories || {}) },
+          categoryToggles: { ...current.categoryToggles, ...(patch.categoryToggles || {}) },
+          updatedAt: now,
+        },
+        supabaseUserId,
+        biz.id
+      );
+
+      const prefCol = db.collection<Document>(NOTIFICATION_MONGO_COLLECTIONS.notificationPreferences);
+      await prefCol.updateOne(
+        { businessId: biz.id, userId: supabaseUserId },
+        {
+          $set: {
+            businessId: biz.id,
+            userId: supabaseUserId,
+            onboardingStatus: merged.onboardingStatus,
+            soundEnabled: merged.soundEnabled,
+            volume: merged.volume,
+            soundCategories: merged.soundCategories,
+            categoryToggles: merged.categoryToggles,
+            lowStockThresholdOverride: merged.lowStockThresholdOverride ?? null,
+            updatedAt: now,
+          },
+          $setOnInsert: {
+            id: newId(),
+            createdAt: now,
+          },
+        },
+        { upsert: true }
+      );
+      return merged;
     },
 
     async dbListDuePushJobs() {
@@ -3991,6 +4373,50 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         },
       }));
     },
+
+    async dbListProductsForBusiness(businessId: string): Promise<ProductRecord[]> {
+      const safeBizId = assertPlainString(businessId, 'businessId');
+      const db = await deps.getDb();
+      const rows = await col(db, MONGO_COLLECTIONS.products).find({ businessId: safeBizId }).toArray();
+      return rows.map((p) => {
+        const rawAdditional = Array.isArray(p.additionalImages)
+          ? p.additionalImages.filter((x): x is string => typeof x === 'string')
+          : [];
+        const resolvedImg = resolveProductPrimaryImage({
+          imageUrl: typeof p.imageUrl === 'string' ? p.imageUrl : '',
+          imageSource: (typeof p.imageSource === 'string'
+            ? p.imageSource
+            : undefined) as ProductRecord['imageSource'],
+          additionalImages: rawAdditional,
+        });
+        return {
+          id: String(p.id),
+          businessId: String(p.businessId),
+          name: String(p.name),
+          brand: typeof p.brand === 'string' ? p.brand : '',
+          sku: typeof p.sku === 'string' ? p.sku : '',
+          barcode: typeof p.barcode === 'string' ? p.barcode : '',
+          aliases: Array.isArray(p.aliases) ? p.aliases.map(String) : [],
+          category: String(p.category || 'General Groceries'),
+          unit: String(p.unit || 'pcs'),
+          purchasePrice: num(p.purchasePrice),
+          sellingPrice: num(p.sellingPrice),
+          originalPrice:
+            p.originalPrice !== undefined && p.originalPrice !== null ? num(p.originalPrice) : undefined,
+          openingStock: num(p.openingStock),
+          availableStock: num(p.availableStock),
+          minStockLevel: num(p.minStockLevel),
+          isActive: p.isActive !== false,
+          description: typeof p.description === 'string' ? p.description : '',
+          imageUrl: resolvedImg.url,
+          imageSource: resolvedImg.source,
+          additionalImages: rawAdditional,
+          showInStorefront: p.showInStorefront !== false,
+          availableForOrdering: p.availableForOrdering !== false,
+          updatedAt: String(p.updatedAt),
+        };
+      });
+    },
   };
 }
 
@@ -4037,4 +4463,18 @@ export const dbUpdateOrderStatus = defaultRepo.dbUpdateOrderStatus.bind(defaultR
 export const dbSavePushSubscription = defaultRepo.dbSavePushSubscription.bind(defaultRepo);
 export const dbRemovePushSubscription = defaultRepo.dbRemovePushSubscription.bind(defaultRepo);
 export const dbListPushSubscriptionsForBusiness = defaultRepo.dbListPushSubscriptionsForBusiness.bind(defaultRepo);
+export const dbListPushSubscriptionDevices = defaultRepo.dbListPushSubscriptionDevices.bind(defaultRepo);
+export const dbRemovePushSubscriptionById = defaultRepo.dbRemovePushSubscriptionById.bind(defaultRepo);
+export const dbListBusinessRecipientUserIds = defaultRepo.dbListBusinessRecipientUserIds.bind(defaultRepo);
+export const dbListNotifications = defaultRepo.dbListNotifications.bind(defaultRepo);
+export const dbCreateNotification = defaultRepo.dbCreateNotification.bind(defaultRepo);
+export const dbUpdateNotificationDeliveryStatus = defaultRepo.dbUpdateNotificationDeliveryStatus.bind(defaultRepo);
+export const dbMarkNotificationRead = defaultRepo.dbMarkNotificationRead.bind(defaultRepo);
+export const dbMarkAllNotificationsRead = defaultRepo.dbMarkAllNotificationsRead.bind(defaultRepo);
+export const dbDeleteNotification = defaultRepo.dbDeleteNotification.bind(defaultRepo);
+export const dbGetNotificationPreferencesForRecipient = defaultRepo.dbGetNotificationPreferencesForRecipient.bind(defaultRepo);
+export const dbGetNotificationPreferences = defaultRepo.dbGetNotificationPreferences.bind(defaultRepo);
+export const dbUpsertNotificationPreferences = defaultRepo.dbUpsertNotificationPreferences.bind(defaultRepo);
 export const dbListDuePushJobs = defaultRepo.dbListDuePushJobs.bind(defaultRepo);
+export const dbListProductsForBusiness = defaultRepo.dbListProductsForBusiness.bind(defaultRepo);
+
