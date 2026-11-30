@@ -19,6 +19,7 @@ import {
   Sparkles,
   Trash2,
   Wallet,
+  X,
 } from 'lucide-react';
 import type {
   AppNotificationRecord,
@@ -227,8 +228,19 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search alerts by title, customer, order..."
-                className="w-full pl-8 pr-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+                aria-label="Search notifications"
+                className="w-full pl-8 pr-8 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear alerts search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#6E4E37] hover:text-[#291D14] rounded-md"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
             <select
               aria-label="Filter notifications by category"
@@ -247,7 +259,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
               type="button"
               onClick={() => void onRefresh()}
               disabled={loading}
-              className="px-3 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#4A321F] rounded-xl hover:bg-[#FEF3C7] whitespace-nowrap shrink-0"
+              className="px-3 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#4A321F] rounded-xl hover:bg-[#FEF3C7] whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               {loading ? 'Refreshing...' : 'Refresh'}
             </button>
@@ -255,7 +267,13 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         </div>
 
         {/* Notifications List */}
-        {filtered.length === 0 ? (
+        {loading && notifications.length === 0 ? (
+          <div className="space-y-2.5" aria-busy="true" aria-label="Loading notifications">
+            {[1, 2, 3, 4].map((n) => (
+              <div key={n} className="h-20 rounded-2xl bg-[#FFFDF5] border border-amber-200/80 animate-pulse" />
+            ))}
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="p-10 text-center bg-[#FFFDF5] border border-amber-200/70 rounded-2xl space-y-2">
             <Bell className="w-7 h-7 text-amber-500 mx-auto" />
             <div className="text-sm font-semibold text-[#291D14]">
@@ -266,6 +284,20 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
             <p className="text-xs text-[#6E4E37] max-w-md mx-auto">
               Real alerts appear automatically when online orders arrive, sales or payments are recorded, stock drops below threshold, or due reminders fire.
             </p>
+            {(searchQuery || statusTab !== 'all' || categoryFilter !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setStatusTab('all');
+                  setCategoryFilter('all');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-amber-100 text-[#9A3412] rounded-xl hover:bg-amber-200"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Clear Filters</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-2.5">

@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   UserCheck,
   Wrench,
+  X,
 } from 'lucide-react';
 import type { BusinessWorkspaceSnapshot, PaymentRecord, SaleRecord } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
@@ -99,6 +100,7 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
       });
       if (!json.snapshot) throw new Error('Failed to save payment.');
       onSnapshotUpdate(json.snapshot);
+      setStatusMsg('Payment receipt recorded and customer balance updated.');
       setPayAmount('');
       setPayRef('');
       setPayNote('');
@@ -321,8 +323,19 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
                 value={invSearch}
                 onChange={(e) => setInvSearch(e.target.value)}
                 placeholder="Search invoice #, customer, or item..."
-                className="w-full pl-8 pr-3 py-2 min-h-[40px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+                aria-label="Search invoices"
+                className="w-full pl-8 pr-8 py-2 min-h-[40px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
               />
+              {invSearch && (
+                <button
+                  type="button"
+                  onClick={() => setInvSearch('')}
+                  aria-label="Clear invoice search"
+                  className="absolute right-2 top-2 p-1 text-[#8A6743] hover:text-[#291D14] rounded-md"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             {filteredSales.length === 0 ? (
@@ -544,6 +557,11 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
   return (
     <div className="space-y-6">
       {error && <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>}
+      {statusMsg && (
+        <div className="no-print p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">
+          {statusMsg}
+        </div>
+      )}
 
       <form onSubmit={handleRecordPayment} className="no-print vv-surface-3d rounded-2xl p-6 space-y-4">
         <div className="flex items-center gap-2 border-b border-amber-200/60 pb-3">

@@ -626,6 +626,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
       }
       if (queuedOffline) {
         setStatusMsg('Reminder saved offline — it will sync when back online.');
+      } else {
+        setStatusMsg('Reminder added to your schedule.');
       }
       setRemTitle('');
     } catch (err) {
@@ -638,6 +640,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const handleToggleReminder = async (id: string) => {
     setBusy(true);
     setError(null);
+    setStatusMsg(null);
     try {
       const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
         snapshot?: BusinessWorkspaceSnapshot;
@@ -653,6 +656,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
       if (!queuedOffline && !response?.snapshot) {
         throw new Error(response?.error || 'Failed to update reminder.');
       }
+      setStatusMsg(queuedOffline ? 'Reminder toggle queued offline.' : 'Reminder status updated.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update reminder.');
     } finally {
@@ -747,12 +751,14 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const handleDeleteReminder = async (id: string) => {
     setBusy(true);
     setError(null);
+    setStatusMsg(null);
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>(`/api/reminders/${id}`, {
         method: 'DELETE',
         headers: { ...apiHeaders },
       });
       if (json.snapshot) onSnapshotUpdate(json.snapshot);
+      setStatusMsg('Reminder removed.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete reminder.');
     } finally {
@@ -1979,9 +1985,9 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
             <button
               type="submit"
               disabled={busy}
-              className="inline-flex items-center gap-1.5 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-60"
             >
-              <Plus className="w-3.5 h-3.5" />
+              {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
               <span>Add Reminder</span>
             </button>
           </div>
@@ -2223,8 +2229,13 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               placeholder="Describe how this would help your business..."
               className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
             />
-            <button type="submit" disabled={busy} className="px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl">
-              Submit Feedback
+            <button
+              type="submit"
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-60"
+            >
+              {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>Submit Feedback</span>
             </button>
           </form>
 
@@ -2271,8 +2282,13 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               placeholder="Steps to reproduce or what went wrong..."
               className="w-full px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
             />
-            <button type="submit" disabled={busy} className="px-4 py-2 min-h-[40px] text-xs font-semibold bg-[#7C2D12] hover:bg-[#5E210C] text-[#FFF8EB] rounded-xl">
-              Report Issue
+            <button
+              type="submit"
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold bg-[#7C2D12] hover:bg-[#5E210C] text-[#FFF8EB] rounded-xl disabled:opacity-60"
+            >
+              {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>Report Issue</span>
             </button>
           </form>
         </div>

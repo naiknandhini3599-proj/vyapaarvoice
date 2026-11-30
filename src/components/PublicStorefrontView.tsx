@@ -54,6 +54,16 @@ import {
   ORDER_PROGRESS_STEPS_DELIVERY,
   ORDER_PROGRESS_STEPS_PICKUP,
 } from '../../shared/orders.ts';
+import {
+  buildDraftPreviewTestOrder,
+  clearPreviewTestOrders,
+  findPreviewTestOrder,
+  isPreviewTestOrder,
+  isPreviewTestOrderCode,
+  loadPreviewTestOrders,
+  savePreviewTestOrder,
+  validateStorefrontCheckoutInput,
+} from '../../shared/storefrontPreviewOrder.ts';
 
 interface PublicStorefrontViewProps {
   slug: string;
@@ -278,6 +288,32 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
   const [trackBusy, setTrackBusy] = useState(false);
   const [trackError, setTrackError] = useState<string | null>(null);
   const [trackedOrder, setTrackedOrder] = useState<StorefrontOrderRecord | null>(null);
+  const [previewTestOrders, setPreviewTestOrders] = useState<StorefrontOrderRecord[]>(() =>
+    loadPreviewTestOrders(slug)
+  );
+  const [cartToast, setCartToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPreviewTestOrders(loadPreviewTestOrders(slug));
+  }, [slug]);
+
+  useEffect(() => {
+    if (!cartToast) return;
+    const t = window.setTimeout(() => setCartToast(null), 1800);
+    return () => window.clearTimeout(t);
+  }, [cartToast]);
+
+  useEffect(() => {
+    if (!detailProduct && !showCheckout) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        if (showCheckout && !orderBusy) setShowCheckout(false);
+        else if (detailProduct) setDetailProduct(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [detailProduct, showCheckout, orderBusy]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -533,9 +569,23 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
     fulfillmentType === 'delivery' ? Math.max(0, Number(data?.card.deliveryFee || 0)) : 0;
   const payableTotal = Math.round((cartSubtotal + deliveryFee) * 100) / 100;
 
-  const setProductCartQty = (productId: string, nextQty: number, maxStock: number) => {
+  const isOwnerPreviewMode = Boolean(previewMode || data?.isPreview);
+  const isDraftTestCheckout = Boolean(
+    isOwnerPreviewMode && (!data?.card?.isPublished || data?.card?.isTemporarilyUnavailable)
+  );
+
+  const setProductCartQty = (
+    productId: string,
+    nextQty: number,
+    maxStock: number,
+    productName?: string
+  ) => {
     setCart((prev) => {
+      const prevQty = prev[productId] || 0;
       const clamped = Math.max(0, Math.min(maxStock, Math.round(nextQty * 100) / 100));
+      if (clamped > prevQty && productName) {
+        setCartToast(`Added ${productName} to cart`);
+      }
       if (clamped <= 0) {
         const copy = { ...prev };
         delete copy[productId];
@@ -548,30 +598,18 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setOrderError(null);
-    if ((previewMode || data?.isPreview) && data?.card?.isPublished === false) {
-      setOrderError(
-        'Checkout submission is disabled in Draft Preview. Publish your Mini Storefront from Storefront Ops to accept live customer orders.'
-      );
-      return;
-    }
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      setOrderError('You appear to be offline. Please reconnect to place your order.');
-      return;
-    }
-    if (cartLines.length === 0) {
-      setOrderError('Add at least one available item to your cart.');
-      return;
-    }
-    if (custName.trim().length < 2) {
-      setOrderError('Please enter your full name.');
-      return;
-    }
-    if (custPhone.replace(/\D/g, '').length < 6) {
-      setOrderError('Please enter a valid mobile number.');
-      return;
-    }
-    if (fulfillmentType === 'delivery' && custAddress.trim().length < 4) {
-      setOrderError('Please enter your complete delivery address.');
+    const validationError = validateStorefrontCheckoutInput({
+      itemCount: cartLines.length,
+      customerName: custName,
+      customerPhone: custPhone,
+      customerEmail: custEmail,
+      fulfillmentType,
+      customerAddress: custAddress,
+      allowPickup: data?.card?.allowPickup,
+      allowDelivery: data?.card?.allowDelivery,
+    });
+    if (validationError) {
+      setOrderError(validationError);
       return;
     }
 
@@ -590,6 +628,58 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
       } catch {
         // Ignore storage error
       }
+    }
+
+    // Isolated Owner Draft/Paused Preview Test Checkout: never touches real orders, stock, ledger, P&L, or notifications
+    if (isDraftTestCheckout && data) {
+      setOrderBusy(true);
+      try {
+        const testOrder = buildDraftPreviewTestOrder({
+          slug,
+          businessId: data.card.businessId,
+          customerName: custName,
+          customerPhone: custPhone,
+          customerEmail: custEmail,
+          customerAddress: custAddress,
+          landmark: custLandmark,
+          fulfillmentType,
+          paymentMethod,
+          notes: orderNotes,
+          deliveryFee: data.card.deliveryFee,
+          items: cartLines.map((l) => {
+            const resolved = resolveProductPrimaryImage(l.product);
+            return {
+              productId: l.product.id,
+              productName: l.product.name,
+              imageUrl: isSafeImageUrl(resolved.url) ? resolved.url : undefined,
+              quantity: l.quantity,
+              unit: l.product.unit,
+              unitPrice: l.product.sellingPrice,
+              lineTotal: l.lineTotal,
+            };
+          }),
+        });
+        const nextList = savePreviewTestOrder(slug, testOrder);
+        setPreviewTestOrders(nextList);
+        setPlacedOrder(testOrder);
+        setTrackCode(testOrder.orderCode);
+        setTrackPhone(custPhone.trim());
+        setTrackToken(testOrder.trackingToken || '');
+        setTrackError(null);
+        setTrackedOrder(testOrder);
+        setShowTracker(true);
+        setCart({});
+        setShowCheckout(false);
+        setOrderNotes('');
+      } finally {
+        setOrderBusy(false);
+      }
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setOrderError('You appear to be offline. Please reconnect to place your order.');
+      return;
     }
 
     setOrderBusy(true);
@@ -650,6 +740,21 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
       setTrackError('Enter your Order Code and at least 4 digits of your phone number.');
       return;
     }
+
+    if (isDraftTestCheckout || (isOwnerPreviewMode && isPreviewTestOrderCode(trackCode))) {
+      const localTestOrder = findPreviewTestOrder(slug, trackCode, trackPhone, trackToken);
+      if (localTestOrder) {
+        setTrackedOrder(localTestOrder);
+        return;
+      }
+      if (isDraftTestCheckout || isPreviewTestOrderCode(trackCode)) {
+        setTrackError(
+          'Test order not found in this preview session. Place a test order or check the TEST-ORD code and mobile number.'
+        );
+        return;
+      }
+    }
+
     setTrackBusy(true);
     try {
       const query = trackToken.trim()
@@ -930,14 +1035,14 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
             </span>
             <span className="font-semibold text-amber-200">
               {!safeCard?.isPublished
-                ? 'Draft (Hidden from public customers)'
+                ? 'Draft (Hidden from public customers) · Test Checkout Active'
                 : safeCard?.isTemporarilyUnavailable
-                  ? 'Temporarily Paused'
+                  ? 'Temporarily Paused · Test Checkout Active'
                   : 'Live Publicly'}
             </span>
             <span className="text-amber-100/80 hidden sm:inline">
-              · {!safeCard?.isPublished
-                ? 'Only your signed-in workspace can view this preview until you click Publish Storefront.'
+              · {isDraftTestCheckout
+                ? 'Test orders here simulate checkout without modifying inventory, sales, P&L, or real orders.'
                 : 'Previewing your live customer storefront view.'}
             </span>
           </div>
@@ -969,27 +1074,51 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
         {/* Order Confirmation Banner */}
         {placedOrder && (
-          <div className="vv-surface-3d rounded-3xl p-6 border border-emerald-500 space-y-3">
+          <div
+            className={`vv-surface-3d vv-animate-pop rounded-3xl p-6 space-y-3 border ${
+              isPreviewTestOrder(placedOrder) ? 'border-amber-500 bg-amber-50/70' : 'border-emerald-500'
+            }`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-emerald-800 font-bold text-base">
-                <CheckCircle2 className="w-5 h-5 text-emerald-600" />
-                <span>Order Placed! Order Code: {placedOrder.orderCode}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className={`flex items-center gap-2 font-bold text-base ${
+                    isPreviewTestOrder(placedOrder) ? 'text-[#9A3412]' : 'text-emerald-800'
+                  }`}
+                >
+                  <CheckCircle2
+                    className={`w-5 h-5 ${
+                      isPreviewTestOrder(placedOrder) ? 'text-orange-600' : 'text-emerald-600'
+                    }`}
+                  />
+                  <span>
+                    {isPreviewTestOrder(placedOrder) ? 'Test Order Simulated!' : 'Order Placed!'} Order Code:{' '}
+                    {placedOrder.orderCode}
+                  </span>
+                </div>
+                {isPreviewTestOrder(placedOrder) && (
+                  <span className="px-2 py-0.5 rounded-md bg-orange-600 text-white text-[10px] font-bold uppercase tracking-wide">
+                    Preview Test Order Only
+                  </span>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const url = buildOrderTrackingShareUrl(placedOrder);
-                    void navigator.clipboard.writeText(url).then(() => {
-                      setCopiedTrackLink(true);
-                      setTimeout(() => setCopiedTrackLink(false), 2000);
-                    });
-                  }}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300 rounded-xl hover:bg-amber-50 whitespace-nowrap"
-                >
-                  <Copy className="w-3.5 h-3.5 text-orange-600" />
-                  <span>{copiedTrackLink ? 'Copied Tracking Link' : 'Copy Tracking Link'}</span>
-                </button>
+                {!isPreviewTestOrder(placedOrder) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = buildOrderTrackingShareUrl(placedOrder);
+                      void navigator.clipboard.writeText(url).then(() => {
+                        setCopiedTrackLink(true);
+                        setTimeout(() => setCopiedTrackLink(false), 2000);
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300 rounded-xl hover:bg-amber-50 whitespace-nowrap"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-orange-600" />
+                    <span>{copiedTrackLink ? 'Copied Tracking Link' : 'Copy Tracking Link'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
@@ -1009,10 +1138,23 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Download Receipt PDF</span>
+                  <span>{isPreviewTestOrder(placedOrder) ? 'Download Test Receipt PDF' : 'Download Receipt PDF'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlacedOrder(null)}
+                  className="p-1.5 text-[#6E4E37] hover:text-[#291D14] rounded-lg"
+                  aria-label="Dismiss order confirmation"
+                >
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
+            {isPreviewTestOrder(placedOrder) && (
+              <div className="text-xs text-[#7C2D12] bg-amber-100/80 border border-amber-300 rounded-xl px-3 py-2">
+                Simulated Draft Preview checkout only — no live storefront order, stock deduction, sale, P&amp;L entry, or real notification was created.
+              </div>
+            )}
             <div className="space-y-2">
               <div className="flex flex-wrap gap-2">
                 {placedOrder.items.map((it) => {
@@ -1058,11 +1200,11 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
         {/* Order Tracker Panel */}
         {showTracker && (
-          <div className="vv-surface-3d rounded-3xl p-6 space-y-4">
-            <div className="flex items-center justify-between">
+          <div className="vv-surface-3d vv-animate-pop rounded-3xl p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-base font-bold text-[#291D14] flex items-center gap-2">
                 <PackageSearch className="w-4 h-4 text-orange-600" />
-                <span>Track Your Order Status</span>
+                <span>{isDraftTestCheckout ? 'Track Your Order / Preview Test Orders' : 'Track Your Order Status'}</span>
               </h2>
               <button
                 type="button"
@@ -1072,13 +1214,56 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                 Close
               </button>
             </div>
+            {isDraftTestCheckout && previewTestOrders.length > 0 && (
+              <div className="p-3 bg-amber-50 border border-amber-300/80 rounded-2xl text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#7C2D12]">
+                    Session Test Orders ({previewTestOrders.length}) — Isolated to Preview Only
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearPreviewTestOrders(slug);
+                      setPreviewTestOrders([]);
+                      if (trackedOrder && isPreviewTestOrder(trackedOrder)) setTrackedOrder(null);
+                      if (placedOrder && isPreviewTestOrder(placedOrder)) setPlacedOrder(null);
+                    }}
+                    className="text-[11px] font-semibold text-red-700 hover:underline"
+                  >
+                    Clear Test Orders
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {previewTestOrders.map((testOrd) => (
+                    <button
+                      key={testOrd.id}
+                      type="button"
+                      onClick={() => {
+                        setTrackCode(testOrd.orderCode);
+                        setTrackPhone(testOrd.customerPhone);
+                        setTrackToken(testOrd.trackingToken || '');
+                        setTrackError(null);
+                        setTrackedOrder(testOrd);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg border font-mono text-[11px] font-semibold ${
+                        trackedOrder?.id === testOrd.id
+                          ? 'vv-amber-glow text-white border-transparent'
+                          : 'bg-[#FFFDF5] border-amber-300 text-[#291D14] hover:bg-amber-100'
+                      }`}
+                    >
+                      {testOrd.orderCode} · ₹{testOrd.totalAmount.toLocaleString('en-IN')}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <form onSubmit={handleTrackOrder} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <input
                 type="text"
                 required
                 value={trackCode}
                 onChange={(e) => setTrackCode(e.target.value)}
-                placeholder="Order Code (e.g. ORD-4821)"
+                placeholder={isDraftTestCheckout ? 'Test Code (e.g. TEST-ORD-123456)' : 'Order Code (e.g. ORD-4821)'}
                 className="px-3.5 py-2 min-h-[42px] text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl font-mono"
               />
               <input
@@ -1103,9 +1288,14 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
             {trackedOrder && (
               <div className="p-4 bg-[#FFFDF5] border border-amber-300/80 rounded-2xl text-xs space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono font-bold text-sm text-[#291D14]">{trackedOrder.orderCode}</span>
-                    <span className="ml-2 text-[#6E4E37]">
+                    {isPreviewTestOrder(trackedOrder) && (
+                      <span className="px-2 py-0.5 rounded-md bg-orange-600 text-white text-[10px] font-bold uppercase">
+                        Preview Test Order
+                      </span>
+                    )}
+                    <span className="text-[#6E4E37]">
                       · {new Date(trackedOrder.createdAt).toLocaleString('en-IN')}
                     </span>
                   </div>
@@ -1392,8 +1582,19 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                     value={searchTerm}
                     onChange={(e) => setSearchTerm(e.target.value)}
                     placeholder="Search products, brands, or categories..."
-                    className="w-full pl-9 pr-3 py-2 min-h-[42px] text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
+                    aria-label="Search store catalogue"
+                    className="w-full pl-9 pr-9 py-2 min-h-[42px] text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl focus:outline-none focus:border-orange-500"
                   />
+                  {searchTerm && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchTerm('')}
+                      aria-label="Clear product search"
+                      className="absolute right-2.5 top-2.5 p-1 rounded-md text-[#8A6743] hover:text-[#291D14] hover:bg-amber-100"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[42px] bg-[#FFFDF5] border border-amber-300/80 rounded-xl text-xs">
@@ -1401,6 +1602,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                     <select
                       value={sortBy}
                       onChange={(e) => setSortBy(e.target.value as 'featured' | 'price_asc' | 'price_desc')}
+                      aria-label="Sort products"
                       className="bg-transparent focus:outline-none font-medium text-[#291D14]"
                     >
                       <option value="featured">Sort: Featured</option>
@@ -1441,7 +1643,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
           )}
 
           {filteredProducts.length === 0 ? (
-            <div className="vv-surface-3d rounded-2xl p-10 text-center space-y-2">
+            <div className="vv-surface-3d rounded-2xl p-10 text-center space-y-3">
               <Package className="w-8 h-8 text-orange-600 mx-auto" />
               <div className="text-sm font-semibold text-[#291D14]">
                 {allStoreProducts.length === 0 ? 'No Products Listed Yet' : 'No Matching Products'}
@@ -1451,6 +1653,20 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                   ? 'This shop has not published products to its Mini Store yet. Please check back soon or call the shop.'
                   : 'Try clearing your search or category filter to view more items.'}
               </p>
+              {allStoreProducts.length > 0 && (searchTerm || selectedCategory !== 'All' || inStockOnly) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchTerm('');
+                    setSelectedCategory('All');
+                    setInStockOnly(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300 text-[#9A3412] rounded-xl hover:bg-amber-50"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Clear Filters</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -1488,6 +1704,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                               <img
                                 src={resolvedImg.url}
                                 alt={prod.name}
+                                loading="lazy"
+                                decoding="async"
                                 referrerPolicy="no-referrer"
                                 onError={() => setBrokenImages((prev) => ({ ...prev, [prod.id]: true }))}
                                 className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
@@ -1571,8 +1789,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                       ) : qtyInCart <= 0 ? (
                         <button
                           type="button"
-                          onClick={() => setProductCartQty(prod.id, 1, prod.availableStock)}
-                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
+                          onClick={() => setProductCartQty(prod.id, 1, prod.availableStock, prod.name)}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[42px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           <span>Add to Cart</span>
@@ -1582,7 +1800,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                           <button
                             type="button"
                             onClick={() => setProductCartQty(prod.id, qtyInCart - 1, prod.availableStock)}
-                            className="p-1.5 bg-[#FFFDF5] rounded-lg text-[#291D14]"
+                            className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center bg-[#FFFDF5] rounded-lg text-[#291D14]"
                             aria-label="Decrease quantity"
                           >
                             <Minus className="w-3.5 h-3.5" />
@@ -1593,8 +1811,10 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                           <button
                             type="button"
                             disabled={qtyInCart >= prod.availableStock}
-                            onClick={() => setProductCartQty(prod.id, qtyInCart + 1, prod.availableStock)}
-                            className="p-1.5 bg-[#FFFDF5] rounded-lg text-[#291D14] disabled:opacity-40"
+                            onClick={() =>
+                              setProductCartQty(prod.id, qtyInCart + 1, prod.availableStock, prod.name)
+                            }
+                            className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center bg-[#FFFDF5] rounded-lg text-[#291D14] disabled:opacity-40"
                             aria-label="Increase quantity"
                           >
                             <Plus className="w-3.5 h-3.5" />
@@ -1610,9 +1830,20 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
         </section>
       </main>
 
+      {cartToast && !showCheckout && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-xl bg-[#291D14] text-[#FFFDF5] text-xs font-semibold shadow-lg flex items-center gap-2 vv-animate-pop whitespace-nowrap"
+        >
+          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <span>{cartToast}</span>
+        </div>
+      )}
+
       {/* Sticky Bottom Cart Bar */}
       {cartLines.length > 0 && !showCheckout && (
-        <div className="fixed bottom-4 left-4 right-4 z-40 max-w-2xl mx-auto">
+        <div className="fixed bottom-4 left-4 right-4 z-40 max-w-2xl mx-auto vv-animate-pop">
           <div className="vv-amber-glow text-white rounded-2xl px-4 py-3 shadow-xl flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <ShoppingCart className="w-5 h-5 shrink-0" />
@@ -1624,9 +1855,9 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
             <button
               type="button"
               onClick={() => setShowCheckout(true)}
-              className="px-4 py-2 min-h-[38px] bg-[#FFFDF5] text-[#9A3412] font-bold text-xs rounded-xl shrink-0 whitespace-nowrap"
+              className="px-4 py-2 min-h-[40px] bg-[#FFFDF5] text-[#9A3412] font-bold text-xs rounded-xl shrink-0 whitespace-nowrap"
             >
-              Review Cart &amp; Checkout
+              {isDraftTestCheckout ? 'Review Cart & Test Checkout' : 'Review Cart & Checkout'}
             </button>
           </div>
         </div>
@@ -1634,8 +1865,16 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
       {/* Product Detail Modal */}
       {detailProduct && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#291D14]/50 backdrop-blur-xs">
-          <div className="vv-surface-3d rounded-3xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={detailProduct.name}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDetailProduct(null);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#291D14]/50 backdrop-blur-xs"
+        >
+          <div className="vv-surface-3d vv-animate-modal rounded-3xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-4">
             <div className="flex items-center justify-between border-b border-amber-200/70 pb-3">
               <div className="text-xs font-bold text-[#9A3412] truncate">
                 {detailProduct.brand ? `${detailProduct.brand} · ` : ''}
@@ -1730,7 +1969,12 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                   type="button"
                   onClick={() => {
                     const current = cart[detailProduct.id] || 0;
-                    setProductCartQty(detailProduct.id, Math.max(1, current + 1), detailProduct.availableStock);
+                    setProductCartQty(
+                      detailProduct.id,
+                      Math.max(1, current + 1),
+                      detailProduct.availableStock,
+                      detailProduct.name
+                    );
                     setDetailProduct(null);
                   }}
                   className="inline-flex items-center gap-1.5 px-5 py-2.5 min-h-[42px] text-xs font-bold text-white vv-amber-glow rounded-xl"
@@ -1754,18 +1998,43 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
       {/* Cart & Checkout Modal */}
       {showCheckout && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#291D14]/45 backdrop-blur-xs">
-          <div className="vv-surface-3d rounded-3xl max-w-lg w-full max-h-[92vh] overflow-y-auto p-6 space-y-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={isDraftTestCheckout ? 'Your Cart & Preview Test Checkout' : 'Your Cart & Checkout'}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !orderBusy) setShowCheckout(false);
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#291D14]/45 backdrop-blur-xs"
+        >
+          <div className="vv-surface-3d vv-animate-modal rounded-3xl max-w-lg w-full max-h-[92vh] overflow-y-auto p-6 space-y-4">
             <div className="flex items-center justify-between border-b border-amber-200/70 pb-3">
-              <h3 className="text-lg font-bold text-[#291D14]">Your Cart &amp; Checkout</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-lg font-bold text-[#291D14]">
+                  {isDraftTestCheckout ? 'Test Checkout (Draft Preview)' : 'Your Cart & Checkout'}
+                </h3>
+                {isDraftTestCheckout && (
+                  <span className="px-2 py-0.5 rounded-md bg-orange-600 text-white text-[10px] font-bold uppercase">
+                    Simulation
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
+                disabled={orderBusy}
                 onClick={() => setShowCheckout(false)}
-                className="text-xs font-semibold text-[#6E4E37] hover:text-[#291D14]"
+                className="p-1.5 text-[#6E4E37] hover:text-[#291D14] rounded-lg"
+                aria-label="Close checkout"
               >
-                Close
+                <X className="w-4 h-4" />
               </button>
             </div>
+
+            {isDraftTestCheckout && (
+              <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-[#7C2D12]">
+                <strong>Draft Preview Test Checkout:</strong> Use this form to verify your storefront cart, delivery fee, and confirmation flow. Submitting creates a simulated <span className="font-mono font-semibold">TEST-ORD</span> receipt only — real orders, inventory stock, ledger, P&amp;L, and customer notifications remain untouched.
+              </div>
+            )}
 
             {orderError && (
               <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{orderError}</div>
@@ -2040,10 +2309,13 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                     <button
                       type="submit"
                       disabled={orderBusy}
-                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-6 py-2.5 min-h-[44px] text-xs font-bold text-white vv-amber-glow rounded-xl"
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-6 py-2.5 min-h-[44px] text-xs font-bold text-white vv-amber-glow rounded-xl disabled:opacity-60"
                     >
                       {orderBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      <span>Place Order · ₹{payableTotal.toLocaleString('en-IN')}</span>
+                      <span>
+                        {isDraftTestCheckout ? 'Place Test Order' : 'Place Order'} · ₹
+                        {payableTotal.toLocaleString('en-IN')}
+                      </span>
                     </button>
                   </div>
                 </form>

@@ -150,6 +150,8 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
       }
       if (queuedOffline) {
         setStatusMsg('Saved offline — invoice queued and will sync automatically when connected.');
+      } else {
+        setStatusMsg('Sale invoice recorded and inventory & ledger updated.');
       }
       setLines([{ productId: '', productName: '', quantity: '1', unit: 'pcs', unitPrice: '', discountAmount: '0' }]);
       setInvoiceDiscount('0');
@@ -166,6 +168,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
   const handleCancelSale = async (saleId: string) => {
     setBusy(true);
     setError(null);
+    setStatusMsg(null);
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>(
         `/api/sales/${saleId}/cancel`,
@@ -176,6 +179,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
       );
       if (!json.snapshot) throw new Error(json.error || 'Failed to cancel sale.');
       onSnapshotUpdate(json.snapshot);
+      setStatusMsg('Invoice cancelled and stock & ledger balances reversed.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to cancel invoice.');
     } finally {
@@ -217,6 +221,8 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
       }
       if (queuedOffline) {
         setStatusMsg('Saved offline — expense queued and will sync automatically when connected.');
+      } else {
+        setStatusMsg('Expense saved and operating summary updated.');
       }
       setExpTitle('');
       setExpAmount('');
@@ -231,6 +237,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
   const handleCancelExpense = async (id: string) => {
     setBusy(true);
     setError(null);
+    setStatusMsg(null);
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>(`/api/expenses/${id}`, {
         method: 'DELETE',
@@ -238,6 +245,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
       });
       if (!json.snapshot) throw new Error(json.error || 'Unable to cancel expense.');
       onSnapshotUpdate(json.snapshot);
+      setStatusMsg('Expense cancelled.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to cancel expense.');
     } finally {
@@ -411,6 +419,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
                       onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
                       className="p-2 text-red-600 hover:bg-red-50 rounded-lg mt-4"
                       title="Remove line"
+                      aria-label={`Remove item line ${idx + 1}`}
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

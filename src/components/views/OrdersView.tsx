@@ -17,6 +17,7 @@ import {
   Search,
   ShoppingBag,
   Truck,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -241,18 +242,42 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               placeholder="Search code, customer, phone..."
-              className="w-full pl-8 pr-3 py-2 min-h-[38px] text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+              aria-label="Search orders"
+              className="w-full pl-8 pr-8 py-2 min-h-[38px] text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
             />
+            {searchTerm && (
+              <button
+                type="button"
+                onClick={() => setSearchTerm('')}
+                aria-label="Clear order search"
+                className="absolute right-2 top-2 p-1 text-[#8A6743] hover:text-[#291D14] rounded-md"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
 
         {filteredOrders.length === 0 ? (
-          <div className="py-12 text-center space-y-2 border border-dashed border-amber-300 rounded-2xl vv-surface-butter">
+          <div className="py-12 text-center space-y-2.5 border border-dashed border-amber-300 rounded-2xl vv-surface-butter">
             <ShoppingBag className="w-8 h-8 text-orange-600 mx-auto" />
             <p className="text-sm font-semibold text-[#291D14]">No orders match this filter</p>
             <p className="text-xs text-[#6E4E37]">
               Share your Digital Business Card QR code so customers can place pickup or delivery orders directly from your catalogue.
             </p>
+            {(filter !== 'all' || searchTerm) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilter('all');
+                  setSearchTerm('');
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300 text-[#9A3412] rounded-xl hover:bg-amber-50"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>Show All Orders</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-4">

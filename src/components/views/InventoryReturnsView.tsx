@@ -332,6 +332,15 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   };
 
   useEffect(() => {
+    if (!detailProduct) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setDetailProduct(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [detailProduct]);
+
+  useEffect(() => {
     return () => {
       stopBarcodeScanner();
       voiceSessionRef.current?.cancel();
@@ -1152,6 +1161,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const handleRecordReturn = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setStatusMsg(null);
     if (!selectedSale || !selectedItem) {
       setError('Select a completed invoice and line item to process a return.');
       return;
@@ -1173,6 +1183,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       );
       if (!json.snapshot) throw new Error(json.error || 'Return failed.');
       onSnapshotUpdate(json.snapshot);
+      setStatusMsg('Sales return recorded, inventory restored, and ledger updated.');
       setRetReason('');
       setRetQty('1');
     } catch (err) {
@@ -2446,8 +2457,16 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
         const activeImg = gallery[detailImageIdx] || gallery[0] || '';
         const resolvedPrimary = resolveProductPrimaryImage(detailProduct);
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#291D14]/45 backdrop-blur-xs">
-            <div className="vv-surface-3d rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={detailProduct.name}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setDetailProduct(null);
+            }}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#291D14]/45 backdrop-blur-xs"
+          >
+            <div className="vv-surface-3d vv-animate-modal rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 space-y-4">
               <div className="flex items-center justify-between border-b border-amber-200/70 pb-3">
                 <div className="text-xs font-bold text-[#9A3412] truncate">
                   {detailProduct.brand ? `${detailProduct.brand} · ` : ''}
@@ -2557,6 +2576,11 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     <div className="space-y-6">
       {error && (
         <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+      )}
+      {statusMsg && (
+        <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">
+          {statusMsg}
+        </div>
       )}
 
       <form onSubmit={handleRecordReturn} className="vv-surface-3d rounded-2xl p-6 space-y-4">

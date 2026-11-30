@@ -2376,15 +2376,23 @@ export function App() {
         </div>
       ) : !snapshot ? (
         loadingWorkspace || !errorMsg ? (
-          <div className="space-y-4">
-            <div className="vv-surface-butter rounded-3xl p-5 text-sm font-medium text-[#4A321F] flex items-center gap-3">
-              <div className="w-4 h-4 rounded-full border-2 border-orange-600 border-t-transparent animate-spin" />
-              <span>Loading your VyapaarVoice workspace...</span>
+          <div className="space-y-6" aria-busy="true" aria-label="Loading VyapaarVoice workspace">
+            <div className="vv-surface-butter rounded-3xl p-5 flex items-center gap-3">
+              <div className="w-4 h-4 rounded-full border-2 border-orange-600 border-t-transparent animate-spin shrink-0" />
+              <span className="text-sm font-medium text-[#4A321F]">Loading your VyapaarVoice workspace...</span>
             </div>
+            <div className="h-36 vv-surface-3d rounded-3xl animate-pulse" />
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
               {[1, 2, 3, 4].map((n) => (
                 <div key={n} className="h-28 vv-surface-3d rounded-2xl animate-pulse" />
               ))}
+            </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <div className="lg:col-span-7 h-64 vv-surface-3d rounded-2xl animate-pulse" />
+              <div className="lg:col-span-5 space-y-4">
+                <div className="h-32 vv-surface-3d rounded-2xl animate-pulse" />
+                <div className="h-28 vv-surface-3d rounded-2xl animate-pulse" />
+              </div>
             </div>
           </div>
         ) : (

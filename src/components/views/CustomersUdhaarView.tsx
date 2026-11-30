@@ -106,6 +106,8 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
       }
       if (queuedOffline) {
         setStatusMsg('Saved offline — customer update queued and will sync when connected.');
+      } else {
+        setStatusMsg(editingCustId ? 'Customer profile updated.' : 'Customer added to directory.');
       }
       handleCancelEditCustomer();
     } catch (err) {
@@ -164,6 +166,12 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
       }
       if (queuedOffline) {
         setStatusMsg('Saved offline — ledger entry queued and will sync when connected.');
+      } else {
+        setStatusMsg(
+          txAction === 'credit'
+            ? `Udhaar credit recorded for ${finalName} and balance updated.`
+            : `Payment received from ${finalName} and ledger updated.`
+        );
       }
       setTxAmount('');
       setTxNote('');
@@ -295,7 +303,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
             <button
               type="submit"
               disabled={busy}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl hover:brightness-105"
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl hover:brightness-105 disabled:opacity-60"
             >
               {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
               <span>{editingCustId ? 'Update Customer' : 'Add Customer'}</span>
@@ -403,7 +411,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
             <button
               type="submit"
               disabled={busy}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl"
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white vv-amber-glow rounded-xl disabled:opacity-60"
             >
               {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               <span>{txAction === 'credit' ? 'Save Credit Entry' : 'Record Payment'}</span>
@@ -431,8 +439,19 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={`${t.common.search} customer name or phone...`}
-              className="w-full pl-8 pr-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+              aria-label="Search customers"
+              className="w-full pl-8 pr-8 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear customer search"
+                className="absolute right-2 top-1.5 p-1 text-stone-500 hover:text-stone-900 rounded-md"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           {filteredCustomers.length === 0 ? (

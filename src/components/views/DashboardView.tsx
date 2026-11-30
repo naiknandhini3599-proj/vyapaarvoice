@@ -299,13 +299,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div key={day.dateStr} className="flex flex-col items-center h-full justify-end gap-1.5">
                       <div className="w-full flex items-end justify-center gap-1 h-32">
                         <div
-                          title={`Sales: ₹${day.sales}`}
-                          className="w-3 sm:w-4 bg-gradient-to-t from-orange-600 to-amber-400 rounded-t-md transition-all"
+                          title={`Sales: ₹${day.sales.toLocaleString('en-IN')}`}
+                          className="w-3 sm:w-4 bg-gradient-to-t from-orange-600 to-amber-400 rounded-t-md transition-[height,opacity] duration-200"
                           style={{ height: `${Math.max(day.sales > 0 ? 6 : 2, salePct)}%` }}
                         />
                         <div
-                          title={`Expenses: ₹${day.expenses}`}
-                          className="w-3 sm:w-4 bg-[#8B5E3C] rounded-t-md transition-all"
+                          title={`Expenses: ₹${day.expenses.toLocaleString('en-IN')}`}
+                          className="w-3 sm:w-4 bg-[#8B5E3C] rounded-t-md transition-[height,opacity] duration-200"
                           style={{ height: `${Math.max(day.expenses > 0 ? 6 : 2, expPct)}%` }}
                         />
                       </div>

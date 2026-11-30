@@ -8,7 +8,7 @@
     "build": "NODE_ENV=production vite build",
     "start": "node server.ts",
     "lint": "tsc --noEmit",
-    "test": "node --test tests/finance.test.ts tests/mongo.test.ts tests/server.integration.test.ts tests/notifications.test.ts tests/storefront_and_clock.test.ts tests/orders_delivery_and_deployment.test.ts",
+    "test": "node --test tests/finance.test.ts tests/mongo.test.ts tests/server.integration.test.ts tests/notifications.test.ts tests/storefront_and_clock.test.ts tests/orders_delivery_and_deployment.test.ts tests/draft_preview_checkout_and_ux.test.ts",
     "migrate:mongo": "tsx scripts/migrate-postgres-to-mongo.ts",
     "verify:mongo": "tsx scripts/verify-migration.ts",
     "vapid:generate": "tsx -e \"import { generateValidatedVapidKeys } from './server/push.ts'; const k = generateValidatedVapidKeys(); console.log(JSON.stringify({ VAPID_PUBLIC_KEY: k.publicKey, VAPID_PRIVATE_KEY: k.privateKey, VAPID_SUBJECT: k.subject }, null, 2));\""

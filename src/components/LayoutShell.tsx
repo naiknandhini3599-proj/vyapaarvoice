@@ -307,6 +307,18 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
     };
   }, [showNotifPopover]);
 
+  useEffect(() => {
+    if (!mobileOpen && !showSyncDrawer) return;
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        if (showSyncDrawer) setShowSyncDrawer(false);
+        else if (mobileOpen) setMobileOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [mobileOpen, showSyncDrawer]);
+
   const toggleGroup = (key: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
@@ -436,28 +448,73 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
 
       {/* Mobile Drawer */}
       {mobileOpen && (
-        <div className="no-print fixed inset-0 z-50 lg:hidden flex">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+          className="no-print fixed inset-0 z-50 lg:hidden flex"
+        >
           <div className="fixed inset-0 bg-[#3B2313]/40 backdrop-blur-xs" onClick={() => setMobileOpen(false)} />
-          <div className="relative w-72 max-w-full vv-warm-sidebar h-full flex flex-col">
-            <div className="h-14 px-4 flex items-center justify-between border-b border-amber-300/60">
+          <div className="relative w-72 max-w-full vv-warm-sidebar vv-animate-drawer-left h-full flex flex-col">
+            <div className="h-14 px-4 flex items-center justify-between border-b border-amber-300/60 shrink-0">
               <div className="flex items-center gap-2">
                 <VyapaarLogo size={28} />
                 <span className="text-base font-bold text-[#291D14]">VyapaarVoice</span>
               </div>
               <button
                 type="button"
+                aria-label="Close navigation menu"
                 onClick={() => setMobileOpen(false)}
-                className="p-1.5 text-[#5C4328] hover:text-[#291D14]"
+                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-[#5C4328] hover:text-[#291D14] rounded-lg"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             {renderNavContent(() => setMobileOpen(false))}
-            <div className="p-3 border-t border-amber-300/60">
+            <div className="p-3 border-t border-amber-300/60 space-y-1.5 shrink-0">
+              {authorizedBusinesses && authorizedBusinesses.length > 1 && onSelectBusiness ? (
+                <div className="p-2 rounded-xl bg-[#FFFDF4] border border-amber-300/80 space-y-1">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#9A3412]">
+                    <Store className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                    <span>Switch Business</span>
+                  </div>
+                  <select
+                    aria-label="Active Business"
+                    value={activeBusinessId || authorizedBusinesses[0]?.id || ''}
+                    onChange={(e) => {
+                      onSelectBusiness(e.target.value);
+                      setMobileOpen(false);
+                    }}
+                    className="w-full text-xs font-semibold bg-transparent text-[#291D14] focus:outline-none truncate"
+                  >
+                    {authorizedBusinesses.map((biz) => (
+                      <option key={biz.id} value={biz.id}>
+                        {biz.name}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="text-[11px] text-[#6E4E37] truncate">{authUser.fullName}</div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectModule('profile');
+                    setMobileOpen(false);
+                  }}
+                  className="w-full text-left p-2.5 rounded-xl hover:bg-[#FDE9B8] transition-colors"
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#291D14] truncate">
+                    <Store className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                    <span className="truncate">{businessName}</span>
+                  </div>
+                  <div className="text-[11px] text-[#6E4E37] mt-0.5 truncate pl-5">{authUser.fullName}</div>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onSignOut}
-                className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-red-800 hover:bg-orange-100 rounded-xl"
+                className="w-full flex items-center gap-2 px-3 py-2.5 min-h-[42px] text-xs font-medium text-red-800 hover:bg-orange-100 rounded-xl"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>{t.header.signOut}</span>
@@ -547,7 +604,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
               </button>
 
               {showNotifPopover && (
-                <div className="absolute right-0 mt-2 w-[330px] sm:w-[390px] max-w-[92vw] vv-surface-3d rounded-2xl border border-amber-300/80 shadow-xl z-50 overflow-hidden">
+                <div className="absolute right-0 mt-2 w-[330px] sm:w-[390px] max-w-[92vw] vv-surface-3d vv-animate-pop rounded-2xl border border-amber-300/80 shadow-xl z-50 overflow-hidden">
                   <div className="px-4 py-3 border-b border-amber-200/70 flex items-center justify-between gap-2 bg-[#FFFDF5]">
                     <div>
                       <div className="text-xs font-bold text-[#291D14]">
@@ -717,8 +774,16 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
 
       {/* Sync & Conflict Outbox Drawer */}
       {showSyncDrawer && (
-        <div className="no-print fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-xs">
-          <div className="vv-surface-3d w-full max-w-md h-full p-6 flex flex-col justify-between gap-4 overflow-y-auto rounded-l-3xl">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Offline Cache and Sync Queue"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowSyncDrawer(false);
+          }}
+          className="no-print fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-xs"
+        >
+          <div className="vv-surface-3d vv-animate-drawer-right w-full max-w-md h-full p-6 flex flex-col justify-between gap-4 overflow-y-auto rounded-l-3xl">
             <div className="space-y-4">
               <div className="flex items-center justify-between border-b border-amber-200/70 pb-3">
                 <div>
@@ -730,8 +795,9 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 </div>
                 <button
                   type="button"
+                  aria-label="Close sync queue"
                   onClick={() => setShowSyncDrawer(false)}
-                  className="p-1.5 text-[#5C4328] hover:text-[#291D14]"
+                  className="p-1.5 text-[#5C4328] hover:text-[#291D14] rounded-lg"
                 >
                   <X className="w-4 h-4" />
                 </button>

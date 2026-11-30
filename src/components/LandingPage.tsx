@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   BarChart3,
@@ -90,6 +90,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const [selectedDemoIdx, setSelectedDemoIdx] = useState(0);
   const [footerModal, setFooterModal] = useState<FooterModalTopic>(null);
   const activeDemo = INTERACTIVE_DEMOS[selectedDemoIdx];
+
+  useEffect(() => {
+    if (!footerModal) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setFooterModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [footerModal]);
 
   return (
     <div className="min-h-screen vv-page-canvas text-[#291D14] flex flex-col">
@@ -609,8 +618,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
       {/* Footer Info Modal */}
       {footerModal && (
-        <div className="fixed inset-0 z-50 bg-[#3B2313]/45 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="vv-surface-3d rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Information dialog"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setFooterModal(null);
+          }}
+          className="fixed inset-0 z-50 bg-[#3B2313]/45 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="vv-surface-3d vv-animate-modal rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-amber-300/60 pb-3">
               <h3 className="text-lg font-bold text-[#291D14]">
                 {footerModal === 'about'
@@ -623,6 +640,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               </h3>
               <button
                 type="button"
+                aria-label="Close modal"
                 onClick={() => setFooterModal(null)}
                 className="p-1.5 text-[#6E4E37] hover:text-[#291D14] rounded-lg"
               >
