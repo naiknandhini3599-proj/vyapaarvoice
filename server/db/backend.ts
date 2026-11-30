@@ -68,6 +68,7 @@ export interface DbRepository {
   dbListAllSupportTickets: typeof pgDb.dbListAllSupportTickets;
   dbUpdateSupportTicket: typeof pgDb.dbUpdateSupportTicket;
   dbFetchPublicStorefront: typeof pgDb.dbFetchPublicStorefront;
+  dbFetchOwnerStorefrontPreview: typeof pgDb.dbFetchOwnerStorefrontPreview;
   dbUpdateReminder: typeof pgDb.dbUpdateReminder;
   dbBulkImportProducts: typeof pgDb.dbBulkImportProducts;
   dbFindProductByBarcode: typeof pgDb.dbFindProductByBarcode;

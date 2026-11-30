@@ -83,6 +83,7 @@ import {
   demoUpsertCustomer,
   demoUpsertNotificationPreferences,
   demoUpsertProduct,
+  getDemoOwnerStorefrontPreview,
   getDemoPublicStorefront,
   getDemoWorkspaceSnapshot,
   restoreDemoUndoSnapshot,
@@ -109,6 +110,7 @@ import {
   dbDeleteNotification,
   dbDeleteProduct,
   dbDeleteReminder,
+  dbFetchOwnerStorefrontPreview,
   dbFetchPublicStorefront,
   dbFetchPublicStorefrontOrderStatus,
   dbFindProductByBarcode,
@@ -208,6 +210,7 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
   dbListAllSupportTickets: (...args) => dbListAllSupportTickets(...args),
   dbUpdateSupportTicket: (...args) => dbUpdateSupportTicket(...args),
   dbFetchPublicStorefront: (...args) => dbFetchPublicStorefront(...args),
+  dbFetchOwnerStorefrontPreview: (...args) => dbFetchOwnerStorefrontPreview(...args),
   dbUpdateReminder: (...args) => dbUpdateReminder(...args),
   dbBulkImportProducts: (...args) => dbBulkImportProducts(...args),
   dbFindProductByBarcode: (...args) => dbFindProductByBarcode(...args),
@@ -278,6 +281,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const notifHub = createNotificationHub(db);
 
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
 
@@ -288,21 +292,32 @@ export function createApp(options: CreateAppOptions = {}) {
       .split(',')
       .map((o) => o.trim().replace(/\/+$/, ''))
       .filter(Boolean);
-    const pub = sanitizeConfiguredAppUrl(process.env.PUBLIC_APP_URL);
-    if (pub && !origins.includes(pub)) {
-      origins.push(pub);
+    const configuredUrls = [
+      process.env.PUBLIC_APP_URL,
+      process.env.APP_URL,
+      process.env.VITE_APP_URL,
+      process.env.VITE_PUBLIC_APP_URL,
+    ];
+    for (const raw of configuredUrls) {
+      const sanitized = sanitizeConfiguredAppUrl(raw);
+      if (sanitized && !origins.includes(sanitized)) {
+        origins.push(sanitized);
+      }
     }
     return origins;
   }
 
   app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     const origin = req.headers.origin;
     if (origin) {
       const cleanOrigin = origin.replace(/\/+$/, '');
       const hostHeader = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
-      const requestOrigin = `${req.protocol}://${hostHeader}`.replace(/\/+$/, '');
+      const protoHeader = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+      const requestOrigin = hostHeader ? `${protoHeader}://${hostHeader}`.replace(/\/+$/, '') : '';
       const allowed = getAllowedOrigins();
-      if (cleanOrigin === requestOrigin || allowed.includes(cleanOrigin)) {
+      if ((requestOrigin && cleanOrigin === requestOrigin) || allowed.includes(cleanOrigin)) {
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -892,6 +907,43 @@ export function createApp(options: CreateAppOptions = {}) {
       });
     } catch (err) {
       sendRouteError(res, err, 500, 'Unable to load public storefront.');
+    }
+  });
+
+  // Private Owner Storefront Preview endpoint (authenticated owner/member only; never auto-publishes Draft stores)
+  app.get('/api/storefront/preview/:slug', async (req, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+      const slug = String(req.params.slug || '').trim();
+      if (!slug) {
+        res.status(400).json({ error: 'Store slug is required.' });
+        return;
+      }
+
+      const previewPayload =
+        ctx.mode === 'demo'
+          ? getDemoOwnerStorefrontPreview(slug)
+          : await db.dbFetchOwnerStorefrontPreview(ctx.user, slug, ctx.businessId);
+
+      if (!previewPayload) {
+        res.status(404).json({
+          code: 'STORE_NOT_FOUND',
+          error: 'Storefront preview not found for this workspace.',
+        });
+        return;
+      }
+
+      res.json(previewPayload);
+    } catch (err) {
+      if (isBusinessOnboardingRequiredError(err)) {
+        res.status(403).json({
+          code: 'FORBIDDEN_BUSINESS_ACCESS',
+          error: 'Complete your business profile before previewing your storefront.',
+        });
+        return;
+      }
+      sendRouteError(res, err, 500, 'Unable to load private storefront preview.');
     }
   });
 

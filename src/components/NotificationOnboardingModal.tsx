@@ -1,25 +1,28 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bell,
   BellRing,
+  Check,
   CheckCircle2,
   Clock,
-  HelpCircle,
+  Copy,
   IndianRupee,
   Loader2,
   Package,
+  Settings,
   ShoppingBag,
   Sparkles,
   X,
 } from 'lucide-react';
 import type { NotificationPreferences } from '../../shared/types.ts';
 import {
-  getBrowserEnableNotificationSteps,
+  detectCurrentBrowserSiteSettingsGuide,
   getBrowserNotificationPermission,
   getNotificationPermissionUiState,
   playNotificationChime,
   requestNotificationPermission,
   subscribeBrowserToPush,
+  subscribeNotificationPermissionChanges,
 } from '../utils/notifications.ts';
 
 interface NotificationOnboardingModalProps {
@@ -44,10 +47,27 @@ export const NotificationOnboardingModal: React.FC<NotificationOnboardingModalPr
     getBrowserNotificationPermission()
   );
   const [showHowToEnable, setShowHowToEnable] = useState(false);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
   const permUi = getNotificationPermissionUiState();
-  const browserSteps = getBrowserEnableNotificationSteps();
+  const detectedGuide = detectCurrentBrowserSiteSettingsGuide();
+
+  useEffect(() => {
+    return subscribeNotificationPermissionChanges((nextPerm) => {
+      setPermission(nextPerm);
+      if (nextPerm === 'granted') {
+        setShowHowToEnable(false);
+        setFeedbackMsg(null);
+        if (diagnosticsPushConfigured) {
+          void subscribeBrowserToPush(apiHeaders).catch(() => {});
+        }
+        void onSavePreferences({ onboardingStatus: 'enabled' }).then(() => {
+          onClose();
+        });
+      }
+    });
+  }, [apiHeaders, diagnosticsPushConfigured, onClose, onSavePreferences]);
 
   const highlights = [
     {
@@ -210,8 +230,8 @@ export const NotificationOnboardingModal: React.FC<NotificationOnboardingModalPr
               onClick={() => setShowHowToEnable((v) => !v)}
               className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C2410C] hover:underline whitespace-nowrap shrink-0"
             >
-              <HelpCircle className="w-3.5 h-3.5" />
-              <span>How to Enable</span>
+              <Settings className="w-3.5 h-3.5" />
+              <span>Open Site Settings</span>
             </button>
           )}
         </div>
@@ -224,19 +244,31 @@ export const NotificationOnboardingModal: React.FC<NotificationOnboardingModalPr
 
         {showHowToEnable && (
           <div className="p-4 bg-[#FFFDF5] border border-amber-300/80 rounded-2xl space-y-2.5 text-xs">
-            <div className="font-bold text-[#291D14]">How to Enable Browser Notifications</div>
-            <div className="space-y-2">
-              {browserSteps.slice(0, 3).map((b) => (
-                <div key={b.browser} className="space-y-0.5">
-                  <div className="font-semibold text-[#9A3412]">{b.browser}</div>
-                  <ol className="list-decimal list-inside text-[11px] text-[#4A321F] space-y-0.5">
-                    {b.steps.map((step) => (
-                      <li key={step}>{step}</li>
-                    ))}
-                  </ol>
-                </div>
-              ))}
+            <div className="font-bold text-[#291D14]">
+              Allow Notifications in {detectedGuide.browserLabel}
             </div>
+            {detectedGuide.origin && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px]">
+                <span className="font-mono text-[#291D14] truncate">{detectedGuide.origin}</span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(detectedGuide.origin).catch(() => {});
+                    setCopiedOrigin(true);
+                    setTimeout(() => setCopiedOrigin(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white border border-amber-300 font-semibold text-[#9A3412]"
+                >
+                  {copiedOrigin ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedOrigin ? 'Copied' : 'Copy Site URL'}</span>
+                </button>
+              </div>
+            )}
+            <ol className="list-decimal list-inside text-[11px] text-[#4A321F] space-y-1 leading-relaxed">
+              {detectedGuide.shortSteps.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
           </div>
         )}
 
@@ -260,7 +292,7 @@ export const NotificationOnboardingModal: React.FC<NotificationOnboardingModalPr
             ) : (
               <CheckCircle2 className="w-4 h-4" />
             )}
-            <span>{permission === 'denied' ? 'Retry Browser Check' : 'Enable Notifications'}</span>
+            <span>{permission === 'denied' ? 'Open Site Settings' : 'Enable Notifications'}</span>
           </button>
         </div>
       </div>

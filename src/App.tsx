@@ -64,6 +64,8 @@ import {
   showBrowserAlertNotification,
   showReminderNotification,
   snoozeReminderForMinutes,
+  subscribeBrowserToPush,
+  subscribeNotificationPermissionChanges,
 } from './utils/notifications.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
@@ -90,6 +92,12 @@ function readStoreSlugFromLocation(): string | null {
   }
   const sp = new URLSearchParams(window.location.search);
   return sp.get('store');
+}
+
+function readStorePreviewFromLocation(): boolean {
+  if (typeof window === 'undefined') return false;
+  const sp = new URLSearchParams(window.location.search);
+  return sp.get('preview') === '1' || sp.get('preview') === 'true';
 }
 
 type ScreenViewMode = 'landing' | 'auth' | 'workspace';
@@ -302,6 +310,7 @@ export function App() {
   });
 
   const [publicStoreSlug, setPublicStoreSlug] = useState<string | null>(() => readStoreSlugFromLocation());
+  const [isStorePreview, setIsStorePreview] = useState<boolean>(() => readStorePreviewFromLocation());
   const [highlightReminderId, setHighlightReminderId] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     return new URLSearchParams(window.location.search).get('reminderId');
@@ -627,6 +636,7 @@ export function App() {
     const handlePopState = () => {
       const slug = readStoreSlugFromLocation();
       setPublicStoreSlug(slug);
+      setIsStorePreview(readStorePreviewFromLocation());
       if (!slug && typeof window !== 'undefined') {
         const parsed = parseAppRoute(window.location.pathname);
         if (parsed.route === 'landing') {
@@ -1111,6 +1121,21 @@ export function App() {
     },
     [snapshot?.business.id, authUser?.id, apiHeaders]
   );
+
+  // Live browser notification permission listener (Settings / OS site-settings changes apply immediately)
+  useEffect(() => {
+    if (!snapshot || publicStoreSlug || !authUser) return;
+    return subscribeNotificationPermissionChanges((nextPerm) => {
+      if (nextPerm === 'granted') {
+        if (notifPreferencesRef.current && notifPreferencesRef.current.onboardingStatus !== 'enabled') {
+          void handleUpdateNotificationPreferences({ onboardingStatus: 'enabled' });
+        }
+        if (diagnostics?.pushStatus === 'configured') {
+          void subscribeBrowserToPush(apiHeaders).catch(() => {});
+        }
+      }
+    });
+  }, [snapshot?.business.id, publicStoreSlug, authUser?.id, diagnostics?.pushStatus, apiHeaders, handleUpdateNotificationPreferences]);
 
   const handleMarkNotificationRead = useCallback(
     async (id: string) => {
@@ -1626,18 +1651,38 @@ export function App() {
     }
   };
 
-  const handleOpenPublicStore = (slug: string) => {
+  const handleOpenPublicStore = (slug: string, opts?: { preview?: boolean }) => {
+    const usePreview = Boolean(opts?.preview ?? true);
     setPublicStoreSlug(slug);
-    window.history.pushState({}, '', buildAppRoutePath('store', slug));
+    setIsStorePreview(usePreview);
+    const targetPath = buildAppRoutePath('store', slug);
+    window.history.pushState({}, '', usePreview ? `${targetPath}?preview=1` : targetPath);
   };
 
   const handleExitPublicStore = () => {
     setPublicStoreSlug(null);
+    setIsStorePreview(false);
     replaceRouteUrl(authUser ? 'dashboard' : 'landing', true);
   };
 
   if (publicStoreSlug) {
-    return <PublicStorefrontView slug={publicStoreSlug} onExitStorefront={handleExitPublicStore} />;
+    if (isStorePreview && authChecking) {
+      return (
+        <div className="min-h-screen vv-page-canvas flex items-center justify-center text-sm text-[#4A321F]">
+          {t.common.loading}
+        </div>
+      );
+    }
+    return (
+      <PublicStorefrontView
+        slug={publicStoreSlug}
+        previewMode={Boolean(isStorePreview && authUser)}
+        authHeaders={authUser ? apiHeaders : undefined}
+        canSwitchToOwnerPreview={Boolean(authUser && !isStorePreview)}
+        onSwitchToOwnerPreview={() => handleOpenPublicStore(publicStoreSlug, { preview: true })}
+        onExitStorefront={handleExitPublicStore}
+      />
+    );
   }
 
   if (authChecking) {

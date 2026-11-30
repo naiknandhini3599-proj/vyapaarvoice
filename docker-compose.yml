@@ -4,30 +4,34 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: vyapaarvoice-app
+    init: true
     ports:
       - "${PORT:-3000}:3000"
     environment:
       NODE_ENV: production
       PORT: "3000"
+      DB_BACKEND: ${DB_BACKEND:-postgres}
       DATA_DIR: /app/data
       LOCAL_PERSISTENCE: ${LOCAL_PERSISTENCE:-true}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      APP_URL: ${APP_URL:-}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-}
+      VITE_APP_URL: ${VITE_APP_URL:-}
+      VITE_PUBLIC_APP_URL: ${VITE_PUBLIC_APP_URL:-}
+      VITE_BASE_PATH: ${VITE_BASE_PATH:-/}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       SUPABASE_URL: ${SUPABASE_URL:-}
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
       SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
-      MONGODB_URI: ${MONGODB_URI:-}
-      MONGODB_DB_NAME: ${MONGODB_DB_NAME:-vyapaarvoice}
       VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:-}
       VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:-}
-      APP_URL: ${APP_URL:-}
-      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-}
-      VITE_APP_URL: ${VITE_APP_URL:-}
-      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
-      ADMIN_SUPPORT_PASSCODE: ${ADMIN_SUPPORT_PASSCODE:-}
+      MONGODB_URI: ${MONGODB_URI:-}
+      MONGODB_DB_NAME: ${MONGODB_DB_NAME:-vyapaarvoice}
       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:support@vyapaarvoice.local}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      ADMIN_SUPPORT_PASSCODE: ${ADMIN_SUPPORT_PASSCODE:-}
     volumes:
       - vyapaarvoice_data:/app/data
     restart: unless-stopped

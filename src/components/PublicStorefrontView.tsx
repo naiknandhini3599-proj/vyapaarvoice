@@ -46,10 +46,18 @@ import {
   buildProductImageGallery,
   resolveProductPrimaryImage,
 } from '../../shared/productImageCatalog.ts';
+import {
+  normalizeStorefrontPayload,
+  type StorefrontPayloadWithPreview,
+} from '../../shared/storefront.ts';
 
 interface PublicStorefrontViewProps {
   slug: string;
   onExitStorefront?: () => void;
+  previewMode?: boolean;
+  authHeaders?: Record<string, string>;
+  canSwitchToOwnerPreview?: boolean;
+  onSwitchToOwnerPreview?: () => void;
 }
 
 type StoreProductItem = PublicStorefrontPayload['products'][number];
@@ -63,6 +71,21 @@ function isSafeImageUrl(url?: string): boolean {
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   } catch {
     return false;
+  }
+}
+
+function getSafeExternalHttpUrl(raw?: string): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -130,8 +153,15 @@ const STATUS_LABELS: Record<StorefrontOrderStatus, string> = {
   cancelled: 'Cancelled',
 };
 
-export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug }) => {
-  const [data, setData] = useState<PublicStorefrontPayload | null>(null);
+export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
+  slug,
+  onExitStorefront,
+  previewMode = false,
+  authHeaders,
+  canSwitchToOwnerPreview = false,
+  onSwitchToOwnerPreview,
+}) => {
+  const [data, setData] = useState<StorefrontPayloadWithPreview | null>(null);
   const [unavailableInfo, setUnavailableInfo] = useState<PublicStorefrontUnavailablePayload | null>(null);
   const [errorState, setErrorState] = useState<{ kind: 'not_found' | 'network'; message: string } | null>(
     null
@@ -272,22 +302,38 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
           // Non-fatal fallback
         }
 
-        const res = await fetch(`/api/public/store/${encodeURIComponent(slug)}`, {
-          headers: { Accept: 'application/json' },
+        const hasOwnerAuth = Boolean(
+          authHeaders && (authHeaders.Authorization || authHeaders['X-Demo-Mode'] === 'true')
+        );
+        const endpoint =
+          previewMode && hasOwnerAuth
+            ? `/api/storefront/preview/${encodeURIComponent(slug)}`
+            : `/api/public/store/${encodeURIComponent(slug)}`;
+
+        const res = await fetch(endpoint, {
+          headers:
+            previewMode && hasOwnerAuth
+              ? { Accept: 'application/json', ...authHeaders }
+              : { Accept: 'application/json' },
         });
         const text = await res.text();
-        let parsed: Record<string, unknown> = {};
-        try {
-          parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-        } catch {
-          parsed = {};
+        let parsed: Record<string, unknown> | null = null;
+        if (text) {
+          try {
+            const rawJson = JSON.parse(text) as unknown;
+            if (rawJson && typeof rawJson === 'object') {
+              parsed = rawJson as Record<string, unknown>;
+            }
+          } catch {
+            parsed = null;
+          }
         }
 
-        if (res.status === 503 || parsed.unavailable === true) {
+        if ((res.status === 503 || parsed?.unavailable === true) && !(previewMode && hasOwnerAuth)) {
           setData(null);
           setUnavailableInfo({
             unavailable: true,
-            business: (parsed.business as PublicStorefrontUnavailablePayload['business']) || {
+            business: (parsed?.business as PublicStorefrontUnavailablePayload['business']) || {
               name: slug,
               phone: '',
             },
@@ -299,24 +345,37 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
           setData(null);
           setErrorState({
             kind: 'not_found',
-            message: String(parsed.error || 'We could not find an active store for this link or QR code.'),
+            message: String(parsed?.error || 'We could not find an active store for this link or QR code.'),
           });
           return;
         }
 
         if (!res.ok) {
-          throw new Error(String(parsed.error || `Unable to open store (HTTP ${res.status}).`));
+          throw new Error(String(parsed?.error || `Unable to open store (HTTP ${res.status}).`));
         }
 
-        const payload = parsed as unknown as PublicStorefrontPayload;
+        if (!parsed) {
+          throw new Error(
+            'The storefront endpoint returned an unexpected non-JSON response. Please refresh or retry.'
+          );
+        }
+
+        const payload = normalizeStorefrontPayload(parsed, slug);
+        if (!payload) {
+          throw new Error(
+            'Store configuration is incomplete or unavailable right now. Please try again shortly.'
+          );
+        }
+
         setData(payload);
 
-        if (payload.card.allowPickup === false && payload.card.allowDelivery !== false) {
+        const safeCard = payload.card;
+        if (safeCard?.allowPickup === false && safeCard?.allowDelivery !== false) {
           setFulfillmentType('delivery');
           setPaymentMethod('cash_on_delivery');
         } else {
           setFulfillmentType((prev) => {
-            if (prev === 'delivery' && payload.card.allowDelivery === false) return 'pickup';
+            if (prev === 'delivery' && safeCard?.allowDelivery === false) return 'pickup';
             return prev;
           });
         }
@@ -345,7 +404,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
         setRefreshing(false);
       }
     },
-    [slug]
+    [slug, previewMode, authHeaders]
   );
 
   // Auto-load storefront + optional deep-link order tracking (?track=ORD-...&token=...)
@@ -470,6 +529,12 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setOrderError(null);
+    if ((previewMode || data?.isPreview) && data?.card?.isPublished === false) {
+      setOrderError(
+        'Checkout submission is disabled in Draft Preview. Publish your Mini Storefront from Storefront Ops to accept live customer orders.'
+      );
+      return;
+    }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setOrderError('You appear to be offline. Please reconnect to place your order.');
       return;
@@ -685,6 +750,16 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
               <RefreshCw className="w-4 h-4" />
               <span>Check Again</span>
             </button>
+            {canSwitchToOwnerPreview && onSwitchToOwnerPreview && (
+              <button
+                type="button"
+                onClick={onSwitchToOwnerPreview}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] text-xs font-semibold bg-[#FFFDF5] border border-amber-300 text-[#291D14] rounded-xl hover:bg-amber-50 whitespace-nowrap"
+              >
+                <Store className="w-4 h-4 text-orange-600" />
+                <span>Open Private Owner Preview</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -720,16 +795,21 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
     );
   }
 
-  const allowPickup = data.card.allowPickup !== false;
-  const allowDelivery = data.card.allowDelivery !== false;
-  const openingState = getShopOpeningState(data.card.openingHours);
-  const shopPhone = data.card.contactNumber || data.business.phone;
-  const waNumber = normalizePhoneForWhatsApp(data.card.whatsappNumber || data.business.whatsappNumber || shopPhone);
-  const storeAddress = data.card.address || data.business.address || data.business.location;
+  const safeCard = data.card;
+  const allowPickup = safeCard?.allowPickup !== false;
+  const allowDelivery = safeCard?.allowDelivery !== false;
+  const isOwnerPreview = Boolean(previewMode || data.isPreview);
+  const openingState = getShopOpeningState(safeCard?.openingHours);
+  const shopPhone = safeCard?.contactNumber || data.business.phone;
+  const waNumber = normalizePhoneForWhatsApp(safeCard?.whatsappNumber || data.business.whatsappNumber || shopPhone);
+  const storeAddress = safeCard?.address || data.business.address || data.business.location;
   const mapsSearchUrl = storeAddress
     ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${data.business.name} ${storeAddress}`)}`
     : '';
   const shopInitial = (data.business.name || 'S').trim().charAt(0).toUpperCase();
+  const safeWebsiteUrl = getSafeExternalHttpUrl(safeCard?.websiteUrl);
+  const safeInstagramUrl = getSafeExternalHttpUrl(safeCard?.instagramUrl);
+  const safeFacebookUrl = getSafeExternalHttpUrl(safeCard?.facebookUrl);
 
   const timelineSteps: StorefrontOrderStatus[] =
     trackedOrder?.fulfillmentType === 'delivery'
@@ -822,6 +902,37 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
           </button>
         </div>
       </header>
+
+      {isOwnerPreview && (
+        <div className="bg-[#291D14] text-[#FFFDF5] px-4 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs border-b border-amber-500/40">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="px-2 py-0.5 rounded-md bg-orange-600 text-white font-bold uppercase tracking-wide text-[10px] shrink-0">
+              Private Owner Preview
+            </span>
+            <span className="font-semibold text-amber-200">
+              {!safeCard?.isPublished
+                ? 'Draft (Hidden from public customers)'
+                : safeCard?.isTemporarilyUnavailable
+                  ? 'Temporarily Paused'
+                  : 'Live Publicly'}
+            </span>
+            <span className="text-amber-100/80 hidden sm:inline">
+              · {!safeCard?.isPublished
+                ? 'Only your signed-in workspace can view this preview until you click Publish Storefront.'
+                : 'Previewing your live customer storefront view.'}
+            </span>
+          </div>
+          {onExitStorefront && (
+            <button
+              type="button"
+              onClick={onExitStorefront}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-100 text-[#291D14] font-semibold hover:bg-white whitespace-nowrap shrink-0"
+            >
+              <span>Back to Dashboard</span>
+            </button>
+          )}
+        </div>
+      )}
 
       <main className="max-w-6xl mx-auto p-4 sm:p-8 space-y-8">
         {/* Shop Closed / Outside Hours Friendly Notice */}
@@ -1153,9 +1264,9 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                   <span>Chat on WhatsApp</span>
                 </a>
               )}
-              {data.card.websiteUrl && (
+              {safeWebsiteUrl && (
                 <a
-                  href={data.card.websiteUrl.startsWith('http') ? data.card.websiteUrl : `https://${data.card.websiteUrl}`}
+                  href={safeWebsiteUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl hover:bg-amber-50 whitespace-nowrap"
@@ -1164,9 +1275,9 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                   <span>Website / Map</span>
                 </a>
               )}
-              {data.card.instagramUrl && (
+              {safeInstagramUrl && (
                 <a
-                  href={data.card.instagramUrl.startsWith('http') ? data.card.instagramUrl : `https://${data.card.instagramUrl}`}
+                  href={safeInstagramUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl hover:bg-amber-50 whitespace-nowrap"
@@ -1175,9 +1286,9 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({ slug
                   <span>Instagram</span>
                 </a>
               )}
-              {data.card.facebookUrl && (
+              {safeFacebookUrl && (
                 <a
-                  href={data.card.facebookUrl.startsWith('http') ? data.card.facebookUrl : `https://${data.card.facebookUrl}`}
+                  href={safeFacebookUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl hover:bg-amber-50 whitespace-nowrap"

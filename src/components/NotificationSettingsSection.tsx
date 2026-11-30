@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Check,
+  Copy,
   Bell,
   BellRing,
   CheckCircle2,
   ExternalLink,
-  HelpCircle,
   Loader2,
   MonitorSmartphone,
   Send,
+  Settings,
   Sliders,
   Trash2,
   Volume2,
@@ -25,6 +27,7 @@ import {
   NOTIFICATION_CATEGORY_META,
 } from '../../shared/notifications.ts';
 import {
+  detectCurrentBrowserSiteSettingsGuide,
   getBrowserEnableNotificationSteps,
   getExistingPushSubscription,
   getNotificationPermissionUiState,
@@ -33,6 +36,7 @@ import {
   requestNotificationPermission,
   sendTestPushNotification,
   subscribeBrowserToPush,
+  subscribeNotificationPermissionChanges,
   unsubscribeBrowserPush,
 } from '../utils/notifications.ts';
 import { fetchPushDevices, removePushDevice } from '../lib/notificationsClient.ts';
@@ -61,6 +65,7 @@ export const NotificationSettingsSection: React.FC<NotificationSettingsSectionPr
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
   const [showHowToEnableModal, setShowHowToEnableModal] = useState(false);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
   const [soundTesting, setSoundTesting] = useState(false);
   const [autoplayWarning, setAutoplayWarning] = useState(false);
   const [inAppTestBusy, setInAppTestBusy] = useState(false);
@@ -74,6 +79,7 @@ export const NotificationSettingsSection: React.FC<NotificationSettingsSectionPr
 
   const pushSupported = isPushSupported();
   const browserSteps = getBrowserEnableNotificationSteps();
+  const detectedGuide = detectCurrentBrowserSiteSettingsGuide();
 
   useEffect(() => {
     setThresholdInput(
@@ -107,18 +113,21 @@ export const NotificationSettingsSection: React.FC<NotificationSettingsSectionPr
     void refreshPermissionAndPush();
     void loadDevices();
 
-    const handleFocusOrVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void refreshPermissionAndPush();
+    const unsubscribe = subscribeNotificationPermissionChanges((nextPerm) => {
+      void refreshPermissionAndPush();
+      if (nextPerm === 'granted') {
+        setShowHowToEnableModal(false);
+        setErrorMessage(null);
+        setStatusMessage('Browser notifications enabled! Permission update detected automatically.');
+        if (preferences.onboardingStatus !== 'enabled') {
+          void onUpdatePreferences({ onboardingStatus: 'enabled' });
+        }
       }
-    };
-    window.addEventListener('focus', handleFocusOrVisibility);
-    document.addEventListener('visibilitychange', handleFocusOrVisibility);
+    });
     return () => {
-      window.removeEventListener('focus', handleFocusOrVisibility);
-      document.removeEventListener('visibilitychange', handleFocusOrVisibility);
+      unsubscribe();
     };
-  }, [refreshPermissionAndPush, loadDevices]);
+  }, [refreshPermissionAndPush, loadDevices, onUpdatePreferences, preferences.onboardingStatus]);
 
   const handleRequestBrowserPermission = async () => {
     setErrorMessage(null);
@@ -248,11 +257,14 @@ export const NotificationSettingsSection: React.FC<NotificationSettingsSectionPr
             {permState.permission === 'denied' && (
               <button
                 type="button"
-                onClick={() => setShowHowToEnableModal(true)}
+                onClick={() => {
+                  void refreshPermissionAndPush();
+                  setShowHowToEnableModal(true);
+                }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold bg-red-50 border border-red-300 text-red-800 rounded-xl hover:bg-red-100 whitespace-nowrap shrink-0"
               >
-                <HelpCircle className="w-3.5 h-3.5" />
-                <span>How to Enable</span>
+                <Settings className="w-3.5 h-3.5" />
+                <span>Open Site Settings</span>
               </button>
             )}
             <button
@@ -597,7 +609,7 @@ export const NotificationSettingsSection: React.FC<NotificationSettingsSectionPr
         )}
       </div>
 
-      {/* How to Enable Modal */}
+      {/* Browser Site Settings Guide Modal */}
       {showHowToEnableModal && (
         <div
           className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -606,7 +618,7 @@ export const NotificationSettingsSection: React.FC<NotificationSettingsSectionPr
         >
           <div className="vv-surface-3d w-full max-w-lg rounded-3xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-amber-200/70 pb-3">
-              <h4 className="text-base font-bold text-[#291D14]">How to Enable Browser Notifications</h4>
+              <h4 className="text-base font-bold text-[#291D14]">Enable Notifications in Browser Site Settings</h4>
               <button
                 type="button"
                 onClick={() => setShowHowToEnableModal(false)}
@@ -615,28 +627,71 @@ export const NotificationSettingsSection: React.FC<NotificationSettingsSectionPr
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="space-y-3 text-xs">
-              {browserSteps.map((item) => (
-                <div key={item.browser} className="p-3 rounded-xl bg-[#FFFDF5] border border-amber-200/80 space-y-1">
-                  <div className="font-bold text-[#9A3412]">{item.browser}</div>
-                  <ol className="list-decimal list-inside text-[11px] text-[#4A321F] space-y-1 leading-relaxed">
-                    {item.steps.map((s) => (
-                      <li key={s}>{s}</li>
-                    ))}
-                  </ol>
-                </div>
-              ))}
+            <p className="text-[11px] text-[#4A321F] leading-relaxed">
+              For security reasons, browsers do not allow websites to open browser settings directly. Allow notifications for this site using the 2 steps below — VyapaarVoice detects the change automatically with no sign-out required.
+            </p>
+            {detectedGuide.origin && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-mono text-[#291D14] truncate">{detectedGuide.origin}</span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(detectedGuide.origin).catch(() => {});
+                    setCopiedOrigin(true);
+                    setTimeout(() => setCopiedOrigin(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FFFDF5] border border-amber-300 font-semibold text-[#9A3412]"
+                >
+                  {copiedOrigin ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedOrigin ? 'Copied Site URL' : 'Copy Site URL'}</span>
+                </button>
+              </div>
+            )}
+            <div className="p-3.5 rounded-xl bg-[#FFFDF5] border-2 border-orange-400/70 space-y-1.5 text-xs">
+              <div className="font-bold text-[#9A3412]">Quick Steps for {detectedGuide.browserLabel}</div>
+              <ol className="list-decimal list-inside text-[11px] text-[#291D14] space-y-1 leading-relaxed">
+                {detectedGuide.shortSteps.map((s) => (
+                  <li key={s}>{s}</li>
+                ))}
+              </ol>
             </div>
+            <details className="text-xs">
+              <summary className="cursor-pointer font-semibold text-[#6E4E37] hover:text-[#291D14]">
+                Instructions for other browsers &amp; mobile
+              </summary>
+              <div className="space-y-2.5 pt-2.5">
+                {browserSteps.map((item) => (
+                  <div key={item.browser} className="p-3 rounded-xl bg-[#FFFDF5] border border-amber-200/80 space-y-1">
+                    <div className="font-bold text-[#9A3412]">{item.browser}</div>
+                    <ol className="list-decimal list-inside text-[11px] text-[#4A321F] space-y-1 leading-relaxed">
+                      {item.steps.map((s) => (
+                        <li key={s}>{s}</li>
+                      ))}
+                    </ol>
+                  </div>
+                ))}
+              </div>
+            </details>
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => {
-                  void refreshPermissionAndPush();
-                  setShowHowToEnableModal(false);
+                onClick={async () => {
+                  await refreshPermissionAndPush();
+                  const latest = getNotificationPermissionUiState();
+                  if (latest.permission === 'granted') {
+                    setStatusMessage('Browser notifications enabled! Permission update detected automatically.');
+                    if (preferences.onboardingStatus !== 'enabled') {
+                      void onUpdatePreferences({ onboardingStatus: 'enabled' });
+                    }
+                    setShowHowToEnableModal(false);
+                  } else {
+                    setStatusMessage(null);
+                    setErrorMessage('Notifications are still blocked in browser site settings. Set Notifications to Allow and check again.');
+                  }
                 }}
                 className="px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl"
               >
-                Recheck Permission &amp; Close
+                Recheck Permission
               </button>
             </div>
           </div>

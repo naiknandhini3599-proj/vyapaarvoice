@@ -248,6 +248,89 @@ export interface BrowserInstructionItem {
   steps: string[];
 }
 
+export interface DetectedBrowserSiteSettingsGuide {
+  browserId: 'edge' | 'chrome' | 'firefox' | 'safari' | 'android' | 'other';
+  browserLabel: string;
+  origin: string;
+  shortSteps: string[];
+}
+
+export function detectCurrentBrowserSiteSettingsGuide(): DetectedBrowserSiteSettingsGuide {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(ua);
+
+  if (/Edg\//i.test(ua)) {
+    return {
+      browserId: 'edge',
+      browserLabel: 'Microsoft Edge',
+      origin,
+      shortSteps: [
+        'Click the Lock / View Site Information icon on the left side of your Edge address bar.',
+        'Find "Notifications", switch it from "Block" to "Allow", then close the popup.',
+      ],
+    };
+  }
+  if (/Firefox\//i.test(ua)) {
+    return {
+      browserId: 'firefox',
+      browserLabel: 'Mozilla Firefox',
+      origin,
+      shortSteps: [
+        'Click the Lock / Shield icon next to the URL in the Firefox address bar.',
+        'Click the "×" beside "Notifications: Blocked", then click Enable Notifications again.',
+      ],
+    };
+  }
+  if (/Safari\//i.test(ua) && !/Chrome|Chromium|Edg|OPR/i.test(ua)) {
+    return {
+      browserId: 'safari',
+      browserLabel: isMobile ? 'Safari (iPhone / iPad)' : 'Safari (macOS)',
+      origin,
+      shortSteps: isMobile
+        ? [
+            'Install VyapaarVoice to your Home Screen (Share → Add to Home Screen) to allow iOS web push alerts.',
+            'Open iOS Settings → Notifications → VyapaarVoice and turn on Allow Notifications.',
+          ]
+        : [
+            'In the macOS menu bar, open Safari → Settings → Websites → Notifications.',
+            `Select ${origin || 'this site'} and change it from "Deny" to "Allow".`,
+          ],
+    };
+  }
+  if (/Android/i.test(ua)) {
+    return {
+      browserId: 'android',
+      browserLabel: 'Chrome (Android)',
+      origin,
+      shortSteps: [
+        'Tap the Tune / Lock icon on the left of Chrome\'s address bar → Permissions.',
+        'Open Notifications and turn on "Allow notifications" (or enable inside Android App Info for installed PWA).',
+      ],
+    };
+  }
+  if (/Chrome|Chromium/i.test(ua)) {
+    return {
+      browserId: 'chrome',
+      browserLabel: 'Google Chrome',
+      origin,
+      shortSteps: [
+        'Click the Tune / Lock (Site Information) icon on the left side of the address bar.',
+        'Toggle "Notifications" from Block to Allow — VyapaarVoice updates automatically without signing out.',
+      ],
+    };
+  }
+  return {
+    browserId: 'other',
+    browserLabel: 'Your Browser',
+    origin,
+    shortSteps: [
+      'Click the Lock or Site Settings icon beside the website address at the top of your browser.',
+      'Set Notifications permission for this site to "Allow", then return to this tab.',
+    ],
+  };
+}
+
 export function getBrowserEnableNotificationSteps(): BrowserInstructionItem[] {
   return [
     {
@@ -255,7 +338,7 @@ export function getBrowserEnableNotificationSteps(): BrowserInstructionItem[] {
       steps: [
         'Click the Lock or Tune (Site Information) icon on the left side of the address bar.',
         'Find "Notifications" in the permissions list and change it from "Block" to "Allow".',
-        'Reload or return to this tab — VyapaarVoice will detect the updated permission automatically.',
+        'Return to this tab — VyapaarVoice will detect the updated permission automatically.',
       ],
     },
     {
@@ -269,7 +352,7 @@ export function getBrowserEnableNotificationSteps(): BrowserInstructionItem[] {
       browser: 'Firefox (Desktop)',
       steps: [
         'Click the Lock / Shield icon in the address bar next to the URL.',
-        'Click the "x" next to "Blocked" beside Notifications, then refresh and click Enable Notifications.',
+        'Click the "×" next to "Blocked" beside Notifications, then click Enable Notifications.',
       ],
     },
     {
@@ -280,6 +363,66 @@ export function getBrowserEnableNotificationSteps(): BrowserInstructionItem[] {
       ],
     },
   ];
+}
+
+export function subscribeNotificationPermissionChanges(
+  onChange: (nextPerm: NotificationPermission | 'unsupported') => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  let disposed = false;
+  let lastKnown = getBrowserNotificationPermission();
+  let permStatus: PermissionStatus | null = null;
+
+  const notifyIfChanged = () => {
+    if (disposed) return;
+    const current = getBrowserNotificationPermission();
+    if (current !== lastKnown) {
+      lastKnown = current;
+      onChange(current);
+    }
+  };
+
+  const handleFocusOrVisibility = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    notifyIfChanged();
+  };
+
+  window.addEventListener('focus', handleFocusOrVisibility);
+  document.addEventListener('visibilitychange', handleFocusOrVisibility);
+
+  if (typeof navigator !== 'undefined' && navigator.permissions && typeof navigator.permissions.query === 'function') {
+    navigator.permissions
+      .query({ name: 'notifications' as PermissionName })
+      .then((status) => {
+        if (disposed) return;
+        permStatus = status;
+        const onStatusChange = () => {
+          notifyIfChanged();
+        };
+        if (typeof status.addEventListener === 'function') {
+          status.addEventListener('change', onStatusChange);
+        } else {
+          status.onchange = onStatusChange;
+        }
+        notifyIfChanged();
+      })
+      .catch(() => {
+        // Fallback to focus & visibilitychange listeners
+      });
+  }
+
+  return () => {
+    disposed = true;
+    window.removeEventListener('focus', handleFocusOrVisibility);
+    document.removeEventListener('visibilitychange', handleFocusOrVisibility);
+    if (permStatus) {
+      try {
+        permStatus.onchange = null;
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  };
 }
 
 export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {

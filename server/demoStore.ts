@@ -44,6 +44,10 @@ import {
   normalizeNotificationPreferences,
 } from '../shared/notifications.ts';
 import {
+  normalizeStorefrontCardConfig,
+  type StorefrontPayloadWithPreview,
+} from '../shared/storefront.ts';
+import {
   calculateLineTotal,
   calculateOutstandingCredit,
   computeBusinessHealthScore,
@@ -936,31 +940,39 @@ export function getDemoPublicStorefront(
     };
   }
 
+  const normalizedCard = normalizeStorefrontCardConfig(
+    {
+      ...demoState.businessCard,
+      deliveryFee: Math.max(0, roundCurrency(Number(demoState.businessCard.deliveryFee || 0))),
+      isPublished: true,
+      isTemporarilyUnavailable: false,
+    },
+    {
+      id: demoState.business.id,
+      name: demoState.business.name,
+      ownerName: demoState.business.ownerName,
+      phone: demoState.business.phone,
+      whatsappNumber: demoState.business.whatsappNumber,
+      address: demoState.business.address || demoState.business.location,
+      logoUrl: demoState.business.logoUrl,
+      slug: demoState.business.slug,
+    },
+    slug
+  );
+
   return {
     business: {
       name: demoState.business.name,
-      ownerName: demoState.businessCard.shopkeeperName || demoState.business.ownerName,
+      ownerName: normalizedCard.shopkeeperName || demoState.business.ownerName,
       businessType: demoState.business.businessType,
       location: demoState.business.location,
-      phone: demoState.businessCard.contactNumber || demoState.business.phone,
-      whatsappNumber: demoState.businessCard.whatsappNumber || demoState.business.whatsappNumber || '',
-      address: demoState.businessCard.address || demoState.business.address || demoState.business.location,
-      logoUrl: demoState.businessCard.logoUrl || demoState.business.logoUrl || '',
+      phone: normalizedCard.contactNumber || demoState.business.phone,
+      whatsappNumber: normalizedCard.whatsappNumber || demoState.business.whatsappNumber || '',
+      address: normalizedCard.address || demoState.business.address || demoState.business.location,
+      logoUrl: normalizedCard.logoUrl || demoState.business.logoUrl || '',
       slug: demoState.business.slug,
     },
-    card: {
-      ...demoState.businessCard,
-      whatsappNumber: demoState.businessCard.whatsappNumber || demoState.business.whatsappNumber || '',
-      shopkeeperName: demoState.businessCard.shopkeeperName || demoState.business.ownerName,
-      logoUrl: demoState.businessCard.logoUrl || demoState.business.logoUrl || '',
-      coverImageUrl: demoState.businessCard.coverImageUrl || '',
-      instagramUrl: demoState.businessCard.instagramUrl || '',
-      facebookUrl: demoState.businessCard.facebookUrl || '',
-      deliveryFee: Math.max(0, roundCurrency(Number(demoState.businessCard.deliveryFee || 0))),
-      isTemporarilyUnavailable: false,
-      allowPickup: demoState.businessCard.allowPickup !== false,
-      allowDelivery: demoState.businessCard.allowDelivery !== false,
-    },
+    card: normalizedCard,
     onlinePaymentConfigured: false,
     products: demoState.products
       .filter((p) => p.isActive && p.showInStorefront !== false)
@@ -983,6 +995,78 @@ export function getDemoPublicStorefront(
           availableForOrdering: p.availableForOrdering !== false,
         };
       }),
+  };
+}
+
+export function getDemoOwnerStorefrontPreview(slug: string): StorefrontPayloadWithPreview | null {
+  const cleanSlug = slug.trim().toLowerCase();
+  const cardSlug = (demoState.businessCard.publicSlug || '').trim().toLowerCase();
+  const bizSlug = (demoState.business.slug || '').trim().toLowerCase();
+  if (!cleanSlug || (cardSlug !== cleanSlug && bizSlug !== cleanSlug)) {
+    return null;
+  }
+
+  const normalizedCard = normalizeStorefrontCardConfig(
+    {
+      ...demoState.businessCard,
+      deliveryFee: Math.max(0, roundCurrency(Number(demoState.businessCard.deliveryFee || 0))),
+    },
+    {
+      id: demoState.business.id,
+      name: demoState.business.name,
+      ownerName: demoState.business.ownerName,
+      phone: demoState.business.phone,
+      whatsappNumber: demoState.business.whatsappNumber,
+      address: demoState.business.address || demoState.business.location,
+      logoUrl: demoState.business.logoUrl,
+      slug: demoState.business.slug,
+    },
+    slug
+  );
+
+  const previewStatus = !normalizedCard.isPublished
+    ? 'draft'
+    : normalizedCard.isTemporarilyUnavailable
+      ? 'paused'
+      : 'live';
+
+  return {
+    business: {
+      name: demoState.business.name,
+      ownerName: normalizedCard.shopkeeperName || demoState.business.ownerName,
+      businessType: demoState.business.businessType,
+      location: demoState.business.location,
+      phone: normalizedCard.contactNumber || demoState.business.phone,
+      whatsappNumber: normalizedCard.whatsappNumber || demoState.business.whatsappNumber || '',
+      address: normalizedCard.address || demoState.business.address || demoState.business.location,
+      logoUrl: normalizedCard.logoUrl || demoState.business.logoUrl || '',
+      slug: demoState.business.slug,
+    },
+    card: normalizedCard,
+    onlinePaymentConfigured: false,
+    products: demoState.products
+      .filter((p) => p.isActive && p.showInStorefront !== false)
+      .map((p) => {
+        const resolvedImg = resolveProductPrimaryImage(p);
+        return {
+          id: p.id,
+          name: p.name,
+          brand: p.brand || '',
+          description: p.description || '',
+          imageUrl: resolvedImg.url,
+          imageSource: resolvedImg.source,
+          additionalImages: Array.isArray(p.additionalImages) ? p.additionalImages : [],
+          category: p.category,
+          unit: p.unit,
+          sellingPrice: p.sellingPrice,
+          originalPrice: p.originalPrice,
+          availableStock: p.availableStock,
+          inStock: p.availableStock > 0,
+          availableForOrdering: p.availableForOrdering !== false,
+        };
+      }),
+    isPreview: true,
+    previewStatus,
   };
 }
 

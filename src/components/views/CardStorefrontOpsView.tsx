@@ -44,6 +44,7 @@ import type {
   SystemDiagnostics,
 } from '../../../shared/types.ts';
 import { NotificationSettingsSection } from '../NotificationSettingsSection.tsx';
+import { CircularClockTimePicker } from '../CircularClockTimePicker.tsx';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
 import { resolveProductPrimaryImage } from '../../../shared/productImageCatalog.ts';
 import { apiFetchJson } from '../../lib/api.ts';
@@ -62,6 +63,7 @@ import {
   printTargetOnly,
 } from '../../utils/pdfPrint.ts';
 import {
+  detectCurrentBrowserSiteSettingsGuide,
   getBrowserNotificationPermission,
   getExistingPushSubscription,
   isPushSupported,
@@ -72,8 +74,10 @@ import {
   setReminderSoundMuted,
   snoozeReminderForMinutes,
   subscribeBrowserToPush,
+  subscribeNotificationPermissionChanges,
   unsubscribeBrowserPush,
 } from '../../utils/notifications.ts';
+import { formatDisplayClockTime } from '../../utils/clockTime.ts';
 
 interface CardStorefrontOpsViewProps {
   mode: 'business_card' | 'storefront' | 'reminders' | 'feedback' | 'profile' | 'settings';
@@ -84,7 +88,7 @@ interface CardStorefrontOpsViewProps {
   diagnostics: SystemDiagnostics | null;
   apiHeaders: Record<string, string>;
   onSnapshotUpdate: (snap: BusinessWorkspaceSnapshot) => void;
-  onOpenPublicStore: (slug: string) => void;
+  onOpenPublicStore: (slug: string, opts?: { preview?: boolean }) => void;
   highlightReminderId?: string | null;
   onClearHighlightReminder?: () => void;
   notificationPreferences?: NotificationPreferences | null;
@@ -182,6 +186,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
     getBrowserNotificationPermission()
   );
+  const [showRemSiteSettings, setShowRemSiteSettings] = useState(false);
+  const [copiedRemOrigin, setCopiedRemOrigin] = useState(false);
   const [pushSupported] = useState<boolean>(() => isPushSupported());
   const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
   const [pushBusy, setPushBusy] = useState(false);
@@ -317,11 +323,29 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   ]);
 
   useEffect(() => {
-    if (mode !== 'reminders' || !pushSupported) return;
-    void getExistingPushSubscription().then((sub) => {
-      setPushSubscribed(Boolean(sub));
+    if (mode !== 'reminders') return;
+    setNotifPerm(getBrowserNotificationPermission());
+    if (pushSupported) {
+      void getExistingPushSubscription().then((sub) => {
+        setPushSubscribed(Boolean(sub));
+      });
+    }
+    return subscribeNotificationPermissionChanges((nextPerm) => {
+      setNotifPerm(nextPerm);
+      if (nextPerm === 'granted') {
+        setShowRemSiteSettings(false);
+        setStatusMsg('Browser notifications enabled! Permission change detected automatically.');
+        if (onUpdateNotificationPreferences) {
+          void onUpdateNotificationPreferences({ onboardingStatus: 'enabled' });
+        }
+      }
+      if (pushSupported) {
+        void getExistingPushSubscription().then((sub) => {
+          setPushSubscribed(Boolean(sub));
+        });
+      }
     });
-  }, [mode, pushSupported]);
+  }, [mode, pushSupported, onUpdateNotificationPreferences]);
 
   useEffect(() => {
     if (mode !== 'reminders' || !highlightReminderId) return;
@@ -1499,7 +1523,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onOpenPublicStore(storeSlug)}
+                  onClick={() => onOpenPublicStore(storeSlug, { preview: true })}
                   className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] vv-amber-glow text-white font-semibold rounded-xl whitespace-nowrap shrink-0"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
@@ -1570,7 +1594,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onOpenPublicStore(storeSlug)}
+                onClick={() => onOpenPublicStore(storeSlug, { preview: true })}
                 className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl whitespace-nowrap shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
@@ -1741,7 +1765,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 {soundMuted ? <VolumeX className="w-3.5 h-3.5 text-red-600" /> : <Volume2 className="w-3.5 h-3.5 text-orange-600" />}
                 <span>{soundMuted ? 'Sound Muted' : 'Sound On'}</span>
               </button>
-              {notifPerm !== 'granted' && notifPerm !== 'unsupported' && (
+              {notifPerm === 'default' && (
                 <button
                   type="button"
                   onClick={async () => {
@@ -1749,24 +1773,80 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     setNotifPerm(perm);
                     if (perm === 'granted') {
                       setStatusMsg('Browser notification permission granted.');
+                      if (onUpdateNotificationPreferences) {
+                        void onUpdateNotificationPreferences({ onboardingStatus: 'enabled' });
+                      }
+                    } else if (perm === 'denied') {
+                      setShowRemSiteSettings(true);
                     }
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
                 >
                   <Bell className="w-3.5 h-3.5" />
-                  <span>{notifPerm === 'denied' ? 'Retry Permission' : 'Enable Browser Alerts'}</span>
+                  <span>Enable Browser Alerts</span>
+                </button>
+              )}
+              {notifPerm === 'denied' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const latest = getBrowserNotificationPermission();
+                    setNotifPerm(latest);
+                    if (latest === 'granted') {
+                      setShowRemSiteSettings(false);
+                      setStatusMsg('Browser notification permission granted.');
+                    } else {
+                      setShowRemSiteSettings((v) => !v);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold bg-red-50 border border-red-300 text-red-800 rounded-xl hover:bg-red-100"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Open Site Settings</span>
                 </button>
               )}
             </div>
           </div>
 
           {notifPerm === 'denied' && (
-            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-[11px] text-red-800 space-y-1">
-              <div className="font-semibold">Browser notifications are currently blocked for this site.</div>
-              <div>
-                Click the Lock / Site Info icon in your browser address bar → <strong>Site Settings</strong> → set{' '}
-                <strong>Notifications</strong> to <strong>Allow</strong>, then tap <strong>Retry Permission</strong> above.
+            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-[11px] text-red-900 space-y-2">
+              <div className="font-semibold">
+                Browser notifications are blocked for this site ({detectCurrentBrowserSiteSettingsGuide().browserLabel}).
               </div>
+              {showRemSiteSettings ? (
+                <div className="space-y-2 pt-1">
+                  {detectCurrentBrowserSiteSettingsGuide().origin && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-white border border-red-200">
+                      <span className="font-mono text-[#291D14] truncate">
+                        {detectCurrentBrowserSiteSettingsGuide().origin}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard
+                            .writeText(detectCurrentBrowserSiteSettingsGuide().origin)
+                            .catch(() => {});
+                          setCopiedRemOrigin(true);
+                          setTimeout(() => setCopiedRemOrigin(false), 2000);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-300 font-semibold text-[#9A3412]"
+                      >
+                        {copiedRemOrigin ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedRemOrigin ? 'Copied' : 'Copy Site URL'}</span>
+                      </button>
+                    </div>
+                  )}
+                  <ol className="list-decimal list-inside space-y-1">
+                    {detectCurrentBrowserSiteSettingsGuide().shortSteps.map((s) => (
+                      <li key={s}>{s}</li>
+                    ))}
+                  </ol>
+                </div>
+              ) : (
+                <div>
+                  Click <strong>Open Site Settings</strong> above to view the shortest unblock steps — updates apply automatically without logging out.
+                </div>
+              )}
             </div>
           )}
 
@@ -1889,11 +1969,10 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               onChange={(e) => setRemDate(e.target.value)}
               className="px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
             />
-            <input
-              type="time"
+            <CircularClockTimePicker
               value={remTime}
-              onChange={(e) => setRemTime(e.target.value)}
-              className="px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl"
+              onChange={setRemTime}
+              ariaLabel="New reminder time"
             />
           </div>
           <div className="flex justify-end">
@@ -1985,11 +2064,11 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                           onChange={(e) => setEditRemDate(e.target.value)}
                           className="px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
                         />
-                        <input
-                          type="time"
+                        <CircularClockTimePicker
+                          compact
                           value={editRemTime}
-                          onChange={(e) => setEditRemTime(e.target.value)}
-                          className="px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                          onChange={setEditRemTime}
+                          ariaLabel="Edit reminder time"
                         />
                         <div className="flex items-center justify-end gap-1.5">
                           <button
@@ -2024,8 +2103,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                             <div className={`text-xs font-semibold ${r.isCompleted ? 'line-through text-stone-400' : 'text-stone-900'}`}>
                               {r.title}
                             </div>
-                            <div className="text-[11px] text-stone-500">
-                              {r.category} · Due {r.dueDate} {r.dueTime || ''}
+                            <div className="text-[11px] text-stone-500 tabular-nums">
+                              {r.category} · Due {r.dueDate} {r.dueTime ? formatDisplayClockTime(r.dueTime, '12h') : ''}
                             </div>
                           </div>
                         </div>

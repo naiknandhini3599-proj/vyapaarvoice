@@ -54,6 +54,7 @@ const POSTGRES_REPOSITORY: DbRepository = {
   dbListAllSupportTickets: pgDb.dbListAllSupportTickets,
   dbUpdateSupportTicket: pgDb.dbUpdateSupportTicket,
   dbFetchPublicStorefront: pgDb.dbFetchPublicStorefront,
+  dbFetchOwnerStorefrontPreview: pgDb.dbFetchOwnerStorefrontPreview,
   dbUpdateReminder: pgDb.dbUpdateReminder,
   dbBulkImportProducts: pgDb.dbBulkImportProducts,
   dbFindProductByBarcode: pgDb.dbFindProductByBarcode,
@@ -112,6 +113,7 @@ const MONGO_REPOSITORY: DbRepository = {
   dbListAllSupportTickets: mongoDb.dbListAllSupportTickets,
   dbUpdateSupportTicket: mongoDb.dbUpdateSupportTicket,
   dbFetchPublicStorefront: mongoDb.dbFetchPublicStorefront,
+  dbFetchOwnerStorefrontPreview: mongoDb.dbFetchOwnerStorefrontPreview,
   dbUpdateReminder: mongoDb.dbUpdateReminder,
   dbBulkImportProducts: mongoDb.dbBulkImportProducts,
   dbFindProductByBarcode: mongoDb.dbFindProductByBarcode,
@@ -308,6 +310,8 @@ export const dbUpdateSupportTicket: DbRepository['dbUpdateSupportTicket'] = (...
   getActiveRepository().dbUpdateSupportTicket(...args);
 export const dbFetchPublicStorefront: DbRepository['dbFetchPublicStorefront'] = (...args) =>
   getActiveRepository().dbFetchPublicStorefront(...args);
+export const dbFetchOwnerStorefrontPreview: DbRepository['dbFetchOwnerStorefrontPreview'] = (...args) =>
+  getActiveRepository().dbFetchOwnerStorefrontPreview(...args);
 export const dbUpdateReminder: DbRepository['dbUpdateReminder'] = (...args) =>
   getActiveRepository().dbUpdateReminder(...args);
 export const dbBulkImportProducts: DbRepository['dbBulkImportProducts'] = (...args) =>

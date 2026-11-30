@@ -44,6 +44,10 @@ import {
   deriveDeviceLabel,
   normalizeNotificationPreferences,
 } from '../../shared/notifications.ts';
+import {
+  normalizeStorefrontCardConfig,
+  type StorefrontPayloadWithPreview,
+} from '../../shared/storefront.ts';
 import type { CreateAppNotificationInput, ListNotificationsOptions } from '../db.ts';
 import {
   calculateLineTotal,
@@ -2891,19 +2895,8 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         .find({ businessId: String(biz.id), isActive: true })
         .toArray();
 
-      return {
-        business: {
-          name: String(biz.name),
-          ownerName: String(card.shopkeeperName || biz.ownerName || ''),
-          businessType: String(biz.businessType || ''),
-          location: String(biz.location || ''),
-          phone: String(card.contactNumber || biz.phone || ''),
-          whatsappNumber: String(card.whatsappNumber || biz.whatsappNumber || ''),
-          address: String(card.address || biz.address || biz.location || ''),
-          logoUrl: String(card.logoUrl || biz.logoUrl || ''),
-          slug: String(biz.slug || safeSlug),
-        },
-        card: {
+      const normalizedCard = normalizeStorefrontCardConfig(
+        {
           businessId: String(card.businessId),
           templateId: String(card.templateId || 'golden-3d') as BusinessCardRecord['templateId'],
           primaryColor: String(card.primaryColor || '#EA580C'),
@@ -2911,11 +2904,11 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           tagline: String(card.tagline || ''),
           description: String(card.description || ''),
           openingHours: String(card.openingHours || ''),
-          address: String(card.address || biz.address || biz.location || ''),
-          contactNumber: String(card.contactNumber || biz.phone || ''),
-          whatsappNumber: String(card.whatsappNumber || biz.whatsappNumber || ''),
-          shopkeeperName: String(card.shopkeeperName || biz.ownerName || ''),
-          logoUrl: String(card.logoUrl || biz.logoUrl || ''),
+          address: typeof card.address === 'string' ? card.address : undefined,
+          contactNumber: typeof card.contactNumber === 'string' ? card.contactNumber : undefined,
+          whatsappNumber: typeof card.whatsappNumber === 'string' ? card.whatsappNumber : undefined,
+          shopkeeperName: typeof card.shopkeeperName === 'string' ? card.shopkeeperName : undefined,
+          logoUrl: typeof card.logoUrl === 'string' ? card.logoUrl : undefined,
           coverImageUrl: typeof card.coverImageUrl === 'string' ? card.coverImageUrl : '',
           websiteUrl: String(card.websiteUrl || ''),
           instagramUrl: typeof card.instagramUrl === 'string' ? card.instagramUrl : '',
@@ -2924,10 +2917,36 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           isPublished: true,
           isTemporarilyUnavailable: false,
           deliveryFee: num(card.deliveryFee, 0),
-          publicSlug: String(card.publicSlug),
+          publicSlug: String(card.publicSlug || biz.slug || safeSlug),
           allowPickup: card.allowPickup !== false,
           allowDelivery: card.allowDelivery !== false,
         },
+        {
+          id: String(biz.id),
+          name: String(biz.name),
+          ownerName: String(biz.ownerName || ''),
+          phone: String(biz.phone || ''),
+          whatsappNumber: String(biz.whatsappNumber || ''),
+          address: String(biz.address || biz.location || ''),
+          logoUrl: String(biz.logoUrl || ''),
+          slug: String(biz.slug || safeSlug),
+        },
+        safeSlug
+      );
+
+      return {
+        business: {
+          name: String(biz.name),
+          ownerName: normalizedCard.shopkeeperName || String(biz.ownerName || ''),
+          businessType: String(biz.businessType || ''),
+          location: String(biz.location || ''),
+          phone: normalizedCard.contactNumber || String(biz.phone || ''),
+          whatsappNumber: normalizedCard.whatsappNumber || String(biz.whatsappNumber || ''),
+          address: normalizedCard.address || String(biz.address || biz.location || ''),
+          logoUrl: normalizedCard.logoUrl || String(biz.logoUrl || ''),
+          slug: String(biz.slug || safeSlug),
+        },
+        card: normalizedCard,
         onlinePaymentConfigured: false,
         products: prods
           .filter((p) => p.showInStorefront !== false)
@@ -2961,6 +2980,107 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               availableForOrdering: p.availableForOrdering !== false,
             };
           }),
+      };
+    },
+
+    async dbFetchOwnerStorefrontPreview(
+      user: User,
+      slug: string,
+      requestedBusinessId?: string
+    ): Promise<StorefrontPayloadWithPreview | null> {
+      const safeSlug = assertPlainString(slug, 'slug');
+      const cleanSlug = safeSlug.trim().toLowerCase();
+      if (!cleanSlug) return null;
+
+      const { business, authorizedBusinesses } = await this.ensureUserBusiness(user, requestedBusinessId);
+      let snap = await this.fetchWorkspaceSnapshot(user, business.id);
+
+      const matchesSlug = (s: BusinessWorkspaceSnapshot) =>
+        (s.businessCard.publicSlug || '').trim().toLowerCase() === cleanSlug ||
+        (s.business.slug || '').trim().toLowerCase() === cleanSlug;
+
+      if (!matchesSlug(snap)) {
+        let matched: BusinessWorkspaceSnapshot | null = null;
+        for (const candidate of authorizedBusinesses) {
+          if (candidate.id === business.id) continue;
+          const candidateSnap = await this.fetchWorkspaceSnapshot(user, candidate.id);
+          if (matchesSlug(candidateSnap)) {
+            matched = candidateSnap;
+            break;
+          }
+        }
+        if (!matched) {
+          const db = await deps.getDb();
+          const [otherCard, otherBiz] = await Promise.all([
+            col(db, MONGO_COLLECTIONS.business_cards).findOne({ publicSlug: safeSlug }),
+            col(db, MONGO_COLLECTIONS.businesses).findOne({ slug: safeSlug }),
+          ]);
+          if (otherCard || otherBiz) {
+            throw new ForbiddenBusinessError('Access denied: you can only preview storefronts owned by your workspace.');
+          }
+          return null;
+        }
+        snap = matched;
+      }
+
+      const normalizedCard = normalizeStorefrontCardConfig(
+        snap.businessCard,
+        {
+          id: snap.business.id,
+          name: snap.business.name,
+          ownerName: snap.business.ownerName,
+          phone: snap.business.phone,
+          whatsappNumber: snap.business.whatsappNumber,
+          address: snap.business.address || snap.business.location,
+          logoUrl: snap.business.logoUrl,
+          slug: snap.business.slug,
+        },
+        safeSlug
+      );
+
+      const previewStatus = !normalizedCard.isPublished
+        ? 'draft'
+        : normalizedCard.isTemporarilyUnavailable
+          ? 'paused'
+          : 'live';
+
+      return {
+        business: {
+          name: snap.business.name,
+          ownerName: normalizedCard.shopkeeperName || snap.business.ownerName || '',
+          businessType: snap.business.businessType,
+          location: snap.business.location,
+          phone: normalizedCard.contactNumber || snap.business.phone || '',
+          whatsappNumber: normalizedCard.whatsappNumber || snap.business.whatsappNumber || '',
+          address: normalizedCard.address || snap.business.address || snap.business.location || '',
+          logoUrl: normalizedCard.logoUrl || snap.business.logoUrl || '',
+          slug: snap.business.slug,
+        },
+        card: normalizedCard,
+        onlinePaymentConfigured: false,
+        products: snap.products
+          .filter((p) => p.isActive && p.showInStorefront !== false)
+          .map((p) => {
+            const resolvedImg = resolveProductPrimaryImage(p);
+            return {
+              id: p.id,
+              name: p.name,
+              brand: p.brand || '',
+              description: p.description || '',
+              imageUrl: resolvedImg.url,
+              imageSource: resolvedImg.source,
+              additionalImages: Array.isArray(p.additionalImages) ? p.additionalImages : [],
+              category: p.category,
+              unit: p.unit,
+              sellingPrice: p.sellingPrice,
+              originalPrice: p.originalPrice,
+              availableStock: p.availableStock,
+              inStock: p.availableStock > 0,
+              availableForOrdering: p.availableForOrdering !== false,
+            };
+          }),
+        isPreview: true,
+        previewStatus,
       };
     },
 
@@ -4448,6 +4568,7 @@ export const dbCreateIssueReport = defaultRepo.dbCreateIssueReport.bind(defaultR
 export const dbListAllSupportTickets = defaultRepo.dbListAllSupportTickets.bind(defaultRepo);
 export const dbUpdateSupportTicket = defaultRepo.dbUpdateSupportTicket.bind(defaultRepo);
 export const dbFetchPublicStorefront = defaultRepo.dbFetchPublicStorefront.bind(defaultRepo);
+export const dbFetchOwnerStorefrontPreview = defaultRepo.dbFetchOwnerStorefrontPreview.bind(defaultRepo);
 export const dbUpdateReminder = defaultRepo.dbUpdateReminder.bind(defaultRepo);
 export const dbBulkImportProducts = defaultRepo.dbBulkImportProducts.bind(defaultRepo);
 export const dbFindProductByBarcode = defaultRepo.dbFindProductByBarcode.bind(defaultRepo);

@@ -44,6 +44,10 @@ import {
   normalizeNotificationPreferences,
 } from '../shared/notifications.ts';
 import {
+  normalizeStorefrontCardConfig,
+  type StorefrontPayloadWithPreview,
+} from '../shared/storefront.ts';
+import {
   calculateLineTotal,
   detectAccountingIssues,
   roundCurrency,
@@ -2222,19 +2226,8 @@ export async function dbFetchPublicStorefront(
     .eq('business_id', biz.id)
     .eq('is_active', true);
 
-  return {
-    business: {
-      name: biz.name,
-      ownerName: card.shopkeeper_name || biz.owner_name || '',
-      businessType: biz.business_type,
-      location: biz.location,
-      phone: card.contact_number || biz.phone || '',
-      whatsappNumber: card.whatsapp_number || biz.whatsapp_number || '',
-      address: card.address || biz.address || biz.location || '',
-      logoUrl: card.logo_url || biz.logo_url || '',
-      slug: biz.slug,
-    },
-    card: {
+  const normalizedCard = normalizeStorefrontCardConfig(
+    {
       businessId: card.business_id,
       templateId: card.template_id,
       primaryColor: card.primary_color,
@@ -2242,11 +2235,11 @@ export async function dbFetchPublicStorefront(
       tagline: card.tagline || '',
       description: card.description || '',
       openingHours: card.opening_hours || '',
-      address: card.address || biz.address || biz.location,
-      contactNumber: card.contact_number || biz.phone,
-      whatsappNumber: card.whatsapp_number || biz.whatsapp_number || '',
-      shopkeeperName: card.shopkeeper_name || biz.owner_name || '',
-      logoUrl: card.logo_url || biz.logo_url || '',
+      address: card.address,
+      contactNumber: card.contact_number,
+      whatsappNumber: card.whatsapp_number,
+      shopkeeperName: card.shopkeeper_name,
+      logoUrl: card.logo_url,
       coverImageUrl: typeof card.cover_image_url === 'string' ? card.cover_image_url : '',
       websiteUrl: card.website_url || '',
       instagramUrl: typeof card.instagram_url === 'string' ? card.instagram_url : '',
@@ -2259,6 +2252,32 @@ export async function dbFetchPublicStorefront(
       allowPickup: card.allow_pickup !== false,
       allowDelivery: card.allow_delivery !== false,
     },
+    {
+      id: biz.id,
+      name: biz.name,
+      ownerName: biz.owner_name || '',
+      phone: biz.phone || '',
+      whatsappNumber: biz.whatsapp_number || '',
+      address: biz.address || biz.location || '',
+      logoUrl: biz.logo_url || '',
+      slug: biz.slug,
+    },
+    slug
+  );
+
+  return {
+    business: {
+      name: biz.name,
+      ownerName: normalizedCard.shopkeeperName || biz.owner_name || '',
+      businessType: biz.business_type,
+      location: biz.location,
+      phone: normalizedCard.contactNumber || biz.phone || '',
+      whatsappNumber: normalizedCard.whatsappNumber || biz.whatsapp_number || '',
+      address: normalizedCard.address || biz.address || biz.location || '',
+      logoUrl: normalizedCard.logoUrl || biz.logo_url || '',
+      slug: biz.slug,
+    },
+    card: normalizedCard,
     onlinePaymentConfigured: false,
     products: (prods || [])
       .filter((p) => p.show_in_storefront !== false)
@@ -2289,6 +2308,108 @@ export async function dbFetchPublicStorefront(
           availableForOrdering: p.available_for_ordering !== false,
         };
       }),
+  };
+}
+
+export async function dbFetchOwnerStorefrontPreview(
+  user: User,
+  slug: string,
+  requestedBusinessId?: string
+): Promise<StorefrontPayloadWithPreview | null> {
+  const cleanSlug = slug.trim().toLowerCase();
+  if (!cleanSlug) return null;
+
+  const { business, authorizedBusinesses } = await ensureUserBusiness(user, requestedBusinessId);
+  let targetBizId = business.id;
+  let snap = await fetchWorkspaceSnapshot(user, targetBizId);
+
+  const matchesSlug = (s: BusinessWorkspaceSnapshot) =>
+    (s.businessCard.publicSlug || '').trim().toLowerCase() === cleanSlug ||
+    (s.business.slug || '').trim().toLowerCase() === cleanSlug;
+
+  if (!matchesSlug(snap)) {
+    let foundMatch: BusinessWorkspaceSnapshot | null = null;
+    for (const candidate of authorizedBusinesses) {
+      if (candidate.id === targetBizId) continue;
+      const candidateSnap = await fetchWorkspaceSnapshot(user, candidate.id);
+      if (matchesSlug(candidateSnap)) {
+        foundMatch = candidateSnap;
+        break;
+      }
+    }
+    if (!foundMatch) {
+      const admin = requireAdmin();
+      const [{ data: otherCard }, { data: otherBiz }] = await Promise.all([
+        admin.from('business_cards').select('business_id').eq('public_slug', slug.trim()).maybeSingle(),
+        admin.from('businesses').select('id').eq('slug', slug.trim()).maybeSingle(),
+      ]);
+      if (otherCard?.business_id || otherBiz?.id) {
+        throw new ForbiddenBusinessError('Access denied: you can only preview storefronts owned by your workspace.');
+      }
+      return null;
+    }
+    snap = foundMatch;
+    targetBizId = snap.business.id;
+  }
+
+  const normalizedCard = normalizeStorefrontCardConfig(
+    snap.businessCard,
+    {
+      id: snap.business.id,
+      name: snap.business.name,
+      ownerName: snap.business.ownerName,
+      phone: snap.business.phone,
+      whatsappNumber: snap.business.whatsappNumber,
+      address: snap.business.address || snap.business.location,
+      logoUrl: snap.business.logoUrl,
+      slug: snap.business.slug,
+    },
+    slug
+  );
+
+  const previewStatus = !normalizedCard.isPublished
+    ? 'draft'
+    : normalizedCard.isTemporarilyUnavailable
+      ? 'paused'
+      : 'live';
+
+  return {
+    business: {
+      name: snap.business.name,
+      ownerName: normalizedCard.shopkeeperName || snap.business.ownerName || '',
+      businessType: snap.business.businessType,
+      location: snap.business.location,
+      phone: normalizedCard.contactNumber || snap.business.phone || '',
+      whatsappNumber: normalizedCard.whatsappNumber || snap.business.whatsappNumber || '',
+      address: normalizedCard.address || snap.business.address || snap.business.location || '',
+      logoUrl: normalizedCard.logoUrl || snap.business.logoUrl || '',
+      slug: snap.business.slug,
+    },
+    card: normalizedCard,
+    onlinePaymentConfigured: false,
+    products: snap.products
+      .filter((p) => p.isActive && p.showInStorefront !== false)
+      .map((p) => {
+        const resolvedImg = resolveProductPrimaryImage(p);
+        return {
+          id: p.id,
+          name: p.name,
+          brand: p.brand || '',
+          description: p.description || '',
+          imageUrl: resolvedImg.url,
+          imageSource: resolvedImg.source,
+          additionalImages: Array.isArray(p.additionalImages) ? p.additionalImages : [],
+          category: p.category,
+          unit: p.unit,
+          sellingPrice: p.sellingPrice,
+          originalPrice: p.originalPrice,
+          availableStock: p.availableStock,
+          inStock: p.availableStock > 0,
+          availableForOrdering: p.availableForOrdering !== false,
+        };
+      }),
+    isPreview: true,
+    previewStatus,
   };
 }
 

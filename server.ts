@@ -4,8 +4,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp, isViteHmrDisabled } from './server/app.ts';
 import { getDemoWorkspaceSnapshot } from './server/demoStore.ts';
-import { closeMongoConnection, dbListDuePushJobs, getActiveRepository } from './server/db/index.ts';
+import { getDatabaseBackendSafe } from './server/db/backend.ts';
 import {
+  closeMongoConnection,
+  dbListDuePushJobs,
+  getActiveRepository,
+  isActiveDatabaseConfigured,
+} from './server/db/index.ts';
+import {
+  getPushDiagnostics,
   initPushService,
   listLocalPushSubscriptions,
   removeLocalPushSubscription,
@@ -13,6 +20,7 @@ import {
   stopReminderPushScheduler,
 } from './server/push.ts';
 import { createNotificationHub } from './server/notifications.ts';
+import { getServerSupabaseConfig, resolvePublicStorefrontOrigin } from './server/supabase.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,6 +37,45 @@ try {
 
 const app = createApp({ rootDir: __dirname });
 
+function ensureDataDirectory() {
+  const dataDir = process.env.DATA_DIR?.trim();
+  if (!dataDir || process.env.LOCAL_PERSISTENCE === 'false') return;
+  try {
+    fs.mkdirSync(path.resolve(dataDir), { recursive: true });
+  } catch (err) {
+    console.warn(
+      `[startup] Unable to prepare DATA_DIR (${dataDir}):`,
+      err instanceof Error ? err.message : 'Unknown error'
+    );
+  }
+}
+
+function logStartupDiagnostics(params: { isProd: boolean; port: number; appBase: string }) {
+  const backendCheck = getDatabaseBackendSafe();
+  const dbReady = !backendCheck.error && isActiveDatabaseConfigured(backendCheck.backend);
+  const supa = getServerSupabaseConfig();
+  const pushDiag = getPushDiagnostics();
+  const publicOrigin = resolvePublicStorefrontOrigin();
+  const geminiConfigured = Boolean((process.env.GEMINI_API_KEY || '').trim());
+
+  console.log(
+    `[startup] mode=${params.isProd ? 'production' : 'development'} port=${params.port} base=${params.appBase} dbBackend=${backendCheck.backend} dbConfigured=${dbReady} supabaseAuth=${Boolean(supa.url && supa.anonKey)} gemini=${geminiConfigured} push=${pushDiag.status} publicUrl=${publicOrigin.isPublicHost ? publicOrigin.source : 'unset'}`
+  );
+
+  if (backendCheck.error) {
+    console.error(`[startup] Invalid DB_BACKEND configuration: ${backendCheck.error.message}`);
+  } else if (params.isProd && !dbReady) {
+    console.warn(
+      `[startup] Production notice: active backend "${backendCheck.backend}" is not configured yet. Configure ${backendCheck.backend === 'mongodb' ? 'MONGODB_URI' : 'SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY'} for persistent multi-user workspaces (Demo Mode remains available).`
+    );
+  }
+  if (params.isProd && !publicOrigin.isPublicHost) {
+    console.warn(
+      `[startup] Public QR storefront URL note: set PUBLIC_APP_URL=https://your-domain.com for verified public customer QR links (${publicOrigin.reason}).`
+    );
+  }
+}
+
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
   const rawBase = (process.env.VITE_BASE_PATH || process.env.BASE_PATH || '/').trim();
@@ -38,6 +85,8 @@ async function startServer() {
     return withLead.endsWith('/') ? withLead : `${withLead}/`;
   })();
   const basePrefix = appBase === '/' ? '' : appBase.slice(0, -1);
+
+  ensureDataDirectory();
 
   const distDir = path.join(__dirname, 'dist');
   const distIndexPath = path.join(distDir, 'index.html');
@@ -350,6 +399,7 @@ export class ErrorOverlay {
   }
 
   httpServer.listen(port, '0.0.0.0', () => {
+    logStartupDiagnostics({ isProd, port, appBase });
     console.log(`VyapaarVoice server running on http://0.0.0.0:${port}`);
   });
 }
