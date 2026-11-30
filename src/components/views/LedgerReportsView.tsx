@@ -1,12 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
   BookOpen,
+  CheckCircle2,
   Download,
   FileSpreadsheet,
   Printer,
   Search,
+  X,
 } from 'lucide-react';
 import type { AppModuleId, BusinessWorkspaceSnapshot } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
@@ -49,6 +51,16 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const exportTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (exportTimerRef.current !== null) {
+        window.clearTimeout(exportTimerRef.current);
+      }
+    };
+  }, []);
 
   const ledgerRows = useMemo<UnifiedLedgerRow[]>(() => {
     const rows: UnifiedLedgerRow[] = [];
@@ -159,6 +171,11 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
     a.download = `${snapshot.business.slug || 'vyapaarvoice'}-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+    setExportNotice(`Exported ${filteredLedger.length} ledger row${filteredLedger.length === 1 ? '' : 's'} to CSV.`);
+    if (exportTimerRef.current !== null) {
+      window.clearTimeout(exportTimerRef.current);
+    }
+    exportTimerRef.current = window.setTimeout(() => setExportNotice(null), 2600);
   };
 
   const handleDownloadLedgerPdf = () => {
@@ -280,19 +297,30 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
           {/* Filters */}
           <div className="no-print grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
             <div className="lg:col-span-2 relative">
-              <Search className="w-3.5 h-3.5 text-[#8A6743] absolute left-3 top-2.5" />
+              <Search className="w-3.5 h-3.5 text-[#8A6743] absolute left-3 top-3" />
               <input
                 type="text"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder={`${t.common.search} invoice, party, item, note...`}
-                className="w-full pl-8 pr-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+                aria-label="Search ledger entries"
+                className="w-full pl-8 pr-8 py-2 min-h-[38px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
               />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  aria-label="Clear ledger search"
+                  className="absolute right-2 top-2 p-1 text-[#8A6743] hover:text-[#291D14] rounded-md"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
             <select
               value={typeFilter}
               onChange={(e) => setTypeFilter(e.target.value as 'ALL' | UnifiedLedgerRow['kind'])}
-              className="px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+              className="px-3 py-2 min-h-[38px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
             >
               <option value="ALL">All Types ({ledgerRows.length})</option>
               <option value="Sale">Sales Only</option>
@@ -306,21 +334,45 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
               aria-label="From Date"
-              className="px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+              className="px-3 py-2 min-h-[38px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
             />
             <input
               type="date"
               value={toDate}
               onChange={(e) => setToDate(e.target.value)}
               aria-label="To Date"
-              className="px-3 py-2 text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
+              className="px-3 py-2 min-h-[38px] text-xs bg-[#FFFDF5] border border-amber-300/80 text-[#291D14] rounded-xl focus:outline-none focus:border-orange-500"
             />
           </div>
 
+          {exportNotice && (
+            <div className="no-print px-3.5 py-2 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 font-medium flex items-center gap-2">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{exportNotice}</span>
+            </div>
+          )}
+
           {filteredLedger.length === 0 ? (
             <div className="py-12 text-center space-y-3 border border-dashed border-amber-300 rounded-2xl vv-surface-butter">
-              <p className="text-sm text-[#5C4328]">{t.empty.noSales}</p>
-              <div className="flex justify-center gap-2">
+              <p className="text-sm text-[#5C4328]">
+                {ledgerRows.length > 0 ? 'No ledger entries match the active filters.' : t.empty.noSales}
+              </p>
+              <div className="flex flex-wrap justify-center gap-2">
+                {ledgerRows.length > 0 && (searchTerm || typeFilter !== 'ALL' || fromDate || toDate) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchTerm('');
+                      setTypeFilter('ALL');
+                      setFromDate('');
+                      setToDate('');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300 text-[#9A3412] rounded-xl hover:bg-amber-50"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Reset Filters</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onNavigate('sales')}
@@ -472,30 +524,46 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
   }
 
   // FINANCIAL REPORTS MODE
-  const activeSales = snapshot.sales.filter((s) => s.status !== 'cancelled');
-  const activeExpenses = snapshot.expenses.filter((e) => e.status === 'active');
+  const activeSales = useMemo(
+    () => snapshot.sales.filter((s) => s.status !== 'cancelled'),
+    [snapshot.sales]
+  );
+  const activeExpenses = useMemo(
+    () => snapshot.expenses.filter((e) => e.status === 'active'),
+    [snapshot.expenses]
+  );
 
-  const paymentSplit = activeSales.reduce<Record<string, number>>((acc, s) => {
-    acc[s.paymentMode] = (acc[s.paymentMode] || 0) + s.netAmount;
-    return acc;
-  }, {});
+  const paymentSplit = useMemo(
+    () =>
+      activeSales.reduce<Record<string, number>>((acc, s) => {
+        acc[s.paymentMode] = (acc[s.paymentMode] || 0) + s.netAmount;
+        return acc;
+      }, {}),
+    [activeSales]
+  );
 
-  const productPerfMap = new Map<string, { name: string; qty: number; revenue: number; estCost: number }>();
-  for (const s of activeSales) {
-    for (const it of s.items) {
-      const netQty = Math.max(0, it.quantity - it.returnedQuantity);
-      const cur = productPerfMap.get(it.productName) || { name: it.productName, qty: 0, revenue: 0, estCost: 0 };
-      cur.qty += netQty;
-      cur.revenue += it.lineTotal;
-      cur.estCost += netQty * (it.costPriceSnapshot || 0);
-      productPerfMap.set(it.productName, cur);
+  const productPerf = useMemo(() => {
+    const productPerfMap = new Map<string, { name: string; qty: number; revenue: number; estCost: number }>();
+    for (const s of activeSales) {
+      for (const it of s.items) {
+        const netQty = Math.max(0, it.quantity - it.returnedQuantity);
+        const cur = productPerfMap.get(it.productName) || { name: it.productName, qty: 0, revenue: 0, estCost: 0 };
+        cur.qty += netQty;
+        cur.revenue += it.lineTotal;
+        cur.estCost += netQty * (it.costPriceSnapshot || 0);
+        productPerfMap.set(it.productName, cur);
+      }
     }
-  }
-  const productPerf = Array.from(productPerfMap.values()).sort((a, b) => b.revenue - a.revenue);
+    return Array.from(productPerfMap.values()).sort((a, b) => b.revenue - a.revenue);
+  }, [activeSales]);
 
-  const customersWithDue = snapshot.customers
-    .filter((c) => c.outstandingBalance > 0)
-    .sort((a, b) => b.outstandingBalance - a.outstandingBalance);
+  const customersWithDue = useMemo(
+    () =>
+      snapshot.customers
+        .filter((c) => c.outstandingBalance > 0)
+        .sort((a, b) => b.outstandingBalance - a.outstandingBalance),
+    [snapshot.customers]
+  );
 
   const handleDownloadFinancialReportsPdf = () => {
     const paymentSummary = Object.entries(paymentSplit)

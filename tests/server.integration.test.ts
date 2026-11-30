@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import type { User } from '@supabase/supabase-js';
@@ -36,6 +37,7 @@ import {
 import { ForbiddenBusinessError as PgForbiddenBusinessError } from '../server/db.ts';
 import {
   clearPublicUrlReachabilityCache,
+  clearSystemDiagnosticsCache,
   getSystemDiagnostics,
   isPublicStorefrontOrigin,
   resolvePublicStorefrontOrigin,
@@ -1472,6 +1474,236 @@ test('Add Gallery image upload connects to product record, persists across reloa
     });
   });
 });
+
+test('getSystemDiagnostics TTL cache, clearSystemDiagnosticsCache, and /api/diagnostics?refresh=1 bypass', async () => {
+  clearSystemDiagnosticsCache();
+  try {
+    // Same-key non-override calls hit short-TTL cache and return identical snapshot reference
+    const d1 = await getSystemDiagnostics();
+    const d2 = await getSystemDiagnostics();
+    assert.equal(d1, d2);
+
+    // Explicit bypassCache computes a fresh diagnostics object
+    const d3 = await getSystemDiagnostics({ bypassCache: true });
+    assert.notEqual(d3, d1);
+    assert.equal(d3.activeDatabaseBackend, d1.activeDatabaseBackend);
+
+    clearSystemDiagnosticsCache();
+    const d4 = await getSystemDiagnostics();
+    assert.notEqual(d4, d3);
+
+    // HTTP /api/diagnostics, /api/health, and /api/ready forward refresh=1 / refresh=true as bypassCache=true
+    const bypassCalls: Array<boolean | undefined> = [];
+    const app = createApp({
+      isDbConfigured: () => true,
+      getDiagnostics: async (bypassCache) => {
+        bypassCalls.push(bypassCache);
+        return d4;
+      },
+    });
+    await withTestServer(app, async (baseUrl) => {
+      const rNormal = await fetch(`${baseUrl}/api/diagnostics`);
+      assert.equal(rNormal.status, 200);
+      const rRefresh = await fetch(`${baseUrl}/api/diagnostics?refresh=1`);
+      assert.equal(rRefresh.status, 200);
+      const hRefresh = await fetch(`${baseUrl}/api/health?refresh=true`);
+      assert.equal(hRefresh.status, d4.activeDatabaseBackend === 'mongodb' && !d4.databaseReady ? 503 : 200);
+      const readyRefresh = await fetch(`${baseUrl}/api/ready?refresh=1`);
+      assert.equal(readyRefresh.status, d4.databaseReady ? 200 : 503);
+    });
+    assert.deepEqual(bypassCalls, [false, true, true, true]);
+  } finally {
+    clearSystemDiagnosticsCache();
+  }
+});
+
+test('/api JSON gzip compression compresses payloads >= 1KB while leaving SSE streams uncompressed', async () => {
+  const harness = new InMemoryMongoHarness();
+  await ensureMongoCollectionsAndIndexes(harness.getDb());
+  const mongoRepo = createMongoRepository({
+    getDb: async () => harness.getDb(),
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+  const owner = makeSupabaseUser('eeee5555-5555-4555-8555-555555555555', 'gzip@kirana.in', 'Gzip Owner');
+  const app = createApp({
+    db: mongoRepo,
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+      if (token === 'token-gzip') return { user: owner, provider: 'supabase' };
+      return { user: null, errorCode: 'INVALID_SESSION', errorMessage: 'Invalid token' };
+    },
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    const setupRes = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-gzip' },
+      body: JSON.stringify({
+        ownerName: 'Gzip Store Owner',
+        mobileNumber: '9866666666',
+        businessName: 'Gzip Mart With Very Long Business Description Name',
+        businessLocation: 'Bengaluru',
+      }),
+    });
+    assert.equal(setupRes.status, 201);
+    const bizId = ((await setupRes.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    // Issue raw HTTP request with Accept-Encoding: gzip so we can inspect wire headers & gunzip bytes directly
+    const rawCompressed = await new Promise<{
+      status: number;
+      headers: http.IncomingHttpHeaders;
+      body: Buffer;
+    }>((resolve, reject) => {
+      const url = new URL(`${baseUrl}/api/workspace`);
+      const req = http.get(
+        {
+          hostname: url.hostname,
+          port: url.port,
+          path: url.pathname,
+          headers: {
+            Authorization: 'Bearer token-gzip',
+            'X-Business-Id': bizId,
+            'Accept-Encoding': 'gzip, deflate',
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () =>
+            resolve({
+              status: res.statusCode || 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+            })
+          );
+        }
+      );
+      req.on('error', reject);
+    });
+
+    assert.equal(rawCompressed.status, 200);
+    assert.equal(rawCompressed.headers['content-encoding'], 'gzip');
+    const decompressed = zlib.gunzipSync(rawCompressed.body).toString('utf8');
+    const parsed = JSON.parse(decompressed) as { snapshot: { business: { id: string } } };
+    assert.equal(parsed.snapshot.business.id, bizId);
+
+    // SSE notification stream must remain uncompressed text/event-stream even with Accept-Encoding: gzip
+    const sseHeaders = await new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
+      const url = new URL(`${baseUrl}/api/notifications/stream`);
+      const req = http.get(
+        {
+          hostname: url.hostname,
+          port: url.port,
+          path: url.pathname,
+          headers: {
+            Authorization: 'Bearer token-gzip',
+            'X-Business-Id': bizId,
+            'Accept-Encoding': 'gzip',
+          },
+        },
+        (res) => {
+          resolve(res.headers);
+          res.destroy();
+        }
+      );
+      req.on('error', reject);
+    });
+    assert.match(String(sseHeaders['content-type'] || ''), /text\/event-stream/i);
+    assert.equal(sseHeaders['content-encoding'], undefined);
+  });
+});
+
+test('Pre-mutation product routes use lightweight dbListProductsForBusiness instead of full fetchWorkspaceSnapshot', async () => {
+  const harness = new InMemoryMongoHarness();
+  await ensureMongoCollectionsAndIndexes(harness.getDb());
+  const mongoRepo = createMongoRepository({
+    getDb: async () => harness.getDb(),
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+  const owner = makeSupabaseUser('ffff6666-6666-4666-8666-666666666666', 'light@kirana.in', 'Light Owner');
+
+  let snapshotFetchCount = 0;
+  let listProductsCount = 0;
+  const spyRepo = {
+    ...mongoRepo,
+    async fetchWorkspaceSnapshot(user: User, reqBizId?: string) {
+      snapshotFetchCount += 1;
+      return mongoRepo.fetchWorkspaceSnapshot(user, reqBizId);
+    },
+    async dbListProductsForBusiness(businessId: string) {
+      listProductsCount += 1;
+      return mongoRepo.dbListProductsForBusiness(businessId);
+    },
+  };
+
+  const app = createApp({
+    db: spyRepo,
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+      if (token === 'token-light') return { user: owner, provider: 'supabase' };
+      return { user: null, errorCode: 'INVALID_SESSION', errorMessage: 'Invalid token' };
+    },
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    const setupRes = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-light' },
+      body: JSON.stringify({
+        ownerName: 'Light Owner',
+        mobileNumber: '9877777777',
+        businessName: 'Light Kirana',
+        businessLocation: 'Jaipur',
+      }),
+    });
+    assert.equal(setupRes.status, 201);
+    const bizId = ((await setupRes.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    // Seed one product
+    const prodRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-light', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        name: 'Moong Dal',
+        unit: 'kg',
+        purchasePrice: 90,
+        sellingPrice: 120,
+        availableStock: 20,
+      }),
+    });
+    assert.equal(prodRes.status, 201);
+    const prodId = ((await prodRes.json()) as { snapshot: { products: Array<{ id: string }> } }).snapshot.products[0].id;
+
+    // Reset counters and execute POST /api/sales + PATCH /api/products/:id/adjust
+    snapshotFetchCount = 0;
+    listProductsCount = 0;
+
+    const saleRes = await fetch(`${baseUrl}/api/sales`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-light', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        paymentMode: 'Cash',
+        items: [{ productId: prodId, productName: 'Moong Dal', quantity: 2, unitPrice: 120 }],
+      }),
+    });
+    assert.equal(saleRes.status, 201);
+    assert.equal(listProductsCount, 1);
+    // POST /api/sales reads products via dbListProductsForBusiness pre-mutation and returns snapshot from dbCreateSale directly
+    assert.equal(snapshotFetchCount, 0);
+
+    const adjRes = await fetch(`${baseUrl}/api/products/${prodId}/adjust`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-light', 'X-Business-Id': bizId },
+      body: JSON.stringify({ delta: 5 }),
+    });
+    assert.equal(adjRes.status, 200);
+    assert.equal(listProductsCount, 2);
+    assert.equal(snapshotFetchCount, 0);
+  });
+});
+
 
 
 

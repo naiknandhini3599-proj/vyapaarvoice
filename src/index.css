@@ -119,6 +119,27 @@
   animation: vvDrawerRight 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+.vv-animate-view {
+  animation: vvFadeSlideUp 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: opacity, transform;
+}
+
+@keyframes vvShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.vv-skeleton {
+  background: linear-gradient(90deg, #fff6e3 25%, #fde8bf 50%, #fff6e3 75%);
+  background-size: 200% 100%;
+  animation: vvShimmer 1.35s ease-in-out infinite;
+  border: 1px solid rgba(217, 119, 6, 0.16);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -99,6 +99,13 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const [isCopilotTranscribing, setIsCopilotTranscribing] = useState(false);
   const [copilotAudioLevel, setCopilotAudioLevel] = useState(0);
   const copilotSessionRef = useRef<AudioCaptureSession | null>(null);
+  const chatBottomRef = useRef<HTMLDivElement | null>(null);
+  const activeConvIdRef = useRef<string | null>(activeConvId);
+  const commandLockRef = useRef(false);
+  const undoLockRef = useRef(false);
+  const copilotLockRef = useRef(false);
+  const convLockRef = useRef(false);
+  const insightsLockRef = useRef(false);
 
   // Instant KPIs + Non-blocking AI Strategic Insights state
   const [insightsRange, setInsightsRange] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
@@ -106,6 +113,10 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const [insightsUpdatedAt, setInsightsUpdatedAt] = useState<string | null>(null);
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    activeConvIdRef.current = activeConvId;
+  }, [activeConvId]);
 
   const copilotScopeKey = `${snapshot.mode}:${snapshot.business.id}`;
   const activeConversation = useMemo(
@@ -139,8 +150,9 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       if (Array.isArray(res.conversations)) {
         const list = res.conversations;
         setConversations(list);
+        const currentActive = activeConvIdRef.current;
         const nextActive =
-          activeConvId && list.some((c) => c.id === activeConvId) ? activeConvId : list[0]?.id || null;
+          currentActive && list.some((c) => c.id === currentActive) ? currentActive : list[0]?.id || null;
         setActiveConvId(nextActive);
         await saveCachedCopilotConversations(copilotScopeKey, list, nextActive);
       }
@@ -155,7 +167,13 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     if (mode === 'copilot') {
       void loadCopilotConversations();
     }
-  }, [mode, copilotScopeKey]);
+  }, [mode, loadCopilotConversations]);
+
+  useEffect(() => {
+    if (mode === 'copilot' && chatHistory.length > 0) {
+      chatBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [mode, chatHistory.length, activeConvId]);
 
   const activeLangMeta = SUPPORTED_LANGUAGES.find((l) => l.code === language) || SUPPORTED_LANGUAGES[0];
   const getSpeechRecognitionCtor = () => {
@@ -389,11 +407,13 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   };
 
   const handleAnalyzeCommand = async (previewOnly: boolean, confirmedOverride?: ParsedVoiceCommand) => {
+    if (commandLockRef.current) return;
     setError(null);
     if (!transcript.trim() && !confirmedOverride) {
       setError('Speak or type a command first.');
       return;
     }
+    commandLockRef.current = true;
     setBusy(true);
     try {
       const json = await apiFetchJson<{
@@ -423,11 +443,14 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Voice command failed.');
     } finally {
+      commandLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleUndoDemoVoice = async (token: string) => {
+    if (undoLockRef.current) return;
+    undoLockRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -442,6 +465,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to undo action.');
     } finally {
+      undoLockRef.current = false;
       setBusy(false);
     }
   };
@@ -564,6 +588,8 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   };
 
   const handleNewChat = async () => {
+    if (convLockRef.current) return;
+    convLockRef.current = true;
     setError(null);
     try {
       const res = await apiFetchJson<{ conversation?: AiConversationRecord }>('/api/copilot/conversations', {
@@ -590,6 +616,8 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       const nextList = [localConv, ...conversations];
       setConversations(nextList);
       setActiveConvId(localId);
+    } finally {
+      convLockRef.current = false;
     }
   };
 
@@ -599,6 +627,8 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       setRenamingConvId(null);
       return;
     }
+    if (convLockRef.current) return;
+    convLockRef.current = true;
     try {
       const res = await apiFetchJson<{ conversation?: AiConversationRecord }>(`/api/copilot/conversations/${id}`, {
         method: 'PATCH',
@@ -613,11 +643,14 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to rename conversation.');
     } finally {
+      convLockRef.current = false;
       setRenamingConvId(null);
     }
   };
 
   const handleDeleteConversation = async (id: string) => {
+    if (convLockRef.current) return;
+    convLockRef.current = true;
     try {
       await apiFetchJson(`/api/copilot/conversations/${id}`, {
         method: 'DELETE',
@@ -630,10 +663,14 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       await saveCachedCopilotConversations(copilotScopeKey, nextList, nextActive);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete conversation.');
+    } finally {
+      convLockRef.current = false;
     }
   };
 
   const handleClearAllConversations = async () => {
+    if (convLockRef.current) return;
+    convLockRef.current = true;
     try {
       await apiFetchJson('/api/copilot/conversations', {
         method: 'DELETE',
@@ -645,12 +682,15 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       await saveCachedCopilotConversations(copilotScopeKey, [], null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to clear chat history.');
+    } finally {
+      convLockRef.current = false;
     }
   };
 
   const handleAskCopilot = async (questionText: string) => {
     const q = questionText.trim();
-    if (!q) return;
+    if (!q || copilotLockRef.current) return;
+    copilotLockRef.current = true;
     setError(null);
     const prevHistory = chatHistory.slice(-8).map((h) => ({ role: h.role, text: h.text }));
     const reqLang: LanguageCode = copilotLangMode === 'manual' ? manualCopilotLang : language;
@@ -745,6 +785,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     } catch (err) {
       setError(err instanceof Error ? err.message : 'AI Co-Pilot error.');
     } finally {
+      copilotLockRef.current = false;
       setBusy(false);
     }
   };
@@ -753,6 +794,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
 
   const handleGenerateInsights = useCallback(
     async (forceRefresh = true) => {
+      if (insightsLockRef.current) return;
       setInsightsError(null);
       if (!forceRefresh && typeof window !== 'undefined') {
         try {
@@ -770,6 +812,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
         }
       }
 
+      insightsLockRef.current = true;
       setInsightsLoading(true);
       try {
         const json = await apiFetchJson<{ insights?: string }>('/api/reports/insights', {
@@ -790,6 +833,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       } catch (err) {
         setInsightsError(err instanceof Error ? err.message : 'Failed to generate AI strategic advice.');
       } finally {
+        insightsLockRef.current = false;
         setInsightsLoading(false);
       }
     },
@@ -1501,6 +1545,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
                   );
                 })
               )}
+              <div ref={chatBottomRef} />
             </div>
 
             {isCopilotRecording && (
@@ -1709,11 +1754,11 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
           )}
 
           {insightsLoading && !insightsText ? (
-            <div className="space-y-2.5 p-5 bg-amber-50/60 border border-amber-200/70 rounded-2xl animate-pulse">
-              <div className="h-4 w-48 bg-amber-200/80 rounded" />
-              <div className="h-3 w-full bg-amber-200/60 rounded" />
-              <div className="h-3 w-5/6 bg-amber-200/60 rounded" />
-              <div className="h-3 w-4/6 bg-amber-200/60 rounded" />
+            <div className="space-y-2.5 p-5 bg-amber-50/60 border border-amber-200/70 rounded-2xl">
+              <div className="h-4 w-48 vv-skeleton rounded" />
+              <div className="h-3 w-full vv-skeleton rounded" />
+              <div className="h-3 w-5/6 vv-skeleton rounded" />
+              <div className="h-3 w-4/6 vv-skeleton rounded" />
             </div>
           ) : insightsText ? (
             <div className="p-5 bg-amber-50/50 border border-amber-200 rounded-2xl text-sm text-stone-800 whitespace-pre-wrap leading-relaxed">

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { EmailOtpType, Session } from '@supabase/supabase-js';
 import type {
   AppModuleId,
@@ -68,21 +68,78 @@ import {
   subscribeNotificationPermissionChanges,
 } from './utils/notifications.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
-import { LandingPage } from './components/LandingPage.tsx';
-import { PublicStorefrontView } from './components/PublicStorefrontView.tsx';
-import { AuthScreen } from './components/AuthScreen.tsx';
 import { LayoutShell } from './components/LayoutShell.tsx';
-import { NotificationOnboardingModal } from './components/NotificationOnboardingModal.tsx';
-import { NotificationsView } from './components/NotificationsView.tsx';
-import { DashboardView } from './components/views/DashboardView.tsx';
-import { SalesExpensesView } from './components/views/SalesExpensesView.tsx';
-import { CustomersUdhaarView } from './components/views/CustomersUdhaarView.tsx';
-import { InventoryReturnsView } from './components/views/InventoryReturnsView.tsx';
-import { LedgerReportsView } from './components/views/LedgerReportsView.tsx';
-import { VoiceCopilotInsightsView } from './components/views/VoiceCopilotInsightsView.tsx';
-import { AuditErrorsInvoicesPaymentsView } from './components/views/AuditErrorsInvoicesPaymentsView.tsx';
-import { OrdersView } from './components/views/OrdersView.tsx';
-import { CardStorefrontOpsView } from './components/views/CardStorefrontOpsView.tsx';
+
+const LandingPage = React.lazy(() =>
+  import('./components/LandingPage.tsx').then((m) => ({ default: m.LandingPage }))
+);
+const PublicStorefrontView = React.lazy(() =>
+  import('./components/PublicStorefrontView.tsx').then((m) => ({ default: m.PublicStorefrontView }))
+);
+const AuthScreen = React.lazy(() =>
+  import('./components/AuthScreen.tsx').then((m) => ({ default: m.AuthScreen }))
+);
+const NotificationOnboardingModal = React.lazy(() =>
+  import('./components/NotificationOnboardingModal.tsx').then((m) => ({ default: m.NotificationOnboardingModal }))
+);
+const NotificationsView = React.lazy(() =>
+  import('./components/NotificationsView.tsx').then((m) => ({ default: m.NotificationsView }))
+);
+const DashboardView = React.lazy(() =>
+  import('./components/views/DashboardView.tsx').then((m) => ({ default: m.DashboardView }))
+);
+const SalesExpensesView = React.lazy(() =>
+  import('./components/views/SalesExpensesView.tsx').then((m) => ({ default: m.SalesExpensesView }))
+);
+const CustomersUdhaarView = React.lazy(() =>
+  import('./components/views/CustomersUdhaarView.tsx').then((m) => ({ default: m.CustomersUdhaarView }))
+);
+const InventoryReturnsView = React.lazy(() =>
+  import('./components/views/InventoryReturnsView.tsx').then((m) => ({ default: m.InventoryReturnsView }))
+);
+const LedgerReportsView = React.lazy(() =>
+  import('./components/views/LedgerReportsView.tsx').then((m) => ({ default: m.LedgerReportsView }))
+);
+const VoiceCopilotInsightsView = React.lazy(() =>
+  import('./components/views/VoiceCopilotInsightsView.tsx').then((m) => ({ default: m.VoiceCopilotInsightsView }))
+);
+const AuditErrorsInvoicesPaymentsView = React.lazy(() =>
+  import('./components/views/AuditErrorsInvoicesPaymentsView.tsx').then((m) => ({
+    default: m.AuditErrorsInvoicesPaymentsView,
+  }))
+);
+const OrdersView = React.lazy(() =>
+  import('./components/views/OrdersView.tsx').then((m) => ({ default: m.OrdersView }))
+);
+const CardStorefrontOpsView = React.lazy(() =>
+  import('./components/views/CardStorefrontOpsView.tsx').then((m) => ({ default: m.CardStorefrontOpsView }))
+);
+
+const WorkspaceViewSkeleton: React.FC = () => (
+  <div className="space-y-5" aria-busy="true" aria-label="Loading module">
+    <div className="h-24 rounded-3xl vv-skeleton" />
+    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      {[1, 2, 3, 4].map((n) => (
+        <div key={n} className="h-24 rounded-2xl vv-skeleton" />
+      ))}
+    </div>
+    <div className="h-64 rounded-2xl vv-skeleton" />
+  </div>
+);
+
+const PageScreenSkeleton: React.FC = () => (
+  <div className="min-h-screen vv-page-canvas p-4 sm:p-8">
+    <div className="max-w-6xl mx-auto space-y-6">
+      <div className="h-16 rounded-2xl vv-skeleton" />
+      <div className="h-56 rounded-3xl vv-skeleton" />
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        {[1, 2, 3].map((n) => (
+          <div key={n} className="h-32 rounded-2xl vv-skeleton" />
+        ))}
+      </div>
+    </div>
+  </div>
+);
 
 function readStoreSlugFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
@@ -144,10 +201,14 @@ function sanitizeModuleId(raw?: string | null): AppModuleId | null {
 
 function replaceRouteUrl(
   route: 'landing' | 'login' | 'signup' | 'forgot-password' | 'reset-password' | 'dashboard',
-  push = false
+  push = false,
+  moduleId?: AppModuleId
 ) {
   if (typeof window === 'undefined') return;
-  const targetPath = buildAppRoutePath(route);
+  let targetPath = buildAppRoutePath(route);
+  if (route === 'dashboard' && moduleId && moduleId !== 'overview') {
+    targetPath = `${targetPath}?module=${encodeURIComponent(moduleId)}`;
+  }
   const currentFull = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   if (currentFull !== targetPath) {
     if (push) {
@@ -156,6 +217,16 @@ function replaceRouteUrl(
       window.history.replaceState({}, '', targetPath);
     }
   }
+}
+
+function ordersSignature(orders: StorefrontOrderRecord[]): string {
+  if (orders.length === 0) return '0';
+  let sig = `${orders.length}`;
+  for (let i = 0; i < orders.length; i += 1) {
+    const o = orders[i];
+    sig += `|${o.id}:${o.status}:${o.paymentStatus || ''}:${o.updatedAt || ''}`;
+  }
+  return sig;
 }
 
 function readCallbackParams(): {
@@ -364,6 +435,7 @@ export function App() {
 
   const passwordRecoveryModeRef = useRef(false);
   const manualSignOutRef = useRef(false);
+  const setupSubmittingRef = useRef(false);
   const authModeRef = useRef<'supabase' | 'demo' | null>(null);
   const languageRef = useRef<LanguageCode>(language);
   const loadedWorkspaceKeyRef = useRef<string | null>(null);
@@ -372,6 +444,9 @@ export function App() {
   const notifPreferencesRef = useRef<NotificationPreferences | null>(null);
   const lastNotifSyncTsRef = useRef<string | null>(null);
   const sseNotifiedOrderIdsRef = useRef<Set<string>>(new Set());
+  const remindersRef = useRef<BusinessReminderRecord[]>([]);
+  const dismissedRemindersRef = useRef<Record<string, boolean>>({});
+  const activeModuleRef = useRef<AppModuleId>(activeModule);
 
   useEffect(() => {
     notifPreferencesRef.current = notifPreferences;
@@ -384,6 +459,37 @@ export function App() {
   useEffect(() => {
     languageRef.current = language;
   }, [language]);
+
+  useEffect(() => {
+    remindersRef.current = snapshot?.reminders || [];
+  }, [snapshot?.reminders]);
+
+  useEffect(() => {
+    dismissedRemindersRef.current = dismissedReminderIds;
+  }, [dismissedReminderIds]);
+
+  useEffect(() => {
+    activeModuleRef.current = activeModule;
+  }, [activeModule]);
+
+  const navigateToModule = useCallback(
+    (nextModule: AppModuleId, opts?: { pushHistory?: boolean; reminderId?: string | null }) => {
+      const changed = nextModule !== activeModuleRef.current;
+      setActiveModule(nextModule);
+      if (opts?.reminderId !== undefined) {
+        setHighlightReminderId(opts.reminderId);
+      }
+      if (typeof window !== 'undefined') {
+        if (opts?.pushHistory !== false && !readStoreSlugFromLocation()) {
+          replaceRouteUrl('dashboard', changed, nextModule);
+        }
+        if (changed) {
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }
+      }
+    },
+    []
+  );
 
   const t = TRANSLATIONS[language];
 
@@ -676,6 +782,10 @@ export function App() {
       const remId = sp.get('reminderId');
       if (targetMod) {
         setActiveModule(targetMod);
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      } else if (!slug && parseAppRoute(window.location.pathname).route === 'dashboard') {
+        setActiveModule('overview');
+        window.scrollTo({ top: 0, behavior: 'auto' });
       }
       if (remId) {
         setHighlightReminderId(remId);
@@ -694,8 +804,7 @@ export function App() {
     };
     const handleNavReminder = (ev: Event) => {
       const detail = (ev as CustomEvent<{ reminderId?: string | null }>).detail;
-      setActiveModule('reminders');
-      setHighlightReminderId(detail?.reminderId || null);
+      navigateToModule('reminders', { reminderId: detail?.reminderId || null });
     };
     const handleNavNotification = (ev: Event) => {
       const detail = (
@@ -706,8 +815,7 @@ export function App() {
         }>
       ).detail;
       const targetMod = sanitizeModuleId(detail?.module) || 'notifications';
-      setActiveModule(targetMod);
-      if (detail?.reminderId) setHighlightReminderId(detail.reminderId);
+      navigateToModule(targetMod, detail?.reminderId ? { reminderId: detail.reminderId } : undefined);
       if (detail?.notificationId) {
         void markNotificationRead(apiHeaders, detail.notificationId)
           .then((res) => {
@@ -729,8 +837,7 @@ export function App() {
       } | null;
       if (data?.type === 'VV_NOTIFICATION_CLICK') {
         const targetMod = sanitizeModuleId(data.module) || (data.reminderId ? 'reminders' : 'notifications');
-        setActiveModule(targetMod);
-        if (data.reminderId) setHighlightReminderId(data.reminderId);
+        navigateToModule(targetMod, data.reminderId ? { reminderId: data.reminderId } : undefined);
         if (data.notificationId) {
           void markNotificationRead(apiHeaders, data.notificationId)
             .then((res) => {
@@ -761,7 +868,7 @@ export function App() {
       window.removeEventListener('vv-navigate-notification', handleNavNotification);
       navigator.serviceWorker?.removeEventListener('message', handleSwMessage);
     };
-  }, [handleSyncNow, refreshOutboxList, apiHeaders]);
+  }, [handleSyncNow, refreshOutboxList, apiHeaders, navigateToModule]);
 
   useEffect(() => {
     void refreshOutboxList();
@@ -831,14 +938,18 @@ export function App() {
           setAuthBannerMsg(null);
           setAuthInfoMsg(null);
           const intended = consumeIntendedDestination();
+          let resolvedMod: AppModuleId = activeModuleRef.current;
           if (intended) {
             const targetMod = sanitizeModuleId(intended.module);
-            if (targetMod) setActiveModule(targetMod);
+            if (targetMod) {
+              resolvedMod = targetMod;
+              setActiveModule(targetMod);
+            }
             if (intended.reminderId) setHighlightReminderId(intended.reminderId);
           }
           setScreenMode('workspace');
           if (!readStoreSlugFromLocation()) {
-            cleanUrlToRoute('dashboard');
+            replaceRouteUrl('dashboard', false, resolvedMod);
           }
           return;
         }
@@ -1203,15 +1314,17 @@ export function App() {
       }
       setLiveToastNotifications((prev) => prev.filter((item) => item.id !== notif.id));
       const targetMod = sanitizeModuleId(notif.targetModule) || 'notifications';
-      setActiveModule(targetMod);
-      if (notif.relatedRecordType === 'reminder' && notif.relatedRecordId) {
-        setHighlightReminderId(notif.relatedRecordId);
-      }
+      navigateToModule(
+        targetMod,
+        notif.relatedRecordType === 'reminder' && notif.relatedRecordId
+          ? { reminderId: notif.relatedRecordId }
+          : undefined
+      );
       if (notif.category === 'orders') {
         setNewOrderAlerts([]);
       }
     },
-    [handleMarkNotificationRead]
+    [handleMarkNotificationRead, navigateToModule]
   );
 
   const handleSendTestNotification = useCallback(async () => {
@@ -1340,69 +1453,83 @@ export function App() {
     };
   }, [snapshot?.business.id, snapshot?.mode, publicStoreSlug, authUser?.id, isOnline, apiHeaders, loadNotificationState]);
 
-  // Global due-reminder scheduler (checks every 15s, triggers central hub alert + banner)
-  useEffect(() => {
+  const checkDueRemindersNow = useCallback(() => {
     if (!snapshot || publicStoreSlug) {
       setDueAlertReminders([]);
       return;
     }
-    void ensureNotificationServiceWorker();
+    const nowMs = Date.now();
+    const snoozed = getSnoozedMap();
+    const notified = getNotifiedKeys();
 
-    const checkDueReminders = () => {
-      const nowMs = Date.now();
-      const snoozed = getSnoozedMap();
-      const notified = getNotifiedKeys();
+    const dueList = remindersRef.current.filter((r) => {
+      if (!isReminderDueNow(r, nowMs)) return false;
+      const snoozeUntil = snoozed[r.id];
+      if (snoozeUntil && snoozeUntil > nowMs) return false;
+      return true;
+    });
 
-      const dueList = snapshot.reminders.filter((r) => {
-        if (!isReminderDueNow(r, nowMs)) return false;
-        const snoozeUntil = snoozed[r.id];
-        if (snoozeUntil && snoozeUntil > nowMs) return false;
-        return true;
-      });
+    const visibleAlerts = dueList.filter((r) => !dismissedRemindersRef.current[r.id]);
+    setDueAlertReminders(visibleAlerts);
 
-      const visibleAlerts = dueList.filter((r) => !dismissedReminderIds[r.id]);
-      setDueAlertReminders(visibleAlerts);
-
-      let newlyTriggeredOffline = false;
-      for (const r of dueList) {
-        const snoozeBucket = snoozed[r.id] ? String(snoozed[r.id]) : '0';
-        const key = `${r.id}:${r.dueDate}:${r.dueTime || '09:00'}:${snoozeBucket}`;
-        if (!notified.has(key)) {
-          markReminderNotified(key);
-          if (isOnline) {
-            void triggerReminderAlert(apiHeaders, r.id, key).catch(() => {});
-          } else {
-            newlyTriggeredOffline = true;
-            void showReminderNotification(
-              `VyapaarVoice Reminder (${r.category})`,
-              `${r.title} · Due ${r.dueDate}${r.dueTime ? ` at ${r.dueTime}` : ''}`,
-              `vv-rem-${r.id}`,
-              r.id
-            );
-          }
+    let newlyTriggeredOffline = false;
+    for (const r of dueList) {
+      const snoozeBucket = snoozed[r.id] ? String(snoozed[r.id]) : '0';
+      const key = `${r.id}:${r.dueDate}:${r.dueTime || '09:00'}:${snoozeBucket}`;
+      if (!notified.has(key)) {
+        markReminderNotified(key);
+        if (isOnline) {
+          void triggerReminderAlert(apiHeaders, r.id, key).catch(() => {});
+        } else {
+          newlyTriggeredOffline = true;
+          void showReminderNotification(
+            `VyapaarVoice Reminder (${r.category})`,
+            `${r.title} · Due ${r.dueDate}${r.dueTime ? ` at ${r.dueTime}` : ''}`,
+            `vv-rem-${r.id}`,
+            r.id
+          );
         }
       }
-      if (newlyTriggeredOffline) {
-        void playNotificationChime({
-          priority: 'normal',
-          category: 'reminders',
-          prefs: notifPreferencesRef.current,
-        }).then((res) => {
-          if (res.blockedByAutoplay) {
-            setAudioAutoplayBlocked(true);
-          } else if (res.played) {
-            setAudioAutoplayBlocked(false);
-          }
-        });
-      }
+    }
+    if (newlyTriggeredOffline) {
+      void playNotificationChime({
+        priority: 'normal',
+        category: 'reminders',
+        prefs: notifPreferencesRef.current,
+      }).then((res) => {
+        if (res.blockedByAutoplay) {
+          setAudioAutoplayBlocked(true);
+        } else if (res.played) {
+          setAudioAutoplayBlocked(false);
+        }
+      });
+    }
+  }, [snapshot?.business.id, publicStoreSlug, isOnline, apiHeaders]);
+
+  // Re-evaluate immediately when reminders or dismissed state change
+  useEffect(() => {
+    checkDueRemindersNow();
+  }, [checkDueRemindersNow, snapshot?.reminders, dismissedReminderIds]);
+
+  // Stable 15s reminder interval (paused when tab hidden, refreshes on return)
+  useEffect(() => {
+    if (!snapshot || publicStoreSlug) return;
+    void ensureNotificationServiceWorker();
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      checkDueRemindersNow();
+    }, 15000);
+    const onVis = () => {
+      if (!document.hidden) checkDueRemindersNow();
     };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [snapshot?.business.id, publicStoreSlug, checkDueRemindersNow]);
 
-    checkDueReminders();
-    const timer = window.setInterval(checkDueReminders, 15000);
-    return () => window.clearInterval(timer);
-  }, [snapshot, publicStoreSlug, dismissedReminderIds, isOnline, apiHeaders]);
-
-  // Seed seen order IDs when switching business workspace and poll every 15s for live online orders
+  // Seed seen order IDs when switching business workspace and poll every 15s (visibility-aware) for live online orders
   useEffect(() => {
     if (!snapshot || publicStoreSlug || !authUser) {
       knownOrderIdsRef.current = new Set();
@@ -1426,6 +1553,7 @@ export function App() {
     let cancelled = false;
 
     const pollOrders = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const res = await apiFetchJson<{ orders?: StorefrontOrderRecord[] }>('/api/orders', {
           headers: { ...apiHeaders },
@@ -1443,11 +1571,10 @@ export function App() {
           }
         }
 
+        const nextSig = ordersSignature(incoming);
         setSnapshot((prev) => {
           if (!prev) return prev;
-          const prevJson = JSON.stringify(prev.orders || []);
-          const nextJson = JSON.stringify(incoming);
-          if (prevJson === nextJson) return prev;
+          if (ordersSignature(prev.orders || []) === nextSig) return prev;
           return { ...prev, orders: incoming };
         });
 
@@ -1482,9 +1609,16 @@ export function App() {
     const interval = window.setInterval(() => {
       void pollOrders();
     }, 15000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void pollOrders();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       cancelled = true;
       window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [snapshot?.business.id, publicStoreSlug, authUser, isOnline, apiHeaders]);
 
@@ -1571,7 +1705,7 @@ export function App() {
 
   const handleCompleteBusinessSetup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (setupBusy || !accessToken) return;
+    if (setupBusy || setupSubmittingRef.current || !accessToken) return;
     setSetupError(null);
 
     const cleanOwner = setupOwnerName.trim();
@@ -1588,6 +1722,7 @@ export function App() {
       return;
     }
 
+    setupSubmittingRef.current = true;
     setSetupBusy(true);
     try {
       const supabase = getSupabaseBrowserClient();
@@ -1647,6 +1782,7 @@ export function App() {
     } catch (err) {
       setSetupError(err instanceof Error ? err.message : 'Unable to save business profile.');
     } finally {
+      setupSubmittingRef.current = false;
       setSetupBusy(false);
     }
   };
@@ -1662,134 +1798,136 @@ export function App() {
   const handleExitPublicStore = () => {
     setPublicStoreSlug(null);
     setIsStorePreview(false);
-    replaceRouteUrl(authUser ? 'dashboard' : 'landing', true);
+    replaceRouteUrl(authUser ? 'dashboard' : 'landing', true, authUser ? activeModule : undefined);
   };
 
   if (publicStoreSlug) {
     if (isStorePreview && authChecking) {
-      return (
-        <div className="min-h-screen vv-page-canvas flex items-center justify-center text-sm text-[#4A321F]">
-          {t.common.loading}
-        </div>
-      );
+      return <PageScreenSkeleton />;
     }
     return (
-      <PublicStorefrontView
-        slug={publicStoreSlug}
-        previewMode={Boolean(isStorePreview && authUser)}
-        authHeaders={authUser ? apiHeaders : undefined}
-        canSwitchToOwnerPreview={Boolean(authUser && !isStorePreview)}
-        onSwitchToOwnerPreview={() => handleOpenPublicStore(publicStoreSlug, { preview: true })}
-        onExitStorefront={handleExitPublicStore}
-      />
+      <Suspense fallback={<PageScreenSkeleton />}>
+        <PublicStorefrontView
+          slug={publicStoreSlug}
+          previewMode={Boolean(isStorePreview && authUser)}
+          authHeaders={authUser ? apiHeaders : undefined}
+          canSwitchToOwnerPreview={Boolean(authUser && !isStorePreview)}
+          onSwitchToOwnerPreview={() => handleOpenPublicStore(publicStoreSlug, { preview: true })}
+          onExitStorefront={handleExitPublicStore}
+        />
+      </Suspense>
     );
   }
 
   if (authChecking) {
-    return (
-      <div className="min-h-screen vv-page-canvas flex items-center justify-center text-sm text-[#4A321F]">
-        {t.common.loading}
-      </div>
-    );
+    return <PageScreenSkeleton />;
   }
 
   if (!authUser && screenMode === 'landing') {
     return (
-      <LandingPage
-        language={language}
-        onLanguageChange={handleLanguageChange}
-        onGetStarted={() => {
-          setAuthBannerMsg(null);
-          setAuthInfoMsg(null);
-          setAuthInitialView('register');
-          setScreenMode('auth');
-          replaceRouteUrl('signup', true);
-        }}
-        onSignIn={() => {
-          setAuthBannerMsg(null);
-          setAuthInfoMsg(null);
-          setAuthInitialView('login');
-          setScreenMode('auth');
-          replaceRouteUrl('login', true);
-        }}
-        onExploreDemo={handleEnterDemoMode}
-      />
+      <Suspense fallback={<PageScreenSkeleton />}>
+        <LandingPage
+          language={language}
+          onLanguageChange={handleLanguageChange}
+          onGetStarted={() => {
+            setAuthBannerMsg(null);
+            setAuthInfoMsg(null);
+            setAuthInitialView('register');
+            setScreenMode('auth');
+            replaceRouteUrl('signup', true);
+          }}
+          onSignIn={() => {
+            setAuthBannerMsg(null);
+            setAuthInfoMsg(null);
+            setAuthInitialView('login');
+            setScreenMode('auth');
+            replaceRouteUrl('login', true);
+          }}
+          onExploreDemo={handleEnterDemoMode}
+        />
+      </Suspense>
     );
   }
 
   if (!authUser) {
     return (
-      <AuthScreen
-        language={language}
-        onLanguageChange={handleLanguageChange}
-        diagnostics={diagnostics}
-        initialView={authInitialView}
-        externalBannerMsg={authBannerMsg}
-        externalInfoMsg={authInfoMsg}
-        onClearExternalBanner={() => setAuthBannerMsg(null)}
-        onClearExternalInfo={() => setAuthInfoMsg(null)}
-        onViewChange={(nextView) => {
-          setAuthInitialView(nextView);
-          if (nextView === 'register') replaceRouteUrl('signup', true);
-          else if (nextView === 'forgot') replaceRouteUrl('forgot-password', true);
-          else if (nextView === 'recovery') replaceRouteUrl('reset-password', true);
-          else replaceRouteUrl('login', true);
-        }}
-        onBackToLanding={() => {
-          passwordRecoveryModeRef.current = false;
-          setAuthBannerMsg(null);
-          setAuthInfoMsg(null);
-          setScreenMode('landing');
-          replaceRouteUrl('landing', true);
-        }}
-        onRecoveryComplete={async () => {
-          passwordRecoveryModeRef.current = false;
-          const supabase = getSupabaseBrowserClient();
-          const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
-          if (data.session?.user) {
-            const profile = buildAuthUserFromSessionUser(data.session.user, language);
-            setAccessToken(data.session.access_token);
-            setAuthUser(profile);
-            setActiveModule('overview');
-            setScreenMode('workspace');
-            replaceRouteUrl('dashboard');
-          } else {
+      <Suspense fallback={<PageScreenSkeleton />}>
+        <AuthScreen
+          language={language}
+          onLanguageChange={handleLanguageChange}
+          diagnostics={diagnostics}
+          initialView={authInitialView}
+          externalBannerMsg={authBannerMsg}
+          externalInfoMsg={authInfoMsg}
+          onClearExternalBanner={() => setAuthBannerMsg(null)}
+          onClearExternalInfo={() => setAuthInfoMsg(null)}
+          onViewChange={(nextView) => {
+            setAuthInitialView(nextView);
+            if (nextView === 'register') replaceRouteUrl('signup', true);
+            else if (nextView === 'forgot') replaceRouteUrl('forgot-password', true);
+            else if (nextView === 'recovery') replaceRouteUrl('reset-password', true);
+            else replaceRouteUrl('login', true);
+          }}
+          onBackToLanding={() => {
+            passwordRecoveryModeRef.current = false;
             setAuthBannerMsg(null);
-            setAuthInfoMsg('Your password has been updated. Sign in with your new password.');
-            setAuthInitialView('login');
-            setScreenMode('auth');
-            replaceRouteUrl('login');
-          }
-        }}
-        onAuthenticated={async (profile, tokenOverride) => {
-          if (profile.mode === 'demo') {
-            handleEnterDemoMode();
-            return;
-          }
-          passwordRecoveryModeRef.current = false;
-          setAuthBannerMsg(null);
-          setAuthInfoMsg(null);
-          let resolvedToken = tokenOverride || null;
-          if (!resolvedToken) {
+            setAuthInfoMsg(null);
+            setScreenMode('landing');
+            replaceRouteUrl('landing', true);
+          }}
+          onRecoveryComplete={async () => {
+            passwordRecoveryModeRef.current = false;
             const supabase = getSupabaseBrowserClient();
             const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
-            resolvedToken = data.session?.access_token || null;
-          }
-          const intended = consumeIntendedDestination();
-          if (intended) {
-            const targetModule = sanitizeModuleId(intended.module);
-            if (targetModule) setActiveModule(targetModule);
-            if (intended.reminderId) {
-              setHighlightReminderId(intended.reminderId);
+            if (data.session?.user) {
+              const profile = buildAuthUserFromSessionUser(data.session.user, language);
+              setAccessToken(data.session.access_token);
+              setAuthUser(profile);
+              setActiveModule('overview');
+              setScreenMode('workspace');
+              replaceRouteUrl('dashboard');
+            } else {
+              setAuthBannerMsg(null);
+              setAuthInfoMsg('Your password has been updated. Sign in with your new password.');
+              setAuthInitialView('login');
+              setScreenMode('auth');
+              replaceRouteUrl('login');
             }
-          }
-          setAccessToken(resolvedToken);
-          setAuthUser(profile);
-          setLanguage(profile.preferredLanguage);
-          setScreenMode('workspace');
-          replaceRouteUrl('dashboard', true);
-        }}
-      />
+          }}
+          onAuthenticated={async (profile, tokenOverride) => {
+            if (profile.mode === 'demo') {
+              handleEnterDemoMode();
+              return;
+            }
+            passwordRecoveryModeRef.current = false;
+            setAuthBannerMsg(null);
+            setAuthInfoMsg(null);
+            let resolvedToken = tokenOverride || null;
+            if (!resolvedToken) {
+              const supabase = getSupabaseBrowserClient();
+              const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
+              resolvedToken = data.session?.access_token || null;
+            }
+            const intended = consumeIntendedDestination();
+            let resolvedMod: AppModuleId = activeModuleRef.current;
+            if (intended) {
+              const targetModule = sanitizeModuleId(intended.module);
+              if (targetModule) {
+                resolvedMod = targetModule;
+                setActiveModule(targetModule);
+              }
+              if (intended.reminderId) {
+                setHighlightReminderId(intended.reminderId);
+              }
+            }
+            setAccessToken(resolvedToken);
+            setAuthUser(profile);
+            setLanguage(profile.preferredLanguage);
+            setScreenMode('workspace');
+            replaceRouteUrl('dashboard', true, resolvedMod);
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -1803,7 +1941,7 @@ export function App() {
           language={language}
           t={t}
           apiHeaders={apiHeaders}
-          onNavigate={setActiveModule}
+          onNavigate={navigateToModule}
         />
       );
     }
@@ -1816,7 +1954,7 @@ export function App() {
           t={t}
           apiHeaders={apiHeaders}
           onSnapshotUpdate={handleSnapshotUpdate}
-          onNavigate={setActiveModule}
+          onNavigate={navigateToModule}
         />
       );
     }
@@ -1852,7 +1990,7 @@ export function App() {
           mode={activeModule}
           snapshot={snapshot}
           t={t}
-          onNavigate={setActiveModule}
+          onNavigate={navigateToModule}
         />
       );
     }
@@ -1874,7 +2012,7 @@ export function App() {
           diagnostics={diagnostics}
           apiHeaders={apiHeaders}
           onSnapshotUpdate={handleSnapshotUpdate}
-          onNavigate={setActiveModule}
+          onNavigate={navigateToModule}
         />
       );
     }
@@ -1919,7 +2057,7 @@ export function App() {
           onDelete={handleDeleteNotification}
           onOpenNotification={handleOpenNotification}
           onSendTestNotification={handleSendTestNotification}
-          onOpenSettings={() => setActiveModule('settings')}
+          onOpenSettings={() => navigateToModule('settings')}
         />
       );
     }
@@ -1940,7 +2078,7 @@ export function App() {
         notificationPreferences={notifPreferences}
         onUpdateNotificationPreferences={handleUpdateNotificationPreferences}
         onSendTestNotification={handleSendTestNotification}
-        onOpenNotificationHistory={() => setActiveModule('notifications')}
+        onOpenNotificationHistory={() => navigateToModule('notifications')}
       />
     );
   };
@@ -1950,7 +2088,7 @@ export function App() {
   return (
     <LayoutShell
       activeModule={activeModule}
-      onSelectModule={setActiveModule}
+      onSelectModule={navigateToModule}
       language={language}
       onLanguageChange={handleLanguageChange}
       t={t}
@@ -1977,21 +2115,23 @@ export function App() {
       onOpenNotification={(notif) => void handleOpenNotification(notif)}
       onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
       onMarkAllNotificationsRead={() => void handleMarkAllNotificationsRead()}
-      onViewAllNotifications={() => setActiveModule('notifications')}
+      onViewAllNotifications={() => navigateToModule('notifications')}
     >
       {snapshot &&
         !needsBusinessSetup &&
         !schemaNotReady &&
         notifPreferences?.onboardingStatus === 'pending' &&
         !onboardingDismissedSession && (
-          <NotificationOnboardingModal
-            businessName={snapshot.business.name}
-            apiHeaders={apiHeaders}
-            preferences={notifPreferences}
-            diagnosticsPushConfigured={diagnostics?.pushStatus === 'configured'}
-            onSavePreferences={handleUpdateNotificationPreferences}
-            onClose={() => setOnboardingDismissedSession(true)}
-          />
+          <Suspense fallback={null}>
+            <NotificationOnboardingModal
+              businessName={snapshot.business.name}
+              apiHeaders={apiHeaders}
+              preferences={notifPreferences}
+              diagnosticsPushConfigured={diagnostics?.pushStatus === 'configured'}
+              onSavePreferences={handleUpdateNotificationPreferences}
+              onClose={() => setOnboardingDismissedSession(true)}
+            />
+          </Suspense>
         )}
 
       {liveToastNotifications.length > 0 && (
@@ -2087,7 +2227,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveModule('orders');
+                      navigateToModule('orders');
                       setNewOrderAlerts((prev) => prev.filter((x) => x.id !== ord.id));
                     }}
                     className="px-3 py-1.5 min-h-[34px] text-[11px] font-semibold text-white vv-amber-glow rounded-lg whitespace-nowrap"
@@ -2130,7 +2270,7 @@ export function App() {
               )}
               <button
                 type="button"
-                onClick={() => setActiveModule('reminders')}
+                onClick={() => navigateToModule('reminders')}
                 className="text-xs font-semibold text-[#C2410C] underline"
               >
                 Open Reminders
@@ -2381,17 +2521,17 @@ export function App() {
               <div className="w-4 h-4 rounded-full border-2 border-orange-600 border-t-transparent animate-spin shrink-0" />
               <span className="text-sm font-medium text-[#4A321F]">Loading your VyapaarVoice workspace...</span>
             </div>
-            <div className="h-36 vv-surface-3d rounded-3xl animate-pulse" />
+            <div className="h-36 rounded-3xl vv-skeleton" />
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
               {[1, 2, 3, 4].map((n) => (
-                <div key={n} className="h-28 vv-surface-3d rounded-2xl animate-pulse" />
+                <div key={n} className="h-28 rounded-2xl vv-skeleton" />
               ))}
             </div>
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <div className="lg:col-span-7 h-64 vv-surface-3d rounded-2xl animate-pulse" />
+              <div className="lg:col-span-7 h-64 rounded-2xl vv-skeleton" />
               <div className="lg:col-span-5 space-y-4">
-                <div className="h-32 vv-surface-3d rounded-2xl animate-pulse" />
-                <div className="h-28 vv-surface-3d rounded-2xl animate-pulse" />
+                <div className="h-32 rounded-2xl vv-skeleton" />
+                <div className="h-28 rounded-2xl vv-skeleton" />
               </div>
             </div>
           </div>
@@ -2430,7 +2570,13 @@ export function App() {
           </div>
         )
       ) : (
-        <ErrorBoundary resetKey={activeModule}>{renderActiveModule()}</ErrorBoundary>
+        <ErrorBoundary resetKey={activeModule}>
+          <Suspense fallback={<WorkspaceViewSkeleton />}>
+            <div key={activeModule} className="vv-animate-view">
+              {renderActiveModule()}
+            </div>
+          </Suspense>
+        </ErrorBoundary>
       )}
     </LayoutShell>
   );

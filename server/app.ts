@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import type { User } from '@supabase/supabase-js';
 import type {
   AppNotificationRecord,
@@ -69,6 +70,7 @@ import {
   demoListConversations,
   demoListNotifications,
   demoListOrders,
+  demoListProducts,
   demoMarkAllNotificationsRead,
   demoMarkNotificationRead,
   demoRecordCredit,
@@ -280,7 +282,9 @@ export function createApp(options: CreateAppOptions = {}) {
   };
   const resolveAuthFn = options.resolveAuth ?? resolveAuthenticatedUser;
   const registerUserFn = options.registerUser ?? registerSupabaseUserWithoutEmail;
-  const getDiagnosticsFn = options.getDiagnostics ?? (() => getSystemDiagnostics());
+  const getDiagnosticsFn =
+    options.getDiagnostics ?? ((bypassCache?: boolean) => getSystemDiagnostics(bypassCache ? { bypassCache: true } : undefined));
+  const hasCustomFetchSnapshotOnly = Boolean(options.db?.fetchWorkspaceSnapshot && !options.db?.dbListProductsForBusiness);
   const isDbConfiguredFn = options.isDbConfigured ?? (() => isActiveDatabaseConfigured());
   const probePublicUrlFn = options.probePublicUrl ?? verifyPublicStorefrontReachability;
   const rootDir = options.rootDir ?? DEFAULT_ROOT_DIR;
@@ -290,6 +294,36 @@ export function createApp(options: CreateAppOptions = {}) {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
+
+  // Lightweight built-in gzip compression for API JSON payloads >= 1 KB
+  app.use('/api', (req, res, next) => {
+    const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
+    if (req.method === 'HEAD' || !acceptEncoding.includes('gzip')) {
+      next();
+      return;
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.headersSent) {
+        return origJson(body);
+      }
+      try {
+        const serialized = JSON.stringify(body);
+        if (typeof serialized !== 'string' || Buffer.byteLength(serialized, 'utf8') < 1024) {
+          return origJson(body);
+        }
+        const compressed = zlib.gzipSync(Buffer.from(serialized, 'utf8'), { level: 6 });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(compressed.length));
+        return res.send(compressed);
+      } catch {
+        return origJson(body);
+      }
+    }) as Response['json'];
+    next();
+  });
 
   const ADMIN_SESSION_SIGNING_KEY = crypto.randomBytes(32);
 
@@ -565,10 +599,21 @@ export function createApp(options: CreateAppOptions = {}) {
     return db.fetchWorkspaceSnapshot(ctx.user, ctx.businessId);
   }
 
+  async function getProductsForContext(ctx: WorkspaceContext): Promise<ProductRecord[]> {
+    if (ctx.mode === 'demo') return demoListProducts();
+    if (hasCustomFetchSnapshotOnly) {
+      const snap = await db.fetchWorkspaceSnapshot(ctx.user, ctx.businessId);
+      return snap.products || [];
+    }
+    const ensured = await db.ensureUserBusiness(ctx.user, ctx.businessId);
+    return db.dbListProductsForBusiness(ensured.business.id);
+  }
+
   // Health, readiness & system diagnostics (exposes booleans only, never secrets)
-  app.get('/api/health', async (_req, res) => {
+  app.get('/api/health', async (req, res) => {
     try {
-      const diagnostics = await getDiagnosticsFn();
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const diagnostics = await (getDiagnosticsFn as (bypass?: boolean) => Promise<SystemDiagnostics>)(refresh);
       const hasBackendConfigError = /Invalid DB_BACKEND/i.test(diagnostics.schemaError || '');
       const isHealthy =
         diagnostics.activeDatabaseBackend === 'mongodb'
@@ -586,9 +631,10 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.get('/api/ready', async (_req, res) => {
+  app.get('/api/ready', async (req, res) => {
     try {
-      const diagnostics = await getDiagnosticsFn();
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const diagnostics = await (getDiagnosticsFn as (bypass?: boolean) => Promise<SystemDiagnostics>)(refresh);
       const backend = diagnostics.activeDatabaseBackend || 'postgres';
       const hasBackendConfigError = /Invalid DB_BACKEND/i.test(diagnostics.schemaError || '');
       const configured = isDbConfiguredFn();
@@ -635,9 +681,10 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.get('/api/diagnostics', async (_req, res) => {
+  app.get('/api/diagnostics', async (req, res) => {
     try {
-      res.json(await getDiagnosticsFn());
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      res.json(await (getDiagnosticsFn as (bypass?: boolean) => Promise<SystemDiagnostics>)(refresh));
     } catch (err) {
       sendRouteError(res, err, 503, 'Diagnostics check failed.');
     }
@@ -645,7 +692,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   // Public runtime configuration for Docker/container builds where client config is loaded at runtime
   app.get('/api/public-config', async (req, res) => {
-    const diagnostics = await getDiagnosticsFn();
+    const diagnostics = await (getDiagnosticsFn as (bypass?: boolean) => Promise<SystemDiagnostics>)(false);
     const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
     const supabaseAnonKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
     const pushDiag = getPushDiagnostics();
@@ -1275,7 +1322,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       const idempotencyKey = extractIdempotencyKey(req, body as { idempotencyKey?: unknown });
       const payload: CreateSaleInput = idempotencyKey ? { ...body, idempotencyKey } : body;
-      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
+      const previousProducts = await getProductsForContext(ctx).catch(() => []);
       const snapshot =
         ctx.mode === 'demo'
           ? demoCreateSale(payload).snapshot
@@ -1283,7 +1330,7 @@ export function createApp(options: CreateAppOptions = {}) {
       await notifHub
         .notifySaleCreated({
           mode: ctx.mode,
-          previousProducts: prevSnap?.products || [],
+          previousProducts,
           snapshot,
           fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
         })
@@ -1305,7 +1352,7 @@ export function createApp(options: CreateAppOptions = {}) {
     try {
       const ctx = await resolveContext(req, res);
       if (!ctx) return;
-      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
+      const previousProducts = await getProductsForContext(ctx).catch(() => []);
       const snapshot =
         ctx.mode === 'demo'
           ? demoCancelSale(req.params.id)
@@ -1319,7 +1366,7 @@ export function createApp(options: CreateAppOptions = {}) {
           mode: ctx.mode,
           snapshot,
           saleId: req.params.id,
-          previousProducts: prevSnap?.products || [],
+          previousProducts,
           fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
         })
         .catch(() => {});
@@ -1354,7 +1401,7 @@ export function createApp(options: CreateAppOptions = {}) {
         reason: reason || '',
         ...(idempotencyKey ? { idempotencyKey } : {}),
       };
-      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
+      const previousProducts = await getProductsForContext(ctx).catch(() => []);
       const snapshot =
         ctx.mode === 'demo'
           ? demoRecordSalesReturn(payload).snapshot
@@ -1363,7 +1410,7 @@ export function createApp(options: CreateAppOptions = {}) {
         .notifySalesReturn({
           mode: ctx.mode,
           snapshot,
-          previousProducts: prevSnap?.products || [],
+          previousProducts,
           fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
         })
         .catch(() => {});
@@ -1684,7 +1731,7 @@ export function createApp(options: CreateAppOptions = {}) {
         isActive: typeof isActive === 'boolean' ? isActive : undefined,
         mode,
       };
-      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
+      const previousProducts = await getProductsForContext(ctx).catch(() => []);
       const snapshot =
         ctx.mode === 'demo'
           ? demoUpsertProduct(payload).snapshot
@@ -1692,7 +1739,7 @@ export function createApp(options: CreateAppOptions = {}) {
       await notifHub
         .evaluateProductStockNotifications({
           mode: ctx.mode,
-          previousProducts: prevSnap?.products || [],
+          previousProducts,
           snapshot,
           fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
         })
@@ -1807,7 +1854,7 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
       const mode = duplicateMode === 'replace_stock' || duplicateMode === 'skip' ? duplicateMode : 'add_stock';
-      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
+      const previousProducts = await getProductsForContext(ctx).catch(() => []);
       const outcome =
         ctx.mode === 'demo'
           ? demoBulkImportProducts(rows, mode, note || 'Bulk inventory import')
@@ -1816,7 +1863,7 @@ export function createApp(options: CreateAppOptions = {}) {
         await notifHub
           .evaluateProductStockNotifications({
             mode: ctx.mode,
-            previousProducts: prevSnap?.products || [],
+            previousProducts,
             snapshot: outcome.snapshot,
             fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
           })
@@ -1883,7 +1930,7 @@ export function createApp(options: CreateAppOptions = {}) {
       const ctx = await resolveContext(req, res);
       if (!ctx) return;
       const delta = Number((req.body as { delta: number }).delta || 0);
-      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
+      const previousProducts = await getProductsForContext(ctx).catch(() => []);
       const snapshot =
         ctx.mode === 'demo'
           ? demoAdjustStock(req.params.id, delta)?.snapshot
@@ -1895,7 +1942,7 @@ export function createApp(options: CreateAppOptions = {}) {
       await notifHub
         .evaluateProductStockNotifications({
           mode: ctx.mode,
-          previousProducts: prevSnap?.products || [],
+          previousProducts,
           snapshot,
           fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
           productIdsFilter: new Set([req.params.id]),
@@ -2173,7 +2220,10 @@ export function createApp(options: CreateAppOptions = {}) {
         res.status(400).json({ error: 'Valid order status is required.' });
         return;
       }
-      const prevSnap = await getSnapshotForContext(ctx).catch(() => null);
+      const previousProducts =
+        status === 'rejected' || status === 'cancelled'
+          ? await getProductsForContext(ctx).catch(() => [])
+          : [];
       const snapshot =
         ctx.mode === 'demo'
           ? demoUpdateOrderStatus(req.params.id, status, note)
@@ -2196,7 +2246,7 @@ export function createApp(options: CreateAppOptions = {}) {
         await notifHub
           .evaluateProductStockNotifications({
             mode: ctx.mode,
-            previousProducts: prevSnap?.products || [],
+            previousProducts,
             snapshot,
             fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
           })

@@ -109,6 +109,18 @@ export default defineConfig(({ command }) => {
         },
       }),
     ],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks: {
+            "vendor-react": ["react", "react-dom"],
+            "vendor-supabase": ["@supabase/supabase-js"],
+            "vendor-qr": ["qrcode"],
+            "vendor-xlsx": ["xlsx"],
+          },
+        },
+      },
+    },
     server: {
       host: "0.0.0.0",
       port: 3000,

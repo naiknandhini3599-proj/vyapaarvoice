@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -38,30 +38,69 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [briefing, setBriefing] = useState<string | null>(null);
   const [briefingBusy, setBriefingBusy] = useState(false);
   const [briefingError, setBriefingError] = useState<string | null>(null);
+  const briefingLockRef = useRef(false);
 
-  const activeSales = snapshot.sales.filter((s) => s.status !== 'cancelled');
-  const activeExpenses = snapshot.expenses.filter((e) => e.status === 'active');
-  const pendingReminders = snapshot.reminders.filter((r) => !r.isCompleted);
+  const activeSales = useMemo(
+    () => snapshot.sales.filter((s) => s.status !== 'cancelled'),
+    [snapshot.sales]
+  );
+  const activeExpenses = useMemo(
+    () => snapshot.expenses.filter((e) => e.status === 'active'),
+    [snapshot.expenses]
+  );
+  const pendingReminders = useMemo(
+    () => snapshot.reminders.filter((r) => !r.isCompleted),
+    [snapshot.reminders]
+  );
   const allOrders = snapshot.orders || [];
-  const pendingOrders = allOrders.filter((o) => o.status === 'pending');
-  const activeStoreProducts = snapshot.products.filter(
-    (p) => p.isActive !== false && p.showInStorefront !== false && p.availableStock > 0
+  const pendingOrders = useMemo(
+    () => allOrders.filter((o) => o.status === 'pending'),
+    [allOrders]
+  );
+  const activeStoreProducts = useMemo(
+    () =>
+      snapshot.products.filter(
+        (p) => p.isActive !== false && p.showInStorefront !== false && p.availableStock > 0
+      ),
+    [snapshot.products]
+  );
+  const dueCustomersCount = useMemo(
+    () => snapshot.customers.filter((c) => c.outstandingBalance > 0).length,
+    [snapshot.customers]
   );
 
   // Build 7-day daily chart from real records
-  const dailyData = Array.from({ length: 7 }, (_, idx) => {
-    const d = new Date();
-    d.setDate(d.getDate() - (6 - idx));
-    const dateStr = d.toISOString().slice(0, 10);
-    const label = idx === 6 ? 'Today' : d.toLocaleDateString('en-IN', { weekday: 'short' });
-    const s = activeSales.filter((x) => x.saleDate === dateStr).reduce((acc, x) => acc + x.netAmount, 0);
-    const e = activeExpenses.filter((x) => x.expenseDate === dateStr).reduce((acc, x) => acc + x.amount, 0);
-    return { dateStr, label, sales: s, expenses: e };
-  });
+  const dailyData = useMemo(() => {
+    const salesByDate = new Map<string, number>();
+    for (const x of activeSales) {
+      salesByDate.set(x.saleDate, (salesByDate.get(x.saleDate) || 0) + x.netAmount);
+    }
+    const expByDate = new Map<string, number>();
+    for (const x of activeExpenses) {
+      expByDate.set(x.expenseDate, (expByDate.get(x.expenseDate) || 0) + x.amount);
+    }
+    return Array.from({ length: 7 }, (_, idx) => {
+      const d = new Date();
+      d.setDate(d.getDate() - (6 - idx));
+      const dateStr = d.toISOString().slice(0, 10);
+      const label = idx === 6 ? 'Today' : d.toLocaleDateString('en-IN', { weekday: 'short' });
+      return {
+        dateStr,
+        label,
+        sales: salesByDate.get(dateStr) || 0,
+        expenses: expByDate.get(dateStr) || 0,
+      };
+    });
+  }, [activeSales, activeExpenses]);
 
-  const maxDayVal = Math.max(1, ...dailyData.map((d) => Math.max(d.sales, d.expenses)));
+  const maxDayVal = useMemo(
+    () => Math.max(1, ...dailyData.map((d) => Math.max(d.sales, d.expenses))),
+    [dailyData]
+  );
 
   const handleLoadBriefing = async () => {
+    if (briefingBusy || briefingLockRef.current) return;
+    briefingLockRef.current = true;
     setBriefingBusy(true);
     setBriefingError(null);
     try {
@@ -74,6 +113,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     } catch (err) {
       setBriefingError(err instanceof Error ? err.message : 'Unable to fetch AI briefing.');
     } finally {
+      briefingLockRef.current = false;
       setBriefingBusy(false);
     }
   };
@@ -246,7 +286,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             ₹{snapshot.pendingUdhaarTotal.toLocaleString('en-IN')}
           </div>
           <div className="text-xs text-stone-500">
-            {snapshot.customers.filter((c) => c.outstandingBalance > 0).length} {t.kpis.customersDue}
+            {dueCustomersCount} {t.kpis.customersDue}
           </div>
         </button>
       </div>
@@ -293,20 +333,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="space-y-3">
               <div className="grid grid-cols-7 gap-2 items-end h-44 pt-4">
                 {dailyData.map((day) => {
-                  const salePct = Math.round((day.sales / maxDayVal) * 100);
-                  const expPct = Math.round((day.expenses / maxDayVal) * 100);
+                  const saleRatio = Math.max(day.sales > 0 ? 0.06 : 0.02, day.sales / maxDayVal);
+                  const expRatio = Math.max(day.expenses > 0 ? 0.06 : 0.02, day.expenses / maxDayVal);
                   return (
                     <div key={day.dateStr} className="flex flex-col items-center h-full justify-end gap-1.5">
                       <div className="w-full flex items-end justify-center gap-1 h-32">
                         <div
                           title={`Sales: ₹${day.sales.toLocaleString('en-IN')}`}
-                          className="w-3 sm:w-4 bg-gradient-to-t from-orange-600 to-amber-400 rounded-t-md transition-[height,opacity] duration-200"
-                          style={{ height: `${Math.max(day.sales > 0 ? 6 : 2, salePct)}%` }}
+                          className="w-3 sm:w-4 h-full bg-gradient-to-t from-orange-600 to-amber-400 rounded-t-md origin-bottom transition-transform duration-200 will-change-transform"
+                          style={{ transform: `scaleY(${saleRatio})` }}
                         />
                         <div
                           title={`Expenses: ₹${day.expenses.toLocaleString('en-IN')}`}
-                          className="w-3 sm:w-4 bg-[#8B5E3C] rounded-t-md transition-[height,opacity] duration-200"
-                          style={{ height: `${Math.max(day.expenses > 0 ? 6 : 2, expPct)}%` }}
+                          className="w-3 sm:w-4 h-full bg-[#8B5E3C] rounded-t-md origin-bottom transition-transform duration-200 will-change-transform"
+                          style={{ transform: `scaleY(${expRatio})` }}
                         />
                       </div>
                       <span className="text-[11px] font-medium text-[#5C4328]">{day.label}</span>

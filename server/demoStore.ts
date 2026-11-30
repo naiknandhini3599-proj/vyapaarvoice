@@ -1074,6 +1074,10 @@ export function getDemoOwnerStorefrontPreview(slug: string): StorefrontPayloadWi
   };
 }
 
+export function demoListProducts(): ProductRecord[] {
+  return demoState.products.map((p) => ({ ...p }));
+}
+
 export function demoFindProduct(queryName?: string): ProductRecord | undefined {
   if (!queryName) return undefined;
   const q = queryName.trim().toLowerCase();

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -86,8 +86,16 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [noteByOrderId, setNoteByOrderId] = useState<Record<string, string>>({});
   const [expandedHistory, setExpandedHistory] = useState<Record<string, boolean>>({});
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+  const updatingIdsRef = useRef(new Set<string>());
+  const refreshLockRef = useRef(false);
 
   const orders = snapshot.orders || [];
+
+  const productMaps = useMemo(() => {
+    const byId = new Map(snapshot.products.map((p) => [p.id, p]));
+    const byName = new Map(snapshot.products.map((p) => [p.name.toLowerCase(), p]));
+    return { byId, byName };
+  }, [snapshot.products]);
 
   const counts = useMemo(() => {
     return {
@@ -118,6 +126,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   }, [orders, filter, searchTerm]);
 
   const handleRefreshOrders = async () => {
+    if (refreshing || refreshLockRef.current) return;
+    refreshLockRef.current = true;
     setRefreshing(true);
     setError(null);
     try {
@@ -130,11 +140,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to refresh orders.');
     } finally {
+      refreshLockRef.current = false;
       setRefreshing(false);
     }
   };
 
   const handleUpdateStatus = async (order: StorefrontOrderRecord, nextStatus: StorefrontOrderStatus) => {
+    if (updatingIdsRef.current.has(order.id)) return;
+    updatingIdsRef.current.add(order.id);
     setBusyId(order.id);
     setError(null);
     setStatusMsg(null);
@@ -171,7 +184,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update order status.');
     } finally {
-      setBusyId(null);
+      updatingIdsRef.current.delete(order.id);
+      setBusyId((prev) => (prev === order.id ? null : prev));
     }
   };
 
@@ -391,11 +405,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       <tbody className="divide-y divide-amber-100">
                         {order.items.map((it) => {
                           const matchedProd = !isSafeImgUrl(it.imageUrl)
-                            ? snapshot.products.find(
-                                (p) =>
-                                  (it.productId && p.id === it.productId) ||
-                                  p.name.toLowerCase() === it.productName.toLowerCase()
-                              )
+                            ? (it.productId ? productMaps.byId.get(it.productId) : undefined) ||
+                              productMaps.byName.get(it.productName.toLowerCase())
                             : undefined;
                           const itemImgUrl = isSafeImgUrl(it.imageUrl)
                             ? it.imageUrl

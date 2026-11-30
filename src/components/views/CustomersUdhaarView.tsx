@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, CreditCard, Download, Loader2, MessageCircle, Pencil, Plus, Printer, Search, UserCheck, Users, X } from 'lucide-react';
 import type { BusinessWorkspaceSnapshot, CustomerRecord, LanguageCode } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
@@ -30,6 +30,16 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [copiedReminderId, setCopiedReminderId] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Add/Edit Customer form
   const [editingCustId, setEditingCustId] = useState<string | null>(null);
@@ -46,18 +56,21 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
   const [txMode, setTxMode] = useState<'Cash' | 'UPI' | 'Bank'>('Cash');
   const [txNote, setTxNote] = useState('');
 
-  const filteredCustomers = snapshot.customers.filter((c) => {
+  const filteredCustomers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      c.name.toLowerCase().includes(q) ||
-      c.phone.toLowerCase().includes(q) ||
-      c.address.toLowerCase().includes(q)
+    if (!q) return snapshot.customers;
+    return snapshot.customers.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.phone.toLowerCase().includes(q) ||
+        c.address.toLowerCase().includes(q)
     );
-  });
+  }, [snapshot.customers, searchQuery]);
 
-  const selectedCustomer: CustomerRecord | undefined =
-    snapshot.customers.find((c) => c.id === selectedCustomerId) || filteredCustomers[0];
+  const selectedCustomer: CustomerRecord | undefined = useMemo(
+    () => snapshot.customers.find((c) => c.id === selectedCustomerId) || filteredCustomers[0],
+    [snapshot.customers, selectedCustomerId, filteredCustomers]
+  );
 
   const handleStartEditCustomer = (cust: CustomerRecord) => {
     setEditingCustId(cust.id);
@@ -78,9 +91,11 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
 
   const handleAddCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy || submitLockRef.current) return;
     setError(null);
     setStatusMsg(null);
     if (!custName.trim()) return;
+    submitLockRef.current = true;
     setBusy(true);
     try {
       const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
@@ -113,12 +128,14 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save customer.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleRecordUdhaarOrPayment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy || submitLockRef.current) return;
     setError(null);
     setStatusMsg(null);
     const chosenCust = snapshot.customers.find((c) => c.id === txCustomerId);
@@ -128,6 +145,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
       return;
     }
 
+    submitLockRef.current = true;
     setBusy(true);
     try {
       const endpoint = txAction === 'credit' ? '/api/credit' : '/api/payments';
@@ -178,6 +196,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save entry.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
@@ -210,33 +229,37 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
     const msg = buildReminderText(cust);
     await navigator.clipboard.writeText(msg).catch(() => {});
     setCopiedReminderId(cust.id);
-    setTimeout(() => setCopiedReminderId(null), 2000);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopiedReminderId(null), 2000);
   };
 
-  const selectedCustomerHistory = selectedCustomer
-    ? [
-        ...snapshot.creditTransactions
-          .filter((ct) => ct.customerId === selectedCustomer.id)
-          .map((ct) => ({
-            id: ct.id,
-            date: ct.transactionDate,
-            kind: ct.entryType === 'credit_given' ? 'Credit Given' : 'Credit Adjustment',
-            note: ct.note,
-            amount: ct.amount,
-            isCredit: ct.entryType === 'credit_given',
-          })),
-        ...snapshot.payments
-          .filter((p) => p.customerId === selectedCustomer.id && p.paymentDirection === 'incoming')
-          .map((p) => ({
-            id: p.id,
-            date: p.paymentDate,
-            kind: `Payment (${p.paymentMode})`,
-            note: p.note,
-            amount: p.amount,
-            isCredit: false,
-          })),
-      ].sort((a, b) => b.date.localeCompare(a.date))
-    : [];
+  const selectedCustomerHistory = useMemo(() => {
+    if (!selectedCustomer) return [];
+    return [
+      ...snapshot.creditTransactions
+        .filter((ct) => ct.customerId === selectedCustomer.id)
+        .map((ct) => ({
+          id: ct.id,
+          date: ct.transactionDate,
+          kind: ct.entryType === 'credit_given' ? 'Credit Given' : 'Credit Adjustment',
+          note: ct.note,
+          amount: ct.amount,
+          isCredit: ct.entryType === 'credit_given',
+        })),
+      ...snapshot.payments
+        .filter((p) => p.customerId === selectedCustomer.id && p.paymentDirection === 'incoming')
+        .map((p) => ({
+          id: p.id,
+          date: p.paymentDate,
+          kind: `Payment (${p.paymentMode})`,
+          note: p.note,
+          amount: p.amount,
+          isCredit: false,
+        })),
+    ].sort((a, b) => b.date.localeCompare(a.date));
+  }, [selectedCustomer, snapshot.creditTransactions, snapshot.payments]);
 
   return (
     <div className="space-y-6">

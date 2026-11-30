@@ -286,6 +286,11 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   const [showSyncDrawer, setShowSyncDrawer] = useState(false);
   const [showNotifPopover, setShowNotifPopover] = useState(false);
   const notifContainerRef = React.useRef<HTMLDivElement | null>(null);
+  const activeNavRef = React.useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    activeNavRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [activeModule]);
 
   useEffect(() => {
     if (!showNotifPopover) return;
@@ -355,12 +360,13 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                   return (
                     <button
                       key={item.id}
+                      ref={active && !closeDrawer ? activeNavRef : undefined}
                       type="button"
                       onClick={() => {
                         onSelectModule(item.id);
                         closeDrawer?.();
                       }}
-                      className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 min-h-[44px] lg:min-h-0 lg:py-2 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap ${
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 min-h-[44px] lg:min-h-[38px] lg:py-2 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap ${
                         active
                           ? 'vv-amber-glow text-white shadow-sm'
                           : 'text-[#432818] hover:bg-[#FDE9B8] hover:text-[#291D14]'
@@ -465,7 +471,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                 type="button"
                 aria-label="Close navigation menu"
                 onClick={() => setMobileOpen(false)}
-                className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center text-[#5C4328] hover:text-[#291D14] rounded-lg"
+                className="p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[#5C4328] hover:text-[#291D14] rounded-lg"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -679,7 +685,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                                   e.stopPropagation();
                                   onMarkNotificationRead(item.id);
                                 }}
-                                className="px-1.5 py-1 text-[10px] font-semibold text-[#9A3412] hover:bg-amber-100 rounded-md shrink-0"
+                                className="px-2.5 py-1.5 min-h-[32px] text-[11px] font-semibold text-[#9A3412] hover:bg-amber-100 rounded-md shrink-0"
                               >
                                 Read
                               </button>
@@ -797,7 +803,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
                   type="button"
                   aria-label="Close sync queue"
                   onClick={() => setShowSyncDrawer(false)}
-                  className="p-1.5 text-[#5C4328] hover:text-[#291D14] rounded-lg"
+                  className="p-2 min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-[#5C4328] hover:text-[#291D14] rounded-lg"
                 >
                   <X className="w-4 h-4" />
                 </button>

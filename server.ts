@@ -2,6 +2,7 @@ import express, { type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { createApp, isViteHmrDisabled } from './server/app.ts';
 import { getDemoWorkspaceSnapshot } from './server/demoStore.ts';
 import { getDatabaseBackendSafe } from './server/db/backend.ts';
@@ -317,6 +318,79 @@ export class ErrorOverlay {
       res.status(200).sendFile(distManifestPath);
     });
 
+    const staticGzipCache = new Map<string, { gz: Buffer; contentType: string; cacheControl: string }>();
+    const COMPRESSIBLE_EXT_MIME: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.html': 'text/html; charset=utf-8',
+      '.svg': 'image/svg+xml; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.webmanifest': 'application/manifest+json; charset=utf-8',
+    };
+
+    const staticGzipMiddleware: express.RequestHandler = (req, res, next) => {
+      if (req.method !== 'GET' || req.headers.range) {
+        next();
+        return;
+      }
+      const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+      if (!acceptEnc.includes('gzip')) {
+        next();
+        return;
+      }
+      const relPath = (req.path || '/').replace(/^\/+/, '');
+      if (!relPath || relPath.includes('..')) {
+        next();
+        return;
+      }
+      const ext = path.extname(relPath).toLowerCase();
+      const contentType = COMPRESSIBLE_EXT_MIME[ext];
+      if (!contentType) {
+        next();
+        return;
+      }
+      const fullPath = path.resolve(distDir, relPath);
+      if (!fullPath.startsWith(distDir + path.sep)) {
+        next();
+        return;
+      }
+      let cached = staticGzipCache.get(fullPath);
+      if (!cached) {
+        if (!fs.existsSync(fullPath)) {
+          next();
+          return;
+        }
+        try {
+          const stat = fs.statSync(fullPath);
+          if (!stat.isFile() || stat.size < 1024 || stat.size > 6 * 1024 * 1024) {
+            next();
+            return;
+          }
+          const raw = fs.readFileSync(fullPath);
+          const gz = zlib.gzipSync(raw, { level: 6 });
+          const cacheControl = fullPath.includes(`${path.sep}assets${path.sep}`)
+            ? 'public, max-age=31536000, immutable'
+            : fullPath.endsWith('index.html') || fullPath.endsWith('sw.js')
+              ? 'no-cache, must-revalidate'
+              : 'public, max-age=3600';
+          cached = { gz, contentType, cacheControl };
+          if (staticGzipCache.size < 120) {
+            staticGzipCache.set(fullPath, cached);
+          }
+        } catch {
+          next();
+          return;
+        }
+      }
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Cache-Control', cached.cacheControl);
+      res.setHeader('Content-Length', String(cached.gz.length));
+      res.status(200).send(cached.gz);
+    };
+
     const staticMiddleware = express.static(distDir, {
       redirect: false,
       index: false,
@@ -330,9 +404,9 @@ export class ErrorOverlay {
       },
     });
     if (basePrefix) {
-      app.use(basePrefix, staticMiddleware);
+      app.use(basePrefix, staticGzipMiddleware, staticMiddleware);
     }
-    app.use(staticMiddleware);
+    app.use(staticGzipMiddleware, staticMiddleware);
 
     app.get('/{*splat}', (req, res) => {
       const reqPath = req.path || '/';

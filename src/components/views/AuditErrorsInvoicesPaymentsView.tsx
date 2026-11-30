@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -40,8 +40,11 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
   onSnapshotUpdate,
 }) => {
   const [busy, setBusy] = useState(false);
+  const [fixingIssueId, setFixingIssueId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const paymentLockRef = useRef(false);
+  const fixingIdsRef = useRef(new Set<string>());
 
   // Invoice search & print selection
   const [invSearch, setInvSearch] = useState('');
@@ -56,8 +59,90 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
   const [payNote, setPayNote] = useState('');
   const [selectedPaymentId, setSelectedPaymentId] = useState<string>(snapshot.payments[0]?.id || '');
 
+  const filteredSales = useMemo(() => {
+    const q = invSearch.trim().toLowerCase();
+    if (!q) return snapshot.sales;
+    return snapshot.sales.filter(
+      (s) =>
+        s.invoiceNumber.toLowerCase().includes(q) ||
+        (s.customerName || '').toLowerCase().includes(q) ||
+        s.items.some((it) => it.productName.toLowerCase().includes(q))
+    );
+  }, [snapshot.sales, invSearch]);
+
+  const auditTotals = useMemo(() => {
+    const activeSales = snapshot.sales.filter((s) => s.status !== 'cancelled');
+    const totalSalesPaid = activeSales.reduce((sum, s) => sum + s.paidAmount, 0);
+    const totalIncomingPay = snapshot.payments
+      .filter((p) => p.paymentDirection === 'incoming')
+      .reduce((sum, p) => sum + p.amount, 0);
+    return { totalSalesPaid, totalIncomingPay };
+  }, [snapshot.sales, snapshot.payments]);
+
+  const activePayment: PaymentRecord | undefined = useMemo(
+    () => snapshot.payments.find((p) => p.id === selectedPaymentId) || snapshot.payments[0],
+    [snapshot.payments, selectedPaymentId]
+  );
+
+  const receiptSummary: ReceiptBalanceSummary | null = useMemo(() => {
+    const payment = activePayment;
+    if (!payment) return null;
+    const dateDigits =
+      (payment.paymentDate || '').replace(/-/g, '') || new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const idTail = payment.id.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || '0001';
+    const receiptNumber = `RCPT-${dateDigits}-${idTail}`;
+    const relatedInvoiceNumber = payment.saleId
+      ? snapshot.sales.find((s) => s.id === payment.saleId)?.invoiceNumber
+      : undefined;
+
+    const cust = payment.customerId
+      ? snapshot.customers.find((c) => c.id === payment.customerId)
+      : undefined;
+    if (!cust) {
+      return { receiptNumber, relatedInvoiceNumber };
+    }
+
+    let remainingBalance = Number(cust.outstandingBalance) || 0;
+    for (const cr of snapshot.creditTransactions) {
+      if (cr.customerId !== cust.id) continue;
+      if (cr.createdAt > payment.createdAt) {
+        if (cr.entryType === 'credit_given' || cr.entryType === 'adjustment') {
+          remainingBalance -= Number(cr.amount) || 0;
+        }
+      }
+    }
+    for (const p of snapshot.payments) {
+      if (p.customerId !== cust.id || p.id === payment.id) continue;
+      if (p.createdAt > payment.createdAt) {
+        if (p.paymentDirection === 'incoming') {
+          remainingBalance += Number(p.amount) || 0;
+        } else {
+          remainingBalance -= Number(p.amount) || 0;
+        }
+      }
+    }
+    remainingBalance = Math.max(0, Math.round(remainingBalance * 100) / 100);
+    const previousBalance = Math.max(
+      0,
+      Math.round(
+        (payment.paymentDirection === 'incoming'
+          ? remainingBalance + Number(payment.amount)
+          : remainingBalance - Number(payment.amount)) * 100
+      ) / 100
+    );
+
+    return {
+      receiptNumber,
+      relatedInvoiceNumber,
+      previousBalance,
+      remainingBalance,
+    };
+  }, [activePayment, snapshot.sales, snapshot.customers, snapshot.creditTransactions, snapshot.payments]);
+
   const handleApplyFix = async (issueId: string) => {
-    setBusy(true);
+    if (fixingIdsRef.current.has(issueId)) return;
+    fixingIdsRef.current.add(issueId);
+    setFixingIssueId(issueId);
     setError(null);
     setStatusMsg(null);
     try {
@@ -72,18 +157,21 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to apply fix.');
     } finally {
-      setBusy(false);
+      fixingIdsRef.current.delete(issueId);
+      setFixingIssueId((prev) => (prev === issueId ? null : prev));
     }
   };
 
   const handleRecordPayment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy || paymentLockRef.current) return;
     setError(null);
     if (!payAmount || Number(payAmount) <= 0) {
       setError('Enter a positive payment amount.');
       return;
     }
     const cust = snapshot.customers.find((c) => c.id === payCustomerId);
+    paymentLockRef.current = true;
     setBusy(true);
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot }>('/api/payments', {
@@ -107,6 +195,7 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save payment.');
     } finally {
+      paymentLockRef.current = false;
       setBusy(false);
     }
   };
@@ -169,12 +258,16 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
                   {issue.canAutoFix && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={fixingIssueId === issue.id}
                       onClick={() => handleApplyFix(issue.id)}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white vv-amber-glow rounded-xl shrink-0"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-xl shrink-0 disabled:opacity-60"
                     >
-                      {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wrench className="w-3.5 h-3.5" />}
-                      <span>Confirm &amp; Apply Fix</span>
+                      {fixingIssueId === issue.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Wrench className="w-3.5 h-3.5" />
+                      )}
+                      <span>{fixingIssueId === issue.id ? 'Applying...' : 'Confirm & Apply Fix'}</span>
                     </button>
                   )}
                 </div>
@@ -187,11 +280,7 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
   }
 
   if (mode === 'audit') {
-    const activeSales = snapshot.sales.filter((s) => s.status !== 'cancelled');
-    const totalSalesPaid = activeSales.reduce((sum, s) => sum + s.paidAmount, 0);
-    const totalIncomingPay = snapshot.payments
-      .filter((p) => p.paymentDirection === 'incoming')
-      .reduce((sum, p) => sum + p.amount, 0);
+    const { totalSalesPaid, totalIncomingPay } = auditTotals;
 
     return (
       <div className="space-y-6">
@@ -266,16 +355,6 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
   }
 
   if (mode === 'invoices') {
-    const q = invSearch.trim().toLowerCase();
-    const filteredSales = !q
-      ? snapshot.sales
-      : snapshot.sales.filter(
-          (s) =>
-            s.invoiceNumber.toLowerCase().includes(q) ||
-            (s.customerName || '').toLowerCase().includes(q) ||
-            s.items.some((it) => it.productName.toLowerCase().includes(q))
-        );
-
     const activeInvoice: SaleRecord | undefined =
       filteredSales.find((s) => s.id === selectedSaleId) || filteredSales[0];
     const invoicePayStatus = activeInvoice ? getInvoicePaymentStatus(activeInvoice) : null;
@@ -496,64 +575,6 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
   }
 
   // PAYMENTS MODE
-  const activePayment: PaymentRecord | undefined =
-    snapshot.payments.find((p) => p.id === selectedPaymentId) || snapshot.payments[0];
-
-  const computeReceiptSummary = (payment: PaymentRecord): ReceiptBalanceSummary => {
-    const dateDigits = (payment.paymentDate || '').replace(/-/g, '') || new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const idTail = payment.id.replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || '0001';
-    const receiptNumber = `RCPT-${dateDigits}-${idTail}`;
-    const relatedInvoiceNumber = payment.saleId
-      ? snapshot.sales.find((s) => s.id === payment.saleId)?.invoiceNumber
-      : undefined;
-
-    const cust = payment.customerId
-      ? snapshot.customers.find((c) => c.id === payment.customerId)
-      : undefined;
-    if (!cust) {
-      return { receiptNumber, relatedInvoiceNumber };
-    }
-
-    // Reconstruct exact remaining balance immediately after this payment by reversing strictly newer customer entries
-    let remainingBalance = Number(cust.outstandingBalance) || 0;
-    for (const cr of snapshot.creditTransactions) {
-      if (cr.customerId !== cust.id) continue;
-      if (cr.createdAt > payment.createdAt) {
-        if (cr.entryType === 'credit_given' || cr.entryType === 'adjustment') {
-          remainingBalance -= Number(cr.amount) || 0;
-        }
-      }
-    }
-    for (const p of snapshot.payments) {
-      if (p.customerId !== cust.id || p.id === payment.id) continue;
-      if (p.createdAt > payment.createdAt) {
-        if (p.paymentDirection === 'incoming') {
-          remainingBalance += Number(p.amount) || 0;
-        } else {
-          remainingBalance -= Number(p.amount) || 0;
-        }
-      }
-    }
-    remainingBalance = Math.max(0, Math.round(remainingBalance * 100) / 100);
-    const previousBalance = Math.max(
-      0,
-      Math.round(
-        (payment.paymentDirection === 'incoming'
-          ? remainingBalance + Number(payment.amount)
-          : remainingBalance - Number(payment.amount)) * 100
-      ) / 100
-    );
-
-    return {
-      receiptNumber,
-      relatedInvoiceNumber,
-      previousBalance,
-      remainingBalance,
-    };
-  };
-
-  const receiptSummary = activePayment ? computeReceiptSummary(activePayment) : null;
-
   return (
     <div className="space-y-6">
       {error && <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>}

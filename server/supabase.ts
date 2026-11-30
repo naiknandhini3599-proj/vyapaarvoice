@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
 import type { Request } from 'express';
 import type { SystemDiagnostics } from '../shared/types.ts';
@@ -359,6 +360,25 @@ function isRetryableAuthFetchError(err: unknown): boolean {
   );
 }
 
+const VERIFIED_USER_CACHE_TTL_MS = 12_000;
+const MAX_VERIFIED_USER_CACHE = 500;
+const verifiedUserCache = new Map<string, { expiresAt: number; user: User }>();
+
+export function clearVerifiedUserCache(): void {
+  verifiedUserCache.clear();
+}
+
+function getJwtExpirationMs(token: string): number | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: unknown };
+    return typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function verifySupabaseUser(req: Request): Promise<User | null> {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
@@ -374,6 +394,16 @@ export async function verifySupabaseUser(req: Request): Promise<User | null> {
       'AUTH_NOT_CONFIGURED',
       'Supabase server authentication is not configured (SUPABASE_URL / SUPABASE_ANON_KEY or SUPABASE_SERVICE_ROLE_KEY missing).'
     );
+  }
+
+  const now = Date.now();
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const cached = verifiedUserCache.get(tokenHash);
+  if (cached && cached.expiresAt > now) {
+    return cached.user;
+  }
+  if (cached) {
+    verifiedUserCache.delete(tokenHash);
   }
 
   const client =
@@ -394,7 +424,26 @@ export async function verifySupabaseUser(req: Request): Promise<User | null> {
       }
       return null;
     }
-    return data.user || null;
+    const user = data.user || null;
+    if (user) {
+      const jwtExpMs = getJwtExpirationMs(token);
+      const cacheUntil = jwtExpMs
+        ? Math.min(now + VERIFIED_USER_CACHE_TTL_MS, jwtExpMs - 1000)
+        : now + VERIFIED_USER_CACHE_TTL_MS;
+      if (cacheUntil > now) {
+        if (verifiedUserCache.size >= MAX_VERIFIED_USER_CACHE) {
+          for (const [k, entry] of verifiedUserCache.entries()) {
+            if (entry.expiresAt <= now) verifiedUserCache.delete(k);
+          }
+          if (verifiedUserCache.size >= MAX_VERIFIED_USER_CACHE) {
+            const oldestKey = verifiedUserCache.keys().next().value;
+            if (oldestKey) verifiedUserCache.delete(oldestKey);
+          }
+        }
+        verifiedUserCache.set(tokenHash, { expiresAt: cacheUntil, user });
+      }
+    }
+    return user;
   } catch (err) {
     if (err instanceof WorkspaceServiceError) throw err;
     if (isRetryableAuthFetchError(err)) {
@@ -514,6 +563,7 @@ async function checkSupabaseAuthStatus(
 
 export interface DiagnosticsOverrides {
   dbBackendRaw?: string;
+  bypassCache?: boolean;
   checkPostgresSchema?: () => Promise<{ ready: boolean; missingTables: string[]; error?: string }>;
   checkMongo?: () => Promise<MongoHealthStatus>;
   checkSupabaseAuth?: (
@@ -522,89 +572,138 @@ export interface DiagnosticsOverrides {
   ) => Promise<{ reachable: boolean; googleEnabled?: boolean; emailConfirmationRequired?: boolean }>;
 }
 
+const DIAGNOSTICS_CACHE_TTL_READY_MS = 20_000;
+const DIAGNOSTICS_CACHE_TTL_DEGRADED_MS = 5_000;
+let diagnosticsCache: { key: string; expiresAt: number; value: SystemDiagnostics } | null = null;
+let diagnosticsInFlight: Promise<SystemDiagnostics> | null = null;
+
+export function clearSystemDiagnosticsCache(): void {
+  diagnosticsCache = null;
+  diagnosticsInFlight = null;
+}
+
 export async function getSystemDiagnostics(overrides?: DiagnosticsOverrides): Promise<SystemDiagnostics> {
+  const hasCustomOverrides = Boolean(
+    overrides?.dbBackendRaw !== undefined ||
+      overrides?.checkPostgresSchema ||
+      overrides?.checkMongo ||
+      overrides?.checkSupabaseAuth
+  );
+  const bypassCache = Boolean(overrides?.bypassCache) || hasCustomOverrides;
+
   const { url, anonKey, serviceRoleKey } = getServerSupabaseConfig();
   const backendState = getDatabaseBackendSafe(overrides?.dbBackendRaw);
+  const cacheKey = `${backendState.backend}:${Boolean(url)}:${Boolean(anonKey)}:${Boolean(serviceRoleKey)}:${Boolean(process.env.GEMINI_API_KEY?.trim())}`;
 
-  const authCheckFn = overrides?.checkSupabaseAuth ?? checkSupabaseAuthStatus;
-  const authStatusPromise = authCheckFn(url, anonKey);
-
-  let dbReady = false;
-  let missingTables: string[] = [];
-  let schemaError: string | undefined;
-  let mongoHealth: MongoHealthStatus | undefined;
-
-  if (backendState.error) {
-    dbReady = false;
-    missingTables = [];
-    schemaError = backendState.error.message;
-  } else if (backendState.backend === 'mongodb') {
-    const checkMongoFn = overrides?.checkMongo ?? checkMongoHealth;
-    mongoHealth = await checkMongoFn();
-    dbReady = mongoHealth.connected;
-    missingTables = [];
-    schemaError = mongoHealth.error;
-  } else {
-    const schemaCheckFn = overrides?.checkPostgresSchema ?? checkSupabaseSchemaReady;
-    const schemaStatus =
-      url && serviceRoleKey
-        ? await schemaCheckFn()
-        : { ready: false, missingTables: [...REQUIRED_TABLES], error: undefined };
-    dbReady = schemaStatus.ready;
-    missingTables = schemaStatus.missingTables;
-    schemaError = schemaStatus.error;
+  if (!bypassCache && diagnosticsCache && diagnosticsCache.key === cacheKey && diagnosticsCache.expiresAt > Date.now()) {
+    return diagnosticsCache.value;
   }
 
-  const authStatus = await authStatusPromise;
-  const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
-  const adminSupportConfigured = Boolean(
-    process.env.ADMIN_EMAILS?.trim() || process.env.ADMIN_SUPPORT_PASSCODE?.trim()
-  );
-  const localPersistenceEnabled =
-    process.env.LOCAL_PERSISTENCE !== 'false' &&
-    Boolean(process.env.DATA_DIR?.trim() || process.env.NODE_ENV === 'production');
-  const pushDiag = getPushDiagnostics();
-  const viteHmrMode =
-    process.env.NODE_ENV === 'production'
-      ? 'production-disabled'
-      : isViteHmrDisabled()
-        ? 'disabled'
-        : 'http-server-same-origin';
+  if (!bypassCache && diagnosticsInFlight) {
+    return diagnosticsInFlight;
+  }
 
-  const viteUrl = (process.env.VITE_SUPABASE_URL || '').trim();
-  const viteAnon = (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
-  const viteSupabaseAligned =
-    Boolean(url && anonKey) &&
-    (!viteUrl || viteUrl === url) &&
-    (!viteAnon || viteAnon === anonKey);
+  const compute = async (): Promise<SystemDiagnostics> => {
+    const authCheckFn = overrides?.checkSupabaseAuth ?? checkSupabaseAuthStatus;
+    const authStatusPromise = authCheckFn(url, anonKey);
 
-  return {
-    geminiConfigured: geminiReady,
-    speechConfigured: geminiReady,
-    supabaseConfigured: Boolean(url && anonKey),
-    supabaseAdminConfigured: Boolean(url && serviceRoleKey),
-    supabaseAuthReachable: authStatus.reachable,
-    viteSupabaseAligned,
-    googleAuthEnabled: authStatus.googleEnabled,
-    emailConfirmationRequired: authStatus.emailConfirmationRequired,
-    supabaseSchemaReady: dbReady,
-    activeDatabaseBackend: backendState.backend,
-    databaseReady: dbReady,
-    ...(mongoHealth ? { mongodb: mongoHealth } : {}),
-    adminSupportConfigured,
-    localPersistenceEnabled,
-    pushConfigured: pushDiag.configured,
-    vapidPublicKeyConfigured: pushDiag.publicKeyConfigured,
-    pushStatus: pushDiag.status,
-    pushError: pushDiag.error,
-    reminderSchedulerStatus: pushDiag.schedulerStatus,
-    serviceWorkerExpectedPath: '/sw.js',
-    appUrl: resolveCanonicalAppUrl() || undefined,
-    missingTables,
-    schemaError,
-    viteHmrMode,
-    supportedLanguages: ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'],
+    let dbReady = false;
+    let missingTables: string[] = [];
+    let schemaError: string | undefined;
+    let mongoHealth: MongoHealthStatus | undefined;
+
+    if (backendState.error) {
+      dbReady = false;
+      missingTables = [];
+      schemaError = backendState.error.message;
+    } else if (backendState.backend === 'mongodb') {
+      const checkMongoFn = overrides?.checkMongo ?? checkMongoHealth;
+      mongoHealth = await checkMongoFn();
+      dbReady = mongoHealth.connected;
+      missingTables = [];
+      schemaError = mongoHealth.error;
+    } else {
+      const schemaCheckFn = overrides?.checkPostgresSchema ?? checkSupabaseSchemaReady;
+      const schemaStatus =
+        url && serviceRoleKey
+          ? await schemaCheckFn()
+          : { ready: false, missingTables: [...REQUIRED_TABLES], error: undefined };
+      dbReady = schemaStatus.ready;
+      missingTables = schemaStatus.missingTables;
+      schemaError = schemaStatus.error;
+    }
+
+    const authStatus = await authStatusPromise;
+    const geminiReady = Boolean(process.env.GEMINI_API_KEY?.trim());
+    const adminSupportConfigured = Boolean(
+      process.env.ADMIN_EMAILS?.trim() || process.env.ADMIN_SUPPORT_PASSCODE?.trim()
+    );
+    const localPersistenceEnabled =
+      process.env.LOCAL_PERSISTENCE !== 'false' &&
+      Boolean(process.env.DATA_DIR?.trim() || process.env.NODE_ENV === 'production');
+    const pushDiag = getPushDiagnostics();
+    const viteHmrMode =
+      process.env.NODE_ENV === 'production'
+        ? 'production-disabled'
+        : isViteHmrDisabled()
+          ? 'disabled'
+          : 'http-server-same-origin';
+
+    const viteUrl = (process.env.VITE_SUPABASE_URL || '').trim();
+    const viteAnon = (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+    const viteSupabaseAligned =
+      Boolean(url && anonKey) &&
+      (!viteUrl || viteUrl === url) &&
+      (!viteAnon || viteAnon === anonKey);
+
+    const value: SystemDiagnostics = {
+      geminiConfigured: geminiReady,
+      speechConfigured: geminiReady,
+      supabaseConfigured: Boolean(url && anonKey),
+      supabaseAdminConfigured: Boolean(url && serviceRoleKey),
+      supabaseAuthReachable: authStatus.reachable,
+      viteSupabaseAligned,
+      googleAuthEnabled: authStatus.googleEnabled,
+      emailConfirmationRequired: authStatus.emailConfirmationRequired,
+      supabaseSchemaReady: dbReady,
+      activeDatabaseBackend: backendState.backend,
+      databaseReady: dbReady,
+      ...(mongoHealth ? { mongodb: mongoHealth } : {}),
+      adminSupportConfigured,
+      localPersistenceEnabled,
+      pushConfigured: pushDiag.configured,
+      vapidPublicKeyConfigured: pushDiag.publicKeyConfigured,
+      pushStatus: pushDiag.status,
+      pushError: pushDiag.error,
+      reminderSchedulerStatus: pushDiag.schedulerStatus,
+      serviceWorkerExpectedPath: '/sw.js',
+      appUrl: resolveCanonicalAppUrl() || undefined,
+      missingTables,
+      schemaError,
+      viteHmrMode,
+      supportedLanguages: ['en', 'hi', 'mr', 'gu', 'kn', 'te', 'ta', 'hinglish'],
+    };
+
+    if (!hasCustomOverrides) {
+      const ttl = dbReady ? DIAGNOSTICS_CACHE_TTL_READY_MS : DIAGNOSTICS_CACHE_TTL_DEGRADED_MS;
+      diagnosticsCache = {
+        key: cacheKey,
+        expiresAt: Date.now() + ttl,
+        value,
+      };
+    }
+
+    return value;
   };
+
+  if (bypassCache) {
+    return compute();
+  }
+
+  diagnosticsInFlight = compute().finally(() => {
+    diagnosticsInFlight = null;
+  });
+  return diagnosticsInFlight;
 }
 
 export interface SafeAuthAccountStatus {

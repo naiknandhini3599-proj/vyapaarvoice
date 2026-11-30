@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -25,7 +25,6 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import type {
   BulkImportResult,
   BulkProductImportRow,
@@ -255,10 +254,18 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const [showLibraryPicker, setShowLibraryPicker] = useState(false);
   const [aiAssistBusy, setAiAssistBusy] = useState(false);
   const [assistHint, setAssistHint] = useState<string | null>(null);
+  const [busyProductId, setBusyProductId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const confirmDeleteTimerRef = useRef<number | null>(null);
+  const saveLockRef = useRef(false);
+  const returnLockRef = useRef(false);
+  const importLockRef = useRef(false);
+  const rowLocksRef = useRef<Set<string>>(new Set());
 
-  const suggestedLibraryItem = prodName.trim()
-    ? suggestLibraryProductImage(prodName, prodCategory)
-    : null;
+  const suggestedLibraryItem = useMemo(
+    () => (prodName.trim() ? suggestLibraryProductImage(prodName, prodCategory) : null),
+    [prodName, prodCategory]
+  );
 
   // Smart Inventory Import states
   const [showSmartImport, setShowSmartImport] = useState(false);
@@ -304,17 +311,43 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   const scannerStreamRef = useRef<MediaStream | null>(null);
   const scannerRafRef = useRef<number | null>(null);
 
-  // Sales Return form
-  const returnableSales = snapshot.sales.filter(
-    (s) => s.status !== 'cancelled' && s.items.some((it) => it.quantity - it.returnedQuantity > 0.0001)
+  // Sales Return form & memoized inventory filters
+  const activeProducts = useMemo(
+    () => snapshot.products.filter((p) => p.isActive !== false),
+    [snapshot.products]
+  );
+  const archivedProducts = useMemo(
+    () => snapshot.products.filter((p) => p.isActive === false),
+    [snapshot.products]
+  );
+  const visibleProducts = useMemo(() => {
+    if (inventoryFilter === 'archived') return archivedProducts;
+    if (inventoryFilter === 'low') {
+      return activeProducts.filter((p) => p.availableStock <= p.minStockLevel);
+    }
+    return activeProducts;
+  }, [inventoryFilter, activeProducts, archivedProducts]);
+
+  const returnableSales = useMemo(
+    () =>
+      snapshot.sales.filter(
+        (s) => s.status !== 'cancelled' && s.items.some((it) => it.quantity - it.returnedQuantity > 0.0001)
+      ),
+    [snapshot.sales]
   );
   const [retSaleId, setRetSaleId] = useState(returnableSales[0]?.id || '');
-  const selectedSale = returnableSales.find((s) => s.id === retSaleId) || returnableSales[0];
+  const selectedSale = useMemo(
+    () => returnableSales.find((s) => s.id === retSaleId) || returnableSales[0],
+    [returnableSales, retSaleId]
+  );
   const [retItemId, setRetItemId] = useState('');
-  const selectedItem =
-    selectedSale?.items.find((i) => i.id === retItemId && i.quantity - i.returnedQuantity > 0.0001) ||
-    selectedSale?.items.find((i) => i.quantity - i.returnedQuantity > 0.0001) ||
-    selectedSale?.items[0];
+  const selectedItem = useMemo(
+    () =>
+      selectedSale?.items.find((i) => i.id === retItemId && i.quantity - i.returnedQuantity > 0.0001) ||
+      selectedSale?.items.find((i) => i.quantity - i.returnedQuantity > 0.0001) ||
+      selectedSale?.items[0],
+    [selectedSale, retItemId]
+  );
   const [retQty, setRetQty] = useState('1');
   const [retRefundMode, setRetRefundMode] = useState<'Cash' | 'UPI' | 'CreditAdjustment'>('Cash');
   const [retReason, setRetReason] = useState('');
@@ -344,6 +377,9 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     return () => {
       stopBarcodeScanner();
       voiceSessionRef.current?.cancel();
+      if (confirmDeleteTimerRef.current !== null) {
+        window.clearTimeout(confirmDeleteTimerRef.current);
+      }
     };
   }, []);
 
@@ -565,6 +601,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveLockRef.current) return;
     setError(null);
     setStatusMsg(null);
     if (!prodName.trim() || prodStock === '') return;
@@ -579,6 +616,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       imageSource: prodImageUrl.trim() ? prodImageSource : 'placeholder',
       additionalImages: prodAdditionalImages,
     });
+    saveLockRef.current = true;
     setBusy(true);
     try {
       const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
@@ -629,12 +667,15 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save product.');
     } finally {
+      saveLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleAdjustStock = async (id: string, delta: number) => {
-    setBusy(true);
+    if (rowLocksRef.current.has(id)) return;
+    rowLocksRef.current.add(id);
+    setBusyProductId(id);
     setError(null);
     try {
       const { queuedOffline, response } = await apiMutationWithOfflineQueue<{
@@ -655,12 +696,15 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Stock adjustment failed.');
     } finally {
-      setBusy(false);
+      rowLocksRef.current.delete(id);
+      setBusyProductId((curr) => (curr === id ? null : curr));
     }
   };
 
   const handleToggleProductActive = async (p: ProductRecord) => {
-    setBusy(true);
+    if (rowLocksRef.current.has(p.id)) return;
+    rowLocksRef.current.add(p.id);
+    setBusyProductId(p.id);
     setError(null);
     setStatusMsg(null);
     const nextActive = p.isActive === false;
@@ -683,12 +727,30 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update product status.');
     } finally {
-      setBusy(false);
+      rowLocksRef.current.delete(p.id);
+      setBusyProductId((curr) => (curr === p.id ? null : curr));
     }
   };
 
   const handleDeleteProduct = async (id: string) => {
-    setBusy(true);
+    if (confirmDeleteId !== id) {
+      setConfirmDeleteId(id);
+      if (confirmDeleteTimerRef.current !== null) {
+        window.clearTimeout(confirmDeleteTimerRef.current);
+      }
+      confirmDeleteTimerRef.current = window.setTimeout(() => {
+        setConfirmDeleteId((curr) => (curr === id ? null : curr));
+      }, 4000);
+      return;
+    }
+    if (confirmDeleteTimerRef.current !== null) {
+      window.clearTimeout(confirmDeleteTimerRef.current);
+      confirmDeleteTimerRef.current = null;
+    }
+    setConfirmDeleteId(null);
+    if (rowLocksRef.current.has(id)) return;
+    rowLocksRef.current.add(id);
+    setBusyProductId(id);
     setError(null);
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>(
@@ -703,7 +765,8 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete product.');
     } finally {
-      setBusy(false);
+      rowLocksRef.current.delete(id);
+      setBusyProductId((curr) => (curr === id ? null : curr));
     }
   };
 
@@ -845,7 +908,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     setError(null);
     setImportSummary(null);
     try {
-      const buffer = await file.arrayBuffer();
+      const [buffer, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
       const workbook = XLSX.read(buffer, { type: 'array' });
       const firstSheetName = workbook.SheetNames[0];
       if (!firstSheetName) throw new Error('The uploaded spreadsheet contains no sheets.');
@@ -1102,6 +1165,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
   };
 
   const handleCommitBulkImport = async () => {
+    if (importLockRef.current) return;
     setError(null);
     setImportSummary(null);
     if (stagedRows.length === 0) return;
@@ -1119,6 +1183,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
       minStockLevel: Number(r.minStockLevel) || 5,
     }));
 
+    importLockRef.current = true;
     setImportBusy(true);
     try {
       const json = await apiFetchJson<{
@@ -1154,18 +1219,21 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to commit bulk import.');
     } finally {
+      importLockRef.current = false;
       setImportBusy(false);
     }
   };
 
   const handleRecordReturn = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (returnLockRef.current) return;
     setError(null);
     setStatusMsg(null);
     if (!selectedSale || !selectedItem) {
       setError('Select a completed invoice and line item to process a return.');
       return;
     }
+    returnLockRef.current = true;
     setBusy(true);
     try {
       const json = await apiFetchJson<{ snapshot?: BusinessWorkspaceSnapshot; error?: string }>(
@@ -1189,19 +1257,12 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to record sales return.');
     } finally {
+      returnLockRef.current = false;
       setBusy(false);
     }
   };
 
   if (mode === 'inventory') {
-    const activeProducts = snapshot.products.filter((p) => p.isActive !== false);
-    const archivedProducts = snapshot.products.filter((p) => p.isActive === false);
-    const visibleProducts =
-      inventoryFilter === 'archived'
-        ? archivedProducts
-        : inventoryFilter === 'low'
-          ? activeProducts.filter((p) => p.availableStock <= p.minStockLevel)
-          : activeProducts;
 
     const handleDownloadInventoryPdf = () => {
       const stockCostValue = snapshot.products.reduce(
@@ -2361,16 +2422,18 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                               <>
                                 <button
                                   type="button"
-                                  onClick={() => handleAdjustStock(p.id, -1)}
-                                  className="p-1.5 bg-stone-100 hover:bg-stone-200 rounded-md"
+                                  disabled={busyProductId === p.id}
+                                  onClick={() => void handleAdjustStock(p.id, -1)}
+                                  className="p-2 bg-stone-100 hover:bg-stone-200 rounded-md disabled:opacity-50"
                                   title="Decrease 1"
                                 >
                                   <Minus className="w-3 h-3" />
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleAdjustStock(p.id, 1)}
-                                  className="p-1.5 bg-amber-100 hover:bg-amber-200 rounded-md"
+                                  disabled={busyProductId === p.id}
+                                  onClick={() => void handleAdjustStock(p.id, 1)}
+                                  className="p-2 bg-amber-100 hover:bg-amber-200 rounded-md disabled:opacity-50"
                                   title="Increase 1"
                                 >
                                   <Plus className="w-3 h-3" />
@@ -2379,19 +2442,23 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                             )}
                             <button
                               type="button"
+                              disabled={busyProductId === p.id}
                               onClick={() => handleStartEditProduct(p)}
-                              className="p-1.5 text-stone-700 hover:bg-amber-100 rounded-md"
+                              className="p-2 text-stone-700 hover:bg-amber-100 rounded-md disabled:opacity-50"
                               title="Edit Product"
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
                             <button
                               type="button"
+                              disabled={busyProductId === p.id}
                               onClick={() => void handleToggleProductActive(p)}
-                              className="p-1.5 text-amber-800 hover:bg-amber-100 rounded-md"
+                              className="p-2 text-amber-800 hover:bg-amber-100 rounded-md disabled:opacity-50"
                               title={p.isActive === false ? 'Restore to Active Catalog' : 'Archive Product'}
                             >
-                              {p.isActive === false ? (
+                              {busyProductId === p.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : p.isActive === false ? (
                                 <ArchiveRestore className="w-3.5 h-3.5" />
                               ) : (
                                 <Archive className="w-3.5 h-3.5" />
@@ -2399,11 +2466,16 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeleteProduct(p.id)}
-                              className="p-1.5 text-red-600 hover:bg-red-50 rounded-md"
-                              title="Delete"
+                              disabled={busyProductId === p.id}
+                              onClick={() => void handleDeleteProduct(p.id)}
+                              className={`rounded-md text-[11px] font-semibold disabled:opacity-50 ${
+                                confirmDeleteId === p.id
+                                  ? 'px-2 py-1.5 bg-red-600 text-white'
+                                  : 'p-2 text-red-600 hover:bg-red-50'
+                              }`}
+                              title={confirmDeleteId === p.id ? 'Click again to confirm deletion' : 'Delete'}
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              {confirmDeleteId === p.id ? 'Confirm?' : <Trash2 className="w-3.5 h-3.5" />}
                             </button>
                           </div>
                         </td>

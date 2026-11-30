@@ -33,7 +33,6 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import QRCode from 'qrcode';
 import type {
   BusinessCardRecord,
   BusinessReminderRecord,
@@ -192,6 +191,14 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const [pushSubscribed, setPushSubscribed] = useState<boolean>(false);
   const [pushBusy, setPushBusy] = useState(false);
   const reminderRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const [busyReminderId, setBusyReminderId] = useState<string | null>(null);
+  const [confirmDeleteRemId, setConfirmDeleteRemId] = useState<string | null>(null);
+  const confirmDeleteRemTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const copiedRemTimerRef = useRef<number | null>(null);
+  const publicUrlFetchedRef = useRef(false);
+  const submitLockRef = useRef(false);
+  const rowLocksRef = useRef<Set<string>>(new Set());
 
   // Feedback & Issue states
   const [fbTitle, setFbTitle] = useState('');
@@ -290,7 +297,18 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   };
 
   useEffect(() => {
-    void refreshPublicUrlStatus(false);
+    if ((mode === 'business_card' || mode === 'storefront') && !publicUrlFetchedRef.current) {
+      publicUrlFetchedRef.current = true;
+      void refreshPublicUrlStatus(false);
+    }
+  }, [mode]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      if (copiedRemTimerRef.current !== null) window.clearTimeout(copiedRemTimerRef.current);
+      if (confirmDeleteRemTimerRef.current !== null) window.clearTimeout(confirmDeleteRemTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
@@ -375,14 +393,28 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   }, [snapshot.business]);
 
   useEffect(() => {
-    if (!hasVerifiedPublicUrl || !publicStoreUrl || !isPublicHttpsOrigin(publicStoreUrl)) {
+    if (
+      (mode !== 'business_card' && mode !== 'storefront') ||
+      !hasVerifiedPublicUrl ||
+      !publicStoreUrl ||
+      !isPublicHttpsOrigin(publicStoreUrl)
+    ) {
       setQrUrl('');
       return;
     }
-    QRCode.toDataURL(publicStoreUrl, { width: 512, margin: 2 })
-      .then((url) => setQrUrl(url))
-      .catch(() => setQrUrl(''));
-  }, [hasVerifiedPublicUrl, publicStoreUrl]);
+    let cancelled = false;
+    void import('qrcode')
+      .then((mod) => mod.default.toDataURL(publicStoreUrl, { width: 512, margin: 2 }))
+      .then((url) => {
+        if (!cancelled) setQrUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, hasVerifiedPublicUrl, publicStoreUrl]);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -523,11 +555,13 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     await navigator.clipboard.writeText(publicStoreUrl).catch(() => {});
     setCopiedLink(true);
     setStatusMsg('Store link copied to clipboard for sharing.');
-    setTimeout(() => setCopiedLink(false), 2000);
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => setCopiedLink(false), 2000);
   };
 
   const handleAiDraftCard = async () => {
-    if (!aiPrompt.trim()) return;
+    if (!aiPrompt.trim() || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -546,6 +580,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to generate AI card draft.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
@@ -555,6 +590,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     overrides?: { isPublished?: boolean; isTemporarilyUnavailable?: boolean }
   ) => {
     e?.preventDefault();
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setStatusMsg(null);
@@ -598,13 +635,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Save failed.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleCreateReminder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!remTitle.trim()) return;
+    if (!remTitle.trim() || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setStatusMsg(null);
@@ -633,12 +672,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create reminder.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleToggleReminder = async (id: string) => {
-    setBusy(true);
+    if (rowLocksRef.current.has(id)) return;
+    rowLocksRef.current.add(id);
+    setBusyReminderId(id);
     setError(null);
     setStatusMsg(null);
     try {
@@ -660,7 +702,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update reminder.');
     } finally {
-      setBusy(false);
+      rowLocksRef.current.delete(id);
+      setBusyReminderId((curr) => (curr === id ? null : curr));
     }
   };
 
@@ -675,7 +718,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
   const handleSaveEditReminder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingRemId || !editRemTitle.trim()) return;
+    if (!editingRemId || !editRemTitle.trim() || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setStatusMsg(null);
@@ -705,12 +749,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update reminder.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleSnoozeReminder = async (r: BusinessReminderRecord, minutes: number) => {
-    setBusy(true);
+    if (rowLocksRef.current.has(r.id)) return;
+    rowLocksRef.current.add(r.id);
+    setBusyReminderId(r.id);
     setError(null);
     setStatusMsg(null);
     try {
@@ -744,12 +791,30 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to snooze reminder.');
     } finally {
-      setBusy(false);
+      rowLocksRef.current.delete(r.id);
+      setBusyReminderId((curr) => (curr === r.id ? null : curr));
     }
   };
 
   const handleDeleteReminder = async (id: string) => {
-    setBusy(true);
+    if (confirmDeleteRemId !== id) {
+      setConfirmDeleteRemId(id);
+      if (confirmDeleteRemTimerRef.current !== null) {
+        window.clearTimeout(confirmDeleteRemTimerRef.current);
+      }
+      confirmDeleteRemTimerRef.current = window.setTimeout(() => {
+        setConfirmDeleteRemId((curr) => (curr === id ? null : curr));
+      }, 4000);
+      return;
+    }
+    if (confirmDeleteRemTimerRef.current !== null) {
+      window.clearTimeout(confirmDeleteRemTimerRef.current);
+      confirmDeleteRemTimerRef.current = null;
+    }
+    setConfirmDeleteRemId(null);
+    if (rowLocksRef.current.has(id)) return;
+    rowLocksRef.current.add(id);
+    setBusyReminderId(id);
     setError(null);
     setStatusMsg(null);
     try {
@@ -762,13 +827,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete reminder.');
     } finally {
-      setBusy(false);
+      rowLocksRef.current.delete(id);
+      setBusyReminderId((curr) => (curr === id ? null : curr));
     }
   };
 
   const handleSubmitFeedback = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fbTitle.trim() || !fbDesc.trim()) return;
+    if (!fbTitle.trim() || !fbDesc.trim() || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -795,13 +862,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to submit feedback.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleSubmitIssue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!issTitle.trim() || !issDesc.trim()) return;
+    if (!issTitle.trim() || !issDesc.trim() || submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -825,6 +894,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to submit issue.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
@@ -867,7 +937,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
   const handleAdminUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminPasscode.trim()) return;
+    if (!adminPasscode.trim() || submitLockRef.current) return;
+    submitLockRef.current = true;
     setAdminLoading(true);
     setError(null);
     try {
@@ -882,6 +953,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid admin passcode.');
     } finally {
+      submitLockRef.current = false;
       setAdminLoading(false);
     }
   };
@@ -889,7 +961,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   const handleAdminSaveTicket = async (tk: SupportTicketItem) => {
     const key = `${tk.kind}:${tk.id}`;
     const draft = adminEdits[key];
-    if (!draft) return;
+    if (!draft || submitLockRef.current) return;
+    submitLockRef.current = true;
     setAdminLoading(true);
     setError(null);
     try {
@@ -905,12 +978,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update ticket.');
     } finally {
+      submitLockRef.current = false;
       setAdminLoading(false);
     }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     setStatusMsg(null);
@@ -937,6 +1013,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save profile.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
@@ -1454,7 +1531,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                     if (!publicStoreUrl) return;
                     await navigator.clipboard.writeText(publicStoreUrl).catch(() => {});
                     setCopiedLink(true);
-                    setTimeout(() => setCopiedLink(false), 2000);
+                    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+                    copiedTimerRef.current = window.setTimeout(() => setCopiedLink(false), 2000);
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-amber-100 text-amber-950 font-semibold rounded-xl whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
                 >
@@ -1622,7 +1700,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 onClick={async () => {
                   await navigator.clipboard.writeText(publicStoreUrl).catch(() => {});
                   setCopiedLink(true);
-                  setTimeout(() => setCopiedLink(false), 2000);
+                  if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+                  copiedTimerRef.current = window.setTimeout(() => setCopiedLink(false), 2000);
                 }}
                 className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-100 text-amber-950 font-semibold rounded-lg whitespace-nowrap shrink-0"
               >
@@ -1833,7 +1912,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                             .writeText(detectCurrentBrowserSiteSettingsGuide().origin)
                             .catch(() => {});
                           setCopiedRemOrigin(true);
-                          setTimeout(() => setCopiedRemOrigin(false), 2000);
+                          if (copiedRemTimerRef.current !== null) window.clearTimeout(copiedRemTimerRef.current);
+                          copiedRemTimerRef.current = window.setTimeout(() => setCopiedRemOrigin(false), 2000);
                         }}
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-300 font-semibold text-[#9A3412]"
                       >
@@ -2098,12 +2178,17 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                         <div className="flex items-center gap-3">
                           <button
                             type="button"
-                            onClick={() => handleToggleReminder(r.id)}
-                            className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 ${
+                            disabled={busyReminderId === r.id}
+                            onClick={() => void handleToggleReminder(r.id)}
+                            className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 disabled:opacity-50 ${
                               r.isCompleted ? 'bg-orange-600 border-orange-600 text-white' : 'border-stone-300'
                             }`}
                           >
-                            {r.isCompleted && <Check className="w-3.5 h-3.5" />}
+                            {busyReminderId === r.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-600" />
+                            ) : (
+                              r.isCompleted && <Check className="w-3.5 h-3.5" />
+                            )}
                           </button>
                           <div>
                             <div className={`text-xs font-semibold ${r.isCompleted ? 'line-through text-stone-400' : 'text-stone-900'}`}>
@@ -2120,9 +2205,9 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                             <>
                               <button
                                 type="button"
-                                disabled={busy}
+                                disabled={busyReminderId === r.id}
                                 onClick={() => void handleSnoozeReminder(r, 10)}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg disabled:opacity-50"
                                 title="Snooze 10 minutes"
                               >
                                 <Clock className="w-3 h-3" />
@@ -2130,18 +2215,18 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                               </button>
                               <button
                                 type="button"
-                                disabled={busy}
+                                disabled={busyReminderId === r.id}
                                 onClick={() => void handleSnoozeReminder(r, 60)}
-                                className="px-2 py-1 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg"
+                                className="px-2.5 py-1.5 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg disabled:opacity-50"
                                 title="Snooze 1 hour"
                               >
                                 +1h
                               </button>
                               <button
                                 type="button"
-                                disabled={busy}
+                                disabled={busyReminderId === r.id}
                                 onClick={() => void handleSnoozeReminder(r, 1440)}
-                                className="px-2 py-1 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg"
+                                className="px-2.5 py-1.5 text-[11px] font-semibold bg-amber-100/80 hover:bg-amber-200 text-amber-950 rounded-lg disabled:opacity-50"
                                 title="Snooze until tomorrow"
                               >
                                 Tomorrow
@@ -2150,19 +2235,25 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                           )}
                           <button
                             type="button"
+                            disabled={busyReminderId === r.id}
                             onClick={() => handleStartEditReminder(r)}
-                            className="p-2 text-stone-700 hover:bg-amber-100 rounded-lg"
+                            className="p-2 text-stone-700 hover:bg-amber-100 rounded-lg disabled:opacity-50"
                             title="Edit Reminder"
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDeleteReminder(r.id)}
-                            className="p-2 text-red-600 hover:bg-red-50 rounded-lg"
-                            title="Delete Reminder"
+                            disabled={busyReminderId === r.id}
+                            onClick={() => void handleDeleteReminder(r.id)}
+                            className={`rounded-lg text-[11px] font-semibold disabled:opacity-50 ${
+                              confirmDeleteRemId === r.id
+                                ? 'px-2.5 py-1.5 bg-red-600 text-white'
+                                : 'p-2 text-red-600 hover:bg-red-50'
+                            }`}
+                            title={confirmDeleteRemId === r.id ? 'Click again to confirm deletion' : 'Delete Reminder'}
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            {confirmDeleteRemId === r.id ? 'Confirm?' : <Trash2 className="w-3.5 h-3.5" />}
                           </button>
                         </div>
                       </div>

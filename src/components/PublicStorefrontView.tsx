@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpDown,
@@ -27,7 +27,6 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import QRCode from 'qrcode';
 import type {
   PublicStorefrontPayload,
   PublicStorefrontUnavailablePayload,
@@ -292,6 +291,9 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
     loadPreviewTestOrders(slug)
   );
   const [cartToast, setCartToast] = useState<string | null>(null);
+  const orderLockRef = useRef(false);
+  const trackLockRef = useRef(false);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
     setPreviewTestOrders(loadPreviewTestOrders(slug));
@@ -324,39 +326,57 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
     }
   }, [cart, cartStorageKey]);
 
+  const resolveStoreQr = useCallback(async (targetSlug: string, seq: number) => {
+    try {
+      let verifiedOrigin = '';
+      const [cfgRes, urlStatusRes] = await Promise.all([
+        fetch('/api/public-config', { cache: 'no-store' }),
+        fetch('/api/public/url-status', { cache: 'no-store' }),
+      ]);
+      if (cfgRes.ok) {
+        const cfg = (await cfgRes.json()) as { appUrl?: string; publicAppUrl?: string };
+        if (cfg.appUrl) setRuntimeAppUrl(cfg.appUrl);
+        if (cfg.publicAppUrl) setRuntimePublicAppUrl(cfg.publicAppUrl);
+      }
+      if (urlStatusRes.ok) {
+        const st = (await urlStatusRes.json()) as {
+          publicAppUrl?: string;
+          externallyAccessible?: boolean;
+        };
+        if (st.externallyAccessible && st.publicAppUrl && isPublicHttpsOrigin(st.publicAppUrl)) {
+          setRuntimePublicAppUrl(st.publicAppUrl);
+          verifiedOrigin = st.publicAppUrl;
+        }
+      }
+      if (seq !== loadSeqRef.current) return;
+
+      const resolvedPublicOrigin = verifiedOrigin || getPublicStorefrontOrigin() || '';
+      if (verifiedOrigin && isPublicHttpsOrigin(resolvedPublicOrigin)) {
+        const canonicalUrl = `${resolvedPublicOrigin}${buildAppRoutePath('store', targetSlug)}`;
+        setStoreUrl(canonicalUrl);
+        const qrMod = await import('qrcode');
+        const qr = await qrMod.default.toDataURL(canonicalUrl, { width: 220, margin: 1 });
+        if (seq === loadSeqRef.current) {
+          setQrDataUrl(qr);
+        }
+      } else {
+        setStoreUrl('');
+        setQrDataUrl('');
+      }
+    } catch {
+      // Non-fatal QR / public URL resolution fallback
+    }
+  }, []);
+
   const loadStorefront = useCallback(
     async (isManualRefresh = false) => {
+      const seq = ++loadSeqRef.current;
       if (isManualRefresh) setRefreshing(true);
       else setLoading(true);
       setErrorState(null);
       setUnavailableInfo(null);
 
       try {
-        let verifiedOrigin = '';
-        try {
-          const [cfgRes, urlStatusRes] = await Promise.all([
-            fetch('/api/public-config', { cache: 'no-store' }),
-            fetch('/api/public/url-status', { cache: 'no-store' }),
-          ]);
-          if (cfgRes.ok) {
-            const cfg = (await cfgRes.json()) as { appUrl?: string; publicAppUrl?: string };
-            if (cfg.appUrl) setRuntimeAppUrl(cfg.appUrl);
-            if (cfg.publicAppUrl) setRuntimePublicAppUrl(cfg.publicAppUrl);
-          }
-          if (urlStatusRes.ok) {
-            const st = (await urlStatusRes.json()) as {
-              publicAppUrl?: string;
-              externallyAccessible?: boolean;
-            };
-            if (st.externallyAccessible && st.publicAppUrl && isPublicHttpsOrigin(st.publicAppUrl)) {
-              setRuntimePublicAppUrl(st.publicAppUrl);
-              verifiedOrigin = st.publicAppUrl;
-            }
-          }
-        } catch {
-          // Non-fatal fallback
-        }
-
         const hasOwnerAuth = Boolean(
           authHeaders && (authHeaders.Authorization || authHeaders['X-Demo-Mode'] === 'true')
         );
@@ -365,6 +385,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
             ? `/api/storefront/preview/${encodeURIComponent(slug)}`
             : `/api/public/store/${encodeURIComponent(slug)}`;
 
+        // Fetch storefront catalogue immediately without blocking on url-status probes
         const res = await fetch(endpoint, {
           headers:
             previewMode && hasOwnerAuth
@@ -372,6 +393,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
               : { Accept: 'application/json' },
         });
         const text = await res.text();
+        if (seq !== loadSeqRef.current) return;
+
         let parsed: Record<string, unknown> | null = null;
         if (text) {
           try {
@@ -430,22 +453,18 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
           setPaymentMethod('cash_on_delivery');
         } else {
           setFulfillmentType((prev) => {
-            if (prev === 'delivery' && safeCard?.allowDelivery === false) return 'pickup';
+            if (prev === 'delivery' && safeCard?.allowDelivery === false) {
+              setPaymentMethod((pm) => (pm === 'cash_on_delivery' ? 'pay_at_store' : pm));
+              return 'pickup';
+            }
             return prev;
           });
         }
 
-        const resolvedPublicOrigin = verifiedOrigin || getPublicStorefrontOrigin() || '';
-        if (verifiedOrigin && isPublicHttpsOrigin(resolvedPublicOrigin)) {
-          const canonicalUrl = `${resolvedPublicOrigin}${buildAppRoutePath('store', payload.business.slug || slug)}`;
-          setStoreUrl(canonicalUrl);
-          const qr = await QRCode.toDataURL(canonicalUrl, { width: 220, margin: 1 });
-          setQrDataUrl(qr);
-        } else {
-          setStoreUrl('');
-          setQrDataUrl('');
-        }
+        // Resolve verified public URL & generate QR code in the background without delaying catalogue paint
+        void resolveStoreQr(payload.business.slug || slug, seq);
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setData(null);
         setErrorState({
           kind: 'network',
@@ -455,11 +474,13 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
               : 'Network connection error while loading the store. Please check your internet and retry.',
         });
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [slug, previewMode, authHeaders]
+    [slug, previewMode, authHeaders, resolveStoreQr]
   );
 
   // Auto-load storefront + optional deep-link order tracking (?track=ORD-...&token=...)
@@ -492,14 +513,14 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
     }
   }, [slug]);
 
-  // Keep payment method consistent with fulfillment type
-  useEffect(() => {
-    if (fulfillmentType === 'delivery') {
+  const selectFulfillmentType = (next: 'pickup' | 'delivery') => {
+    setFulfillmentType(next);
+    if (next === 'delivery') {
       setPaymentMethod('cash_on_delivery');
-    } else if (paymentMethod === 'cash_on_delivery') {
-      setPaymentMethod('pay_at_store');
+    } else {
+      setPaymentMethod((prev) => (prev === 'cash_on_delivery' ? 'pay_at_store' : prev));
     }
-  }, [fulfillmentType, paymentMethod]);
+  };
 
   const allStoreProducts = useMemo(() => {
     if (!data) return [];
@@ -597,6 +618,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (orderBusy || orderLockRef.current) return;
     setOrderError(null);
     const validationError = validateStorefrontCheckoutInput({
       itemCount: cartLines.length,
@@ -632,6 +654,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
     // Isolated Owner Draft/Paused Preview Test Checkout: never touches real orders, stock, ledger, P&L, or notifications
     if (isDraftTestCheckout && data) {
+      orderLockRef.current = true;
       setOrderBusy(true);
       try {
         const testOrder = buildDraftPreviewTestOrder({
@@ -672,6 +695,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
         setShowCheckout(false);
         setOrderNotes('');
       } finally {
+        orderLockRef.current = false;
         setOrderBusy(false);
       }
       return;
@@ -682,6 +706,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
       return;
     }
 
+    orderLockRef.current = true;
     setOrderBusy(true);
     try {
       const idempotencyKey =
@@ -728,12 +753,14 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
     } catch (err) {
       setOrderError(err instanceof Error ? err.message : 'Unable to place order.');
     } finally {
+      orderLockRef.current = false;
       setOrderBusy(false);
     }
   };
 
   const handleTrackOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (trackBusy || trackLockRef.current) return;
     setTrackError(null);
     setTrackedOrder(null);
     if (!trackCode.trim() || (!trackToken.trim() && trackPhone.replace(/\D/g, '').length < 4)) {
@@ -755,6 +782,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
       }
     }
 
+    trackLockRef.current = true;
     setTrackBusy(true);
     try {
       const query = trackToken.trim()
@@ -772,6 +800,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
     } catch (err) {
       setTrackError(err instanceof Error ? err.message : 'Order not found.');
     } finally {
+      trackLockRef.current = false;
       setTrackBusy(false);
     }
   };
@@ -790,13 +819,13 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
   if (loading) {
     return (
-      <div className="min-h-screen vv-page-canvas p-4 sm:p-8">
+      <div className="min-h-screen vv-page-canvas p-4 sm:p-8" aria-busy="true" aria-label="Loading Mini Storefront">
         <div className="max-w-6xl mx-auto space-y-6">
-          <div className="h-16 rounded-2xl vv-surface-3d animate-pulse" />
-          <div className="h-44 rounded-3xl vv-surface-3d animate-pulse" />
+          <div className="h-16 rounded-2xl vv-skeleton" />
+          <div className="h-44 rounded-3xl vv-skeleton" />
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
             {[1, 2, 3, 4, 5, 6].map((n) => (
-              <div key={n} className="h-72 rounded-2xl vv-surface-3d animate-pulse" />
+              <div key={n} className="h-72 rounded-2xl vv-skeleton" />
             ))}
           </div>
         </div>
@@ -2084,21 +2113,23 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                         <div className="inline-flex items-center gap-1 border border-amber-300 rounded-lg px-1 py-0.5">
                           <button
                             type="button"
+                            aria-label={`Decrease quantity for ${l.product.name}`}
                             onClick={() =>
                               setProductCartQty(l.product.id, l.quantity - 1, l.product.availableStock)
                             }
-                            className="p-1 text-[#291D14]"
+                            className="p-1.5 min-w-[30px] min-h-[30px] inline-flex items-center justify-center text-[#291D14] hover:bg-amber-100 rounded"
                           >
                             <Minus className="w-3 h-3" />
                           </button>
                           <span className="font-mono font-bold px-1 tabular-nums">{l.quantity}</span>
                           <button
                             type="button"
+                            aria-label={`Increase quantity for ${l.product.name}`}
                             disabled={l.quantity >= l.product.availableStock}
                             onClick={() =>
                               setProductCartQty(l.product.id, l.quantity + 1, l.product.availableStock)
                             }
-                            className="p-1 text-[#291D14] disabled:opacity-40"
+                            className="p-1.5 min-w-[30px] min-h-[30px] inline-flex items-center justify-center text-[#291D14] hover:bg-amber-100 rounded disabled:opacity-40"
                           >
                             <Plus className="w-3 h-3" />
                           </button>
@@ -2108,8 +2139,9 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                         </span>
                         <button
                           type="button"
+                          aria-label={`Remove ${l.product.name}`}
                           onClick={() => setProductCartQty(l.product.id, 0, l.product.availableStock)}
-                          className="p-1 text-red-600 hover:bg-red-50 rounded"
+                          className="p-1.5 min-w-[32px] min-h-[32px] inline-flex items-center justify-center text-red-600 hover:bg-red-50 rounded"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -2129,7 +2161,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                         value={custName}
                         onChange={(e) => setCustName(e.target.value)}
                         placeholder="Ramesh Patil"
-                        className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+                        className="w-full px-3 py-2 min-h-[42px] bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
                       />
                     </div>
                     <div>
@@ -2140,7 +2172,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                         value={custPhone}
                         onChange={(e) => setCustPhone(e.target.value)}
                         placeholder="98XXXXXXXX"
-                        className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+                        className="w-full px-3 py-2 min-h-[42px] bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
                       />
                     </div>
                   </div>
@@ -2152,7 +2184,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                       value={custEmail}
                       onChange={(e) => setCustEmail(e.target.value)}
                       placeholder="customer@example.com"
-                      className="w-full px-3 py-2 bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
+                      className="w-full px-3 py-2 min-h-[42px] bg-[#FFFDF5] border border-amber-300/80 rounded-xl"
                     />
                   </div>
 
@@ -2163,8 +2195,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                         {allowPickup && (
                           <button
                             type="button"
-                            onClick={() => setFulfillmentType('pickup')}
-                            className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl border font-semibold ${
+                            onClick={() => selectFulfillmentType('pickup')}
+                            className={`flex items-center justify-center gap-1.5 py-2.5 min-h-[42px] px-2 rounded-xl border font-semibold ${
                               fulfillmentType === 'pickup'
                                 ? 'vv-amber-glow text-white border-transparent'
                                 : 'bg-[#FFFDF5] border-amber-300/80 text-[#3B2313]'
@@ -2177,8 +2209,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                         {allowDelivery && (
                           <button
                             type="button"
-                            onClick={() => setFulfillmentType('delivery')}
-                            className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl border font-semibold ${
+                            onClick={() => selectFulfillmentType('delivery')}
+                            className={`flex items-center justify-center gap-1.5 py-2.5 min-h-[42px] px-2 rounded-xl border font-semibold ${
                               fulfillmentType === 'delivery'
                                 ? 'vv-amber-glow text-white border-transparent'
                                 : 'bg-[#FFFDF5] border-amber-300/80 text-[#3B2313]'

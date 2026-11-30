@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Download, Loader2, Plus, Printer, Receipt, Trash2, Wallet, XCircle } from 'lucide-react';
 import type {
   AppModuleId,
@@ -38,8 +38,12 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
   onNavigate,
 }) => {
   const [busy, setBusy] = useState(false);
+  const [cancellingSaleId, setCancellingSaleId] = useState<string | null>(null);
+  const [cancellingExpenseId, setCancellingExpenseId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
+  const rowLocksRef = useRef(new Set<string>());
 
   // Sales form state
   const [lines, setLines] = useState<DraftLine[]>([
@@ -66,8 +70,18 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     setLines((prev) => prev.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
   };
 
+  const productMap = useMemo(
+    () => new Map(snapshot.products.map((p) => [p.id, p])),
+    [snapshot.products]
+  );
+
+  const activeExpenses = useMemo(
+    () => snapshot.expenses.filter((e) => e.status === 'active'),
+    [snapshot.expenses]
+  );
+
   const handleProductPick = (idx: number, prodId: string) => {
-    const p = snapshot.products.find((x) => x.id === prodId);
+    const p = productMap.get(prodId);
     if (!p) {
       updateLine(idx, { productId: '' });
       return;
@@ -80,7 +94,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     });
   };
 
-  const computeDraftNet = () => {
+  const draftNet = useMemo(() => {
     try {
       const gross = lines.reduce((sum, l) => {
         const q = Number(l.quantity) || 0;
@@ -95,10 +109,11 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     } catch {
       return 0;
     }
-  };
+  }, [lines, invoiceDiscount, taxAmount]);
 
   const handleCreateSale = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy || submitLockRef.current) return;
     setError(null);
     const validItems = lines
       .filter((l) => l.productName.trim() && Number(l.quantity) > 0 && Number(l.unitPrice) >= 0)
@@ -120,6 +135,7 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
       return;
     }
 
+    submitLockRef.current = true;
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -161,12 +177,15 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save sale.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleCancelSale = async (saleId: string) => {
-    setBusy(true);
+    if (rowLocksRef.current.has(saleId)) return;
+    rowLocksRef.current.add(saleId);
+    setCancellingSaleId(saleId);
     setError(null);
     setStatusMsg(null);
     try {
@@ -183,17 +202,20 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to cancel invoice.');
     } finally {
-      setBusy(false);
+      rowLocksRef.current.delete(saleId);
+      setCancellingSaleId((prev) => (prev === saleId ? null : prev));
     }
   };
 
   const handleCreateExpense = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy || submitLockRef.current) return;
     setError(null);
     if (!expTitle.trim() || Number(expAmount) <= 0) {
       setError('Expense title and a positive Rupee amount are required.');
       return;
     }
+    submitLockRef.current = true;
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -230,12 +252,15 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save expense.');
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleCancelExpense = async (id: string) => {
-    setBusy(true);
+    if (rowLocksRef.current.has(id)) return;
+    rowLocksRef.current.add(id);
+    setCancellingExpenseId(id);
     setError(null);
     setStatusMsg(null);
     try {
@@ -249,7 +274,8 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to cancel expense.');
     } finally {
-      setBusy(false);
+      rowLocksRef.current.delete(id);
+      setCancellingExpenseId((prev) => (prev === id ? null : prev));
     }
   };
 
@@ -321,7 +347,6 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
   };
 
   if (mode === 'sales') {
-    const draftNet = computeDraftNet();
     return (
       <div className="space-y-6">
         {error && (
@@ -624,11 +649,15 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
                           <button
                             type="button"
                             onClick={() => handleCancelSale(sale.id)}
-                            disabled={busy}
-                            className="inline-flex items-center gap-1 text-red-600 hover:underline font-medium"
+                            disabled={cancellingSaleId === sale.id}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-red-600 hover:bg-red-50 rounded-md font-medium disabled:opacity-60"
                           >
-                            <XCircle className="w-3.5 h-3.5" />
-                            <span>Cancel</span>
+                            {cancellingSaleId === sale.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <XCircle className="w-3.5 h-3.5" />
+                            )}
+                            <span>{cancellingSaleId === sale.id ? 'Cancelling...' : 'Cancel'}</span>
                           </button>
                         )}
                       </td>
@@ -644,7 +673,6 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
   }
 
   // EXPENSES MODE
-  const activeExpenses = snapshot.expenses.filter((e) => e.status === 'active');
   return (
     <div className="space-y-6">
       {error && (
@@ -798,10 +826,11 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
                       <button
                         type="button"
                         onClick={() => handleCancelExpense(exp.id)}
-                        disabled={busy}
-                        className="text-red-600 hover:underline font-medium"
+                        disabled={cancellingExpenseId === exp.id}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-red-600 hover:bg-red-50 rounded-md font-medium disabled:opacity-60"
                       >
-                        Cancel
+                        {cancellingExpenseId === exp.id && <Loader2 className="w-3 h-3 animate-spin" />}
+                        <span>{cancellingExpenseId === exp.id ? 'Cancelling...' : 'Cancel'}</span>
                       </button>
                     </td>
                   </tr>
