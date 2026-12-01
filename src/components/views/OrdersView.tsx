@@ -26,7 +26,7 @@ import type {
   StorefrontOrderStatus,
 } from '../../../shared/types.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
-import { apiFetchJson } from '../../lib/api.ts';
+import { apiFetchJson, resolveApiAssetUrl } from '../../lib/api.ts';
 import { downloadOrderSlipPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
 import { resolveProductPrimaryImage } from '../../../shared/productImageCatalog.ts';
 
@@ -439,7 +439,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                 <div className="flex items-center gap-2">
                                   {hasImg ? (
                                     <img
-                                      src={itemImgUrl}
+                                      src={resolveApiAssetUrl(itemImgUrl)}
                                       alt={it.productName}
                                       referrerPolicy="no-referrer"
                                       onError={() => setBrokenImages((prev) => ({ ...prev, [it.id]: true }))}

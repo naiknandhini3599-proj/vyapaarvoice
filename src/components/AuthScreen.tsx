@@ -24,7 +24,8 @@ import {
   isEmbeddedFrame,
   mapAuthError,
 } from '../lib/authHelpers.ts';
-import { getSupabaseBrowserClient, isSupabaseClientConfigured } from '../lib/supabase.ts';
+import { resolveApiRequestUrl } from '../lib/api.ts';
+import { getSupabaseBrowserClient, getSupabaseRuntimeConfigState, isSupabaseClientConfigured } from '../lib/supabase.ts';
 import { VyapaarLogo } from './VyapaarLogo.tsx';
 
 export type AuthView = 'login' | 'register' | 'forgot' | 'recovery';
@@ -33,6 +34,9 @@ interface AuthScreenProps {
   language: LanguageCode;
   onLanguageChange: (lang: LanguageCode) => void;
   diagnostics: SystemDiagnostics | null;
+  diagnosticsStatus?: 'checking' | 'connected' | 'error';
+  diagnosticsError?: string | null;
+  onRetryDiagnostics?: () => void;
   initialView?: AuthView;
   externalBannerMsg?: string | null;
   externalInfoMsg?: string | null;
@@ -50,6 +54,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   language,
   onLanguageChange,
   diagnostics,
+  diagnosticsStatus,
+  diagnosticsError,
+  onRetryDiagnostics,
   initialView = 'login',
   externalBannerMsg,
   externalInfoMsg,
@@ -86,6 +93,92 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const t = TRANSLATIONS[language];
   const supabaseReady = isSupabaseClientConfigured();
+  const runtimeCfgState = getSupabaseRuntimeConfigState();
+
+  const browserVoiceCaps = (() => {
+    const isSecure = typeof window === 'undefined' ? true : Boolean(window.isSecureContext);
+    const hasMicMedia =
+      typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
+    const hasSpeechRecognition =
+      typeof window !== 'undefined' &&
+      Boolean(
+        (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+          .SpeechRecognition ||
+          (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+            .webkitSpeechRecognition
+      );
+    return { isSecure, hasMicMedia, hasSpeechRecognition };
+  })();
+
+  const isCheckingBackend = diagnosticsStatus === 'checking' && !diagnostics;
+  const backendError = diagnosticsStatus === 'error' && !diagnostics;
+
+  const authStatusInfo = (() => {
+    if (isCheckingBackend && !supabaseReady) {
+      return { label: 'Checking...', healthy: false };
+    }
+    if (supabaseReady) {
+      if (diagnostics?.supabaseAuthReachable === false) {
+        return { label: 'Service Unavailable', healthy: false };
+      }
+      if (diagnostics?.supabaseAuthReachable === true) {
+        return { label: 'Connected', healthy: true };
+      }
+      if (backendError) {
+        return { label: 'Connected (Backend Unreachable)', healthy: false };
+      }
+      return { label: 'Connected', healthy: true };
+    }
+    if (backendError || runtimeCfgState.status === 'error') {
+      return { label: 'Service Unavailable', healthy: false };
+    }
+    return { label: 'Configuration Missing', healthy: false };
+  })();
+
+  const dbStatusInfo = (() => {
+    if (isCheckingBackend) {
+      return { label: 'Checking...', healthy: false };
+    }
+    if (!diagnostics) {
+      return { label: 'Service Unavailable', healthy: false };
+    }
+    if (diagnostics.databaseReady || diagnostics.supabaseSchemaReady) {
+      return { label: 'Connected', healthy: true };
+    }
+    if (diagnostics.activeDatabaseBackend === 'mongodb') {
+      return diagnostics.mongodb?.configured
+        ? { label: 'Service Unavailable', healthy: false }
+        : { label: 'Configuration Missing', healthy: false };
+    }
+    if (!diagnostics.supabaseAdminConfigured || (diagnostics.missingTables && diagnostics.missingTables.length > 0)) {
+      return { label: 'Configuration Missing', healthy: false };
+    }
+    return { label: 'Service Unavailable', healthy: false };
+  })();
+
+  const aiVoiceStatusInfo = (() => {
+    if (isCheckingBackend) {
+      return { label: 'Checking...', healthy: false };
+    }
+    if (!diagnostics) {
+      return { label: 'Service Unavailable', healthy: false };
+    }
+    if (!diagnostics.geminiConfigured) {
+      return {
+        label: browserVoiceCaps.hasSpeechRecognition && browserVoiceCaps.isSecure
+          ? 'Browser Voice Only · AI Configuration Missing'
+          : 'Configuration Missing',
+        healthy: false,
+      };
+    }
+    if (!browserVoiceCaps.isSecure) {
+      return { label: 'Connected · HTTPS Required for Mic', healthy: true };
+    }
+    if (browserVoiceCaps.hasMicMedia || browserVoiceCaps.hasSpeechRecognition) {
+      return { label: 'Connected · Mic & AI Ready', healthy: true };
+    }
+    return { label: 'Connected · Text & Audio Upload', healthy: true };
+  })();
 
   useEffect(() => {
     setView(initialView);
@@ -310,7 +403,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     submittingRef.current = true;
     setBusy(true);
     try {
-      const regRes = await fetch('/api/auth/register', {
+      const regRes = await fetch(resolveApiRequestUrl('/api/auth/register'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -597,38 +690,46 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
             {/* Live Environment Readiness */}
             <div className="mt-6 pt-5 border-t border-amber-400/40 space-y-2.5 text-xs">
-              <div className="font-semibold text-[#7C2D12] flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-orange-600" />
-                <span>Platform Connection Status</span>
+              <div className="font-semibold text-[#7C2D12] flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-orange-600" />
+                  <span>Platform Connection Status</span>
+                </span>
+                {onRetryDiagnostics && (backendError || !dbStatusInfo.healthy || !authStatusInfo.healthy) && (
+                  <button
+                    type="button"
+                    onClick={onRetryDiagnostics}
+                    className="text-[11px] font-semibold text-[#9A3412] underline hover:text-[#291D14]"
+                  >
+                    Retry check
+                  </button>
+                )}
               </div>
               <div className="space-y-1.5 text-[#432818]">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span>Account Authentication</span>
-                  <span className={supabaseReady ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'}>
-                    {supabaseReady ? 'Ready' : 'Setup Needed'}
+                  <span className={authStatusInfo.healthy ? 'text-emerald-800 font-semibold' : 'text-orange-700 font-semibold'}>
+                    {authStatusInfo.label}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span>Cloud Business Database</span>
-                  <span
-                    className={
-                      diagnostics?.supabaseSchemaReady ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'
-                    }
-                  >
-                    {diagnostics?.supabaseSchemaReady ? 'Ready' : 'Setup Pending'}
+                  <span className={dbStatusInfo.healthy ? 'text-emerald-800 font-semibold' : 'text-orange-700 font-semibold'}>
+                    {dbStatusInfo.label}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span>Voice &amp; AI Co-Pilot</span>
-                  <span
-                    className={
-                      diagnostics?.geminiConfigured ? 'text-[#9A3412] font-semibold' : 'text-orange-700 font-semibold'
-                    }
-                  >
-                    {diagnostics?.geminiConfigured ? 'Ready' : 'Unavailable'}
+                  <span className={aiVoiceStatusInfo.healthy ? 'text-emerald-800 font-semibold' : 'text-orange-700 font-semibold'}>
+                    {aiVoiceStatusInfo.label}
                   </span>
                 </div>
               </div>
+              {backendError && diagnosticsError && (
+                <div className="text-[11px] text-[#7C2D12] bg-[#FFFDF5]/80 border border-amber-300/70 rounded-xl px-3 py-2">
+                  Backend service check unavailable: {diagnosticsError}
+                </div>
+              )}
             </div>
           </div>
 

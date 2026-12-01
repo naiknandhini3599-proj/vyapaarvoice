@@ -46,7 +46,7 @@ import { NotificationSettingsSection } from '../NotificationSettingsSection.tsx'
 import { CircularClockTimePicker } from '../CircularClockTimePicker.tsx';
 import { SUPPORTED_LANGUAGES, type TranslationPack } from '../../i18n/translations.ts';
 import { resolveProductPrimaryImage } from '../../../shared/productImageCatalog.ts';
-import { apiFetchJson } from '../../lib/api.ts';
+import { apiFetchJson, resolveApiAssetUrl, resolveApiRequestUrl } from '../../lib/api.ts';
 import {
   buildAppRoutePath,
   getPublicStorefrontOrigin,
@@ -85,6 +85,8 @@ interface CardStorefrontOpsViewProps {
   onLanguageChange: (lang: LanguageCode) => void;
   t: TranslationPack;
   diagnostics: SystemDiagnostics | null;
+  diagnosticsStatus?: 'checking' | 'connected' | 'error';
+  onRetryDiagnostics?: () => void;
   apiHeaders: Record<string, string>;
   onSnapshotUpdate: (snap: BusinessWorkspaceSnapshot) => void;
   onOpenPublicStore: (slug: string, opts?: { preview?: boolean }) => void;
@@ -103,6 +105,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
   onLanguageChange,
   t,
   diagnostics,
+  diagnosticsStatus,
+  onRetryDiagnostics,
   apiHeaders,
   onSnapshotUpdate,
   onOpenPublicStore,
@@ -249,8 +253,8 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     setCheckingPublicUrl(true);
     try {
       const [cfgRes, statusRes] = await Promise.all([
-        fetch('/api/public-config', { cache: 'no-store' }),
-        fetch(`/api/public/url-status${bypassCache ? '?refresh=1' : ''}`, { cache: 'no-store' }),
+        fetch(resolveApiRequestUrl('/api/public-config'), { cache: 'no-store' }),
+        fetch(resolveApiRequestUrl(`/api/public/url-status${bypassCache ? '?refresh=1' : ''}`), { cache: 'no-store' }),
       ]);
       if (cfgRes.ok) {
         const cfg = (await cfgRes.json().catch(() => null)) as {
@@ -1120,7 +1124,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <div className="flex items-center gap-3 min-w-0">
                 {logoUrl ? (
                   <img
-                    src={logoUrl}
+                    src={resolveApiAssetUrl(logoUrl)}
                     alt={`${snapshot.business.name} logo`}
                     referrerPolicy="no-referrer"
                     className="w-12 h-12 rounded-xl object-cover border border-amber-300 shrink-0"
@@ -1171,7 +1175,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <div className="flex items-center gap-3 min-w-0">
                 {coverImageUrl ? (
                   <img
-                    src={coverImageUrl}
+                    src={resolveApiAssetUrl(coverImageUrl)}
                     alt={`${snapshot.business.name} cover banner`}
                     referrerPolicy="no-referrer"
                     className="w-20 h-12 rounded-xl object-cover border border-amber-300 shrink-0"
@@ -1389,7 +1393,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               {coverImageUrl && (
                 <div className="-mx-2 -mt-2 mb-1 overflow-hidden rounded-2xl border border-current/15 max-h-36">
                   <img
-                    src={coverImageUrl}
+                    src={resolveApiAssetUrl(coverImageUrl)}
                     alt={`${snapshot.business.name} banner`}
                     referrerPolicy="no-referrer"
                     className="w-full h-32 object-cover"
@@ -1400,7 +1404,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
               <div className="flex items-start gap-3.5">
                 {logoUrl ? (
                   <img
-                    src={logoUrl}
+                    src={resolveApiAssetUrl(logoUrl)}
                     alt={`${snapshot.business.name} logo`}
                     referrerPolicy="no-referrer"
                     className="w-14 h-14 rounded-2xl object-cover border border-current/25 shrink-0 bg-white/80"
@@ -1761,7 +1765,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                   <div className="flex items-center gap-3 min-w-0">
                     {resolvedImg.url ? (
                       <img
-                        src={resolvedImg.url}
+                        src={resolveApiAssetUrl(resolvedImg.url)}
                         alt={p.name}
                         referrerPolicy="no-referrer"
                         className="w-11 h-11 rounded-lg object-cover border border-amber-200 shrink-0"
@@ -2822,27 +2826,82 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
         )}
 
         <div className="pt-4 border-t border-amber-200/60 space-y-2.5 text-xs">
-          <div className="font-bold text-[#291D14]">Environment &amp; Database Diagnostics</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold text-[#291D14]">Environment &amp; Database Diagnostics</div>
+            {onRetryDiagnostics && (
+              <button
+                type="button"
+                onClick={onRetryDiagnostics}
+                className="text-[11px] font-semibold text-[#9A3412] underline hover:text-[#291D14]"
+              >
+                Recheck Services
+              </button>
+            )}
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between">
+            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between gap-2">
               <span>Supabase Auth</span>
-              <span className="font-semibold text-orange-700">
-                {diagnostics?.supabaseConfigured ? 'Connected' : 'Missing'}
+              <span
+                className={`font-semibold ${
+                  diagnostics?.supabaseConfigured && diagnostics?.supabaseAuthReachable !== false
+                    ? 'text-emerald-700'
+                    : 'text-orange-700'
+                }`}
+              >
+                {diagnosticsStatus === 'checking' && !diagnostics
+                  ? 'Checking...'
+                  : !diagnostics
+                    ? 'Service Unavailable'
+                    : !diagnostics.supabaseConfigured
+                      ? 'Configuration Missing'
+                      : diagnostics.supabaseAuthReachable === false
+                        ? 'Service Unavailable'
+                        : 'Connected'}
               </span>
             </div>
-            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between">
-              <span>PostgreSQL Schema</span>
-              <span className="font-semibold text-orange-700">
-                {diagnostics?.supabaseSchemaReady ? 'Ready' : 'Migration Needed'}
+            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between gap-2">
+              <span>
+                {diagnostics?.activeDatabaseBackend === 'mongodb' ? 'MongoDB Database' : 'PostgreSQL Schema'}
+              </span>
+              <span
+                className={`font-semibold ${
+                  diagnostics?.databaseReady || diagnostics?.supabaseSchemaReady
+                    ? 'text-emerald-700'
+                    : 'text-orange-700'
+                }`}
+              >
+                {diagnosticsStatus === 'checking' && !diagnostics
+                  ? 'Checking...'
+                  : !diagnostics
+                    ? 'Service Unavailable'
+                    : diagnostics.databaseReady || diagnostics.supabaseSchemaReady
+                      ? 'Connected'
+                      : diagnostics.activeDatabaseBackend === 'mongodb'
+                        ? diagnostics.mongodb?.configured
+                          ? 'Service Unavailable'
+                          : 'Configuration Missing'
+                        : !diagnostics.supabaseAdminConfigured || (diagnostics.missingTables?.length ?? 0) > 0
+                          ? 'Configuration Missing'
+                          : 'Service Unavailable'}
               </span>
             </div>
-            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between">
+            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between gap-2">
               <span>Gemini AI &amp; Voice</span>
-              <span className="font-semibold text-orange-700">
-                {diagnostics?.geminiConfigured ? 'Connected' : 'Missing'}
+              <span
+                className={`font-semibold ${
+                  diagnostics?.geminiConfigured ? 'text-emerald-700' : 'text-orange-700'
+                }`}
+              >
+                {diagnosticsStatus === 'checking' && !diagnostics
+                  ? 'Checking...'
+                  : !diagnostics
+                    ? 'Service Unavailable'
+                    : diagnostics.geminiConfigured
+                      ? 'Connected'
+                      : 'Configuration Missing'}
               </span>
             </div>
-            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between">
+            <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between gap-2">
               <span>Background Web Push</span>
               <span
                 className={`font-semibold ${
@@ -2854,11 +2913,15 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 }`}
                 title={diagnostics?.pushError || undefined}
               >
-                {diagnostics?.pushStatus === 'configuration_error'
-                  ? 'Config Error'
-                  : diagnostics?.vapidPublicKeyConfigured
-                    ? 'Ready'
-                    : 'Not Set'}
+                {diagnosticsStatus === 'checking' && !diagnostics
+                  ? 'Checking...'
+                  : !diagnostics
+                    ? 'Service Unavailable'
+                    : diagnostics.pushStatus === 'configuration_error'
+                      ? 'Config Error'
+                      : diagnostics.vapidPublicKeyConfigured
+                        ? 'Connected'
+                        : 'Configuration Missing'}
               </span>
             </div>
             <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between sm:col-span-2 lg:col-span-4">

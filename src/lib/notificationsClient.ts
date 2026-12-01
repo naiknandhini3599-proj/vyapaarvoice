@@ -4,7 +4,7 @@ import type {
   NotificationPreferences,
   PushSubscriptionDevice,
 } from '../../shared/types.ts';
-import { apiFetchJson } from './api.ts';
+import { apiFetchJson, resolveApiRequestUrl } from './api.ts';
 
 export async function fetchNotifications(
   apiHeaders: Record<string, string>,
@@ -179,7 +179,7 @@ export function connectNotificationStream(handlers: NotificationStreamHandlers):
     if (closed) return;
     currentController = new AbortController();
     try {
-      const response = await fetch('/api/notifications/stream', {
+      const response = await fetch(resolveApiRequestUrl('/api/notifications/stream'), {
         method: 'GET',
         headers: {
           Accept: 'text/event-stream',

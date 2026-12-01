@@ -327,11 +327,48 @@ export function createApp(options: CreateAppOptions = {}) {
 
   const ADMIN_SESSION_SIGNING_KEY = crypto.randomBytes(32);
 
-  function getAllowedOrigins(): string[] {
-    const origins = (process.env.ALLOWED_ORIGINS || '')
+  const SHARED_MULTI_TENANT_SUFFIXES = new Set([
+    'vercel.app',
+    'onrender.com',
+    'netlify.app',
+    'pages.dev',
+    'github.io',
+    'herokuapp.com',
+    'fly.dev',
+    'run.app',
+    'web.app',
+    'firebaseapp.com',
+  ]);
+
+  function compileAllowedOriginPattern(rawPattern: string): RegExp | null {
+    const trimmed = rawPattern.trim().replace(/\/+$/, '');
+    if (!trimmed || trimmed === '*' || !trimmed.includes('*')) return null;
+    try {
+      const placeholder = trimmed.replace(/\*/g, 'wildlabel');
+      const parsed = new URL(placeholder);
+      if (parsed.protocol !== 'https:' || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+        return null;
+      }
+      const origWithoutScheme = trimmed.slice('https://'.length);
+      const [hostPattern] = origWithoutScheme.split(':');
+      if (!hostPattern || hostPattern === '*' || hostPattern.startsWith('*.')) {
+        const bareDomain = hostPattern.startsWith('*.') ? hostPattern.slice(2).toLowerCase() : '';
+        if (!bareDomain || !bareDomain.includes('.') || SHARED_MULTI_TENANT_SUFFIXES.has(bareDomain)) {
+          return null;
+        }
+      }
+      const escaped = trimmed.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[a-z0-9-]+');
+      return new RegExp(`^${escaped}$`, 'i');
+    } catch {
+      return null;
+    }
+  }
+
+  function getAllowedOrigins(): { exact: string[]; patterns: RegExp[] } {
+    const exact = (process.env.ALLOWED_ORIGINS || '')
       .split(',')
       .map((o) => o.trim().replace(/\/+$/, ''))
-      .filter(Boolean);
+      .filter((o) => Boolean(o) && !o.includes('*'));
     const configuredUrls = [
       process.env.PUBLIC_APP_URL,
       process.env.APP_URL,
@@ -340,11 +377,18 @@ export function createApp(options: CreateAppOptions = {}) {
     ];
     for (const raw of configuredUrls) {
       const sanitized = sanitizeConfiguredAppUrl(raw);
-      if (sanitized && !origins.includes(sanitized)) {
-        origins.push(sanitized);
+      if (sanitized && !exact.includes(sanitized)) {
+        exact.push(sanitized);
       }
     }
-    return origins;
+    const patternSources = [
+      ...(process.env.ALLOWED_ORIGIN_PATTERNS || '').split(','),
+      ...(process.env.ALLOWED_ORIGINS || '').split(',').filter((o) => o.includes('*')),
+    ];
+    const patterns = patternSources
+      .map((p) => compileAllowedOriginPattern(p))
+      .filter((re): re is RegExp => Boolean(re));
+    return { exact, patterns };
   }
 
   app.use((req, res, next) => {
@@ -352,20 +396,25 @@ export function createApp(options: CreateAppOptions = {}) {
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     const origin = req.headers.origin;
     if (origin) {
+      res.setHeader('Vary', 'Origin');
       const cleanOrigin = origin.replace(/\/+$/, '');
       const hostHeader = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
       const protoHeader = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
       const requestOrigin = hostHeader ? `${protoHeader}://${hostHeader}`.replace(/\/+$/, '') : '';
       const allowed = getAllowedOrigins();
-      if ((requestOrigin && cleanOrigin === requestOrigin) || allowed.includes(cleanOrigin)) {
-        res.setHeader('Vary', 'Origin');
+      const isAllowed =
+        Boolean(requestOrigin && cleanOrigin === requestOrigin) ||
+        allowed.exact.includes(cleanOrigin) ||
+        allowed.patterns.some((re) => re.test(cleanOrigin));
+      if (isAllowed) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, X-Demo-Mode, X-Business-Id, X-Admin-Token, Idempotency-Key'
+          'Content-Type, Authorization, X-Demo-Mode, X-Business-Id, X-Admin-Token, Idempotency-Key, X-Requested-With, Cache-Control, Pragma, Accept'
         );
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Max-Age', '86400');
       }
     }
     if (req.method === 'OPTIONS') {

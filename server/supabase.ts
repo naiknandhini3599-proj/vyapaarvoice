@@ -240,6 +240,57 @@ export async function verifyPublicStorefrontReachability(
         reason: `Public endpoint requires authentication (HTTP ${res.status}). Enable unauthenticated public access on your hosting service.`,
         checkedAt,
       };
+    } else if (res.status === 404) {
+      // On split deployments (e.g. Vercel frontend + Render API backend), PUBLIC_APP_URL hosts static SPA assets
+      // while /api/* lives on the Render origin. Probe the static PWA manifest / app shell to confirm unauthenticated VyapaarVoice access.
+      const manifestRes = await fetchImpl(`${resolved.url}/manifest.webmanifest`, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { Accept: 'application/manifest+json, application/json' },
+      }).catch(() => null);
+
+      const manifestText = manifestRes && manifestRes.ok ? await manifestRes.text().catch(() => '') : '';
+      if (manifestRes && manifestRes.ok && /vyapaarvoice/i.test(manifestText)) {
+        result = {
+          publicAppUrl: resolved.url,
+          source: resolved.source,
+          isPublicHost: true,
+          externallyAccessible: true,
+          statusCode: manifestRes.status,
+          reason: 'Verified externally accessible over HTTPS without login (split frontend + API deployment).',
+          checkedAt,
+        };
+      } else {
+        const rootRes = await fetchImpl(`${resolved.url}/`, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: { Accept: 'text/html' },
+        }).catch(() => null);
+        const rootText = rootRes && rootRes.ok ? await rootRes.text().catch(() => '') : '';
+        if (rootRes && rootRes.ok && /vyapaarvoice/i.test(rootText)) {
+          result = {
+            publicAppUrl: resolved.url,
+            source: resolved.source,
+            isPublicHost: true,
+            externallyAccessible: true,
+            statusCode: rootRes.status,
+            reason: 'Verified externally accessible over HTTPS without login (split frontend + API deployment).',
+            checkedAt,
+          };
+        } else {
+          result = {
+            publicAppUrl: resolved.url,
+            source: resolved.source,
+            isPublicHost: true,
+            externallyAccessible: false,
+            statusCode: res.status,
+            reason: `Public URL health check returned HTTP ${res.status}.`,
+            checkedAt,
+          };
+        }
+      }
     } else if (!res.ok) {
       result = {
         publicAppUrl: resolved.url,

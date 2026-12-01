@@ -281,14 +281,16 @@ export function getOAuthCallbackUrl(extraQuery = ''): string | undefined {
   return `${origin}${getAppPathPrefix()}/auth/callback${extraQuery}`;
 }
 
-export function getEmailVerificationRedirectUrl(): string | undefined {
-  const origin = getCanonicalAppOrigin();
+export function getEmailVerificationRedirectUrl(windowOriginOverride?: string): string | undefined {
+  const active = getActiveBrowserOrigin(windowOriginOverride);
+  const origin = (active && isPublicHttpsOrigin(active) ? active : undefined) || getCanonicalAppOrigin(windowOriginOverride);
   if (!origin) return undefined;
   return `${origin}${getAppPathPrefix()}/auth/callback`;
 }
 
-export function getPasswordResetRedirectUrl(): string | undefined {
-  const origin = getCanonicalAppOrigin();
+export function getPasswordResetRedirectUrl(windowOriginOverride?: string): string | undefined {
+  const active = getActiveBrowserOrigin(windowOriginOverride);
+  const origin = (active && isPublicHttpsOrigin(active) ? active : undefined) || getCanonicalAppOrigin(windowOriginOverride);
   if (!origin) return undefined;
   return `${origin}${getAppPathPrefix()}/reset-password`;
 }

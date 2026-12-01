@@ -17,23 +17,42 @@ export class ApiRequestError extends Error {
   }
 }
 
-function getConfiguredApiBaseUrl(): string {
+export function getConfiguredApiBaseUrl(apiBaseOverride?: string): string {
   try {
     const metaEnv = (import.meta as unknown as { env?: Record<string, unknown> })?.env;
-    const raw = typeof metaEnv?.VITE_API_BASE_URL === 'string' ? metaEnv.VITE_API_BASE_URL.trim() : '';
+    const raw =
+      typeof apiBaseOverride === 'string'
+        ? apiBaseOverride.trim()
+        : typeof metaEnv?.VITE_API_BASE_URL === 'string'
+          ? metaEnv.VITE_API_BASE_URL.trim()
+          : '';
     if (!raw) return '';
-    return raw.replace(/\/+$/, '');
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`;
   } catch {
     return '';
   }
 }
 
-export function resolveApiRequestUrl(url: string): string {
+export function resolveApiRequestUrl(url: string, apiBaseOverride?: string): string {
   if (/^https?:\/\//i.test(url)) return url;
-  const base = getConfiguredApiBaseUrl();
+  const base = getConfiguredApiBaseUrl(apiBaseOverride);
   if (!base) return url;
   const normalizedPath = url.startsWith('/') ? url : `/${url}`;
   return `${base}${normalizedPath}`;
+}
+
+export function resolveApiAssetUrl(url: string, apiBaseOverride?: string): string;
+export function resolveApiAssetUrl(url?: string | null, apiBaseOverride?: string): string | undefined;
+export function resolveApiAssetUrl(url?: string | null, apiBaseOverride?: string): string | undefined {
+  if (!url) return undefined;
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  return trimmed.startsWith('/api/') ? resolveApiRequestUrl(trimmed, apiBaseOverride) : trimmed;
 }
 
 export function isServerStartingHtml(body: string): boolean {

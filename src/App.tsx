@@ -391,6 +391,8 @@ export function App() {
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
+  const [diagnosticsStatus, setDiagnosticsStatus] = useState<'checking' | 'connected' | 'error'>('checking');
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
 
   const [requestedBusinessId, setRequestedBusinessId] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -566,14 +568,27 @@ export function App() {
     [refreshOutboxList]
   );
 
-  const loadDiagnostics = useCallback(async () => {
+  const loadDiagnostics = useCallback(async (refresh = false) => {
+    setDiagnosticsStatus('checking');
+    setDiagnosticsError(null);
     try {
-      const diag = await apiFetchJson<SystemDiagnostics>('/api/diagnostics');
+      const diag = await apiFetchJson<SystemDiagnostics>(
+        refresh ? '/api/diagnostics?refresh=1' : '/api/diagnostics'
+      );
       setDiagnostics(diag);
-    } catch {
-      // Non-fatal diagnostic check
+      setDiagnosticsStatus('connected');
+    } catch (err) {
+      setDiagnosticsStatus('error');
+      setDiagnosticsError(
+        err instanceof Error ? err.message : 'Unable to reach backend diagnostics service.'
+      );
     }
   }, []);
+
+  const handleRetryDiagnostics = useCallback(async () => {
+    await initSupabaseRuntimeConfig(true);
+    await loadDiagnostics(true);
+  }, [loadDiagnostics]);
 
   const loadWorkspace = useCallback(
     async (
@@ -1856,6 +1871,11 @@ export function App() {
           language={language}
           onLanguageChange={handleLanguageChange}
           diagnostics={diagnostics}
+          diagnosticsStatus={diagnosticsStatus}
+          diagnosticsError={diagnosticsError}
+          onRetryDiagnostics={() => {
+            void handleRetryDiagnostics();
+          }}
           initialView={authInitialView}
           externalBannerMsg={authBannerMsg}
           externalInfoMsg={authInfoMsg}
@@ -2070,6 +2090,10 @@ export function App() {
         onLanguageChange={handleLanguageChange}
         t={t}
         diagnostics={diagnostics}
+        diagnosticsStatus={diagnosticsStatus}
+        onRetryDiagnostics={() => {
+          void handleRetryDiagnostics();
+        }}
         apiHeaders={apiHeaders}
         onSnapshotUpdate={handleSnapshotUpdate}
         onOpenPublicStore={handleOpenPublicStore}

@@ -23,6 +23,18 @@ import {
   to24Hour,
 } from '../src/utils/clockTime.ts';
 import { isReminderDueNow } from '../src/utils/notifications.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { resolveApiAssetUrl, resolveApiRequestUrl } from '../src/lib/api.ts';
+import {
+  getEmailVerificationRedirectUrl,
+  getPasswordResetRedirectUrl,
+  setRuntimeAppUrl,
+} from '../src/lib/authHelpers.ts';
+import {
+  clearPublicUrlReachabilityCache,
+  verifyPublicStorefrontReachability,
+} from '../server/supabase.ts';
 
 function makeSupabaseUser(id: string, email: string, fullName = 'Shop Owner'): User {
   return {
@@ -294,3 +306,117 @@ test('Production CORS, security headers, and health endpoint behave safely behin
     else process.env.PUBLIC_APP_URL = prevPublicUrl;
   }
 });
+
+test('Vercel + Render dual deployment: API URL resolution, CORS preflight headers, scoped origin patterns, split storefront reachability, PKCE redirects & vercel.json', async () => {
+  // 1. Frontend API & uploaded asset URL resolution
+  assert.equal(
+    resolveApiRequestUrl('/api/public-config', 'https://vyapaarvoice-api.onrender.com/'),
+    'https://vyapaarvoice-api.onrender.com/api/public-config'
+  );
+  assert.equal(
+    resolveApiAssetUrl('/api/storage/file/biz1/logo.png', 'https://vyapaarvoice-api.onrender.com'),
+    'https://vyapaarvoice-api.onrender.com/api/storage/file/biz1/logo.png'
+  );
+  assert.equal(
+    resolveApiAssetUrl('/product-library/rice.svg', 'https://vyapaarvoice-api.onrender.com'),
+    '/product-library/rice.svg'
+  );
+  assert.equal(
+    resolveApiRequestUrl('/api/diagnostics', 'javascript:alert(1)'),
+    '/api/diagnostics'
+  );
+
+  // 2. PKCE redirects stay on the active Vercel HTTPS origin even when Render runtimeAppUrl differs
+  setRuntimeAppUrl('https://vyapaarvoice-api.onrender.com');
+  assert.equal(
+    getPasswordResetRedirectUrl('https://vyapaarvoice.vercel.app'),
+    'https://vyapaarvoice.vercel.app/reset-password'
+  );
+  assert.equal(
+    getEmailVerificationRedirectUrl('https://vyapaarvoice.vercel.app'),
+    'https://vyapaarvoice.vercel.app/auth/callback'
+  );
+
+  // 3. CORS preflight accepts X-Requested-With / Cache-Control / Pragma / Accept & scoped Vercel preview patterns while rejecting open PaaS wildcards
+  const prevAllowed = process.env.ALLOWED_ORIGINS;
+  const prevPatterns = process.env.ALLOWED_ORIGIN_PATTERNS;
+  const prevPublicUrl = process.env.PUBLIC_APP_URL;
+  process.env.PUBLIC_APP_URL = 'https://vyapaarvoice.vercel.app';
+  process.env.ALLOWED_ORIGINS = 'https://vyapaarvoice.vercel.app';
+  process.env.ALLOWED_ORIGIN_PATTERNS = 'https://vyapaarvoice-*.vercel.app,https://*.vercel.app,*';
+
+  const app = createApp({ isDbConfigured: () => false });
+  try {
+    await withTestServer(app, async (baseUrl) => {
+      const preflightRes = await fetch(`${baseUrl}/api/diagnostics`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://vyapaarvoice-git-main.vercel.app',
+          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Headers': 'Authorization, X-Requested-With, Cache-Control, X-Business-Id',
+        },
+      });
+      assert.equal(preflightRes.status, 204);
+      assert.equal(
+        preflightRes.headers.get('access-control-allow-origin'),
+        'https://vyapaarvoice-git-main.vercel.app'
+      );
+      const allowHeaders = (preflightRes.headers.get('access-control-allow-headers') || '').toLowerCase();
+      assert.ok(allowHeaders.includes('x-requested-with'));
+      assert.ok(allowHeaders.includes('cache-control'));
+      assert.ok(allowHeaders.includes('authorization'));
+      assert.ok(allowHeaders.includes('x-business-id'));
+      assert.ok(allowHeaders.includes('x-demo-mode'));
+
+      // Unrelated *.vercel.app project MUST NOT be matched by rejected open wildcard https://*.vercel.app or *
+      const unrelatedVercelRes = await fetch(`${baseUrl}/api/diagnostics`, {
+        headers: { Origin: 'https://attacker-other-app.vercel.app' },
+      });
+      assert.equal(unrelatedVercelRes.headers.get('access-control-allow-origin'), null);
+      assert.equal(unrelatedVercelRes.headers.get('vary'), 'Origin');
+    });
+
+    // 4. Split Vercel frontend storefront reachability probe succeeds when /api/health returns 404 and /manifest.webmanifest serves VyapaarVoice
+    clearPublicUrlReachabilityCache();
+    const splitResult = await verifyPublicStorefrontReachability(undefined, {
+      bypassCache: true,
+      fetchFn: (async (url: string | URL | Request) => {
+        const str = String(url);
+        if (str.endsWith('/api/health')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (str.endsWith('/manifest.webmanifest')) {
+          return new Response(
+            JSON.stringify({ name: 'VyapaarVoice — Voice Business Co-Pilot', short_name: 'VyapaarVoice' }),
+            { status: 200, headers: { 'content-type': 'application/manifest+json' } }
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+    assert.equal(splitResult.isPublicHost, true);
+    assert.equal(splitResult.externallyAccessible, true);
+    assert.equal(splitResult.publicAppUrl, 'https://vyapaarvoice.vercel.app');
+  } finally {
+    clearPublicUrlReachabilityCache();
+    if (prevAllowed === undefined) delete process.env.ALLOWED_ORIGINS;
+    else process.env.ALLOWED_ORIGINS = prevAllowed;
+    if (prevPatterns === undefined) delete process.env.ALLOWED_ORIGIN_PATTERNS;
+    else process.env.ALLOWED_ORIGIN_PATTERNS = prevPatterns;
+    if (prevPublicUrl === undefined) delete process.env.PUBLIC_APP_URL;
+    else process.env.PUBLIC_APP_URL = prevPublicUrl;
+  }
+
+  // 5. Verify vercel.json exists, outputs dist/, and does not rewrite /api/* to index.html
+  const vercelRaw = fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8');
+  const vercelCfg = JSON.parse(vercelRaw) as {
+    outputDirectory?: string;
+    rewrites?: Array<{ source: string; destination: string }>;
+  };
+  assert.equal(vercelCfg.outputDirectory, 'dist');
+  assert.ok(Array.isArray(vercelCfg.rewrites) && vercelCfg.rewrites.length > 0);
+  const spaRewrite = vercelCfg.rewrites![0];
+  assert.equal(spaRewrite.destination, '/index.html');
+  assert.ok(spaRewrite.source.includes('(?!api/'));
+});
+

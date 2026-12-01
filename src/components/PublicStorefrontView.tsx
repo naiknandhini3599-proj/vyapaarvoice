@@ -33,6 +33,7 @@ import type {
   StorefrontOrderRecord,
   StorefrontOrderStatus,
 } from '../../shared/types.ts';
+import { resolveApiAssetUrl, resolveApiRequestUrl } from '../lib/api.ts';
 import {
   buildAppRoutePath,
   getPublicStorefrontOrigin,
@@ -332,8 +333,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
     try {
       let verifiedOrigin = '';
       const [cfgRes, urlStatusRes] = await Promise.all([
-        fetch('/api/public-config', { cache: 'no-store' }),
-        fetch('/api/public/url-status', { cache: 'no-store' }),
+        fetch(resolveApiRequestUrl('/api/public-config'), { cache: 'no-store' }),
+        fetch(resolveApiRequestUrl('/api/public/url-status'), { cache: 'no-store' }),
       ]);
       if (cfgRes.ok) {
         const cfg = (await cfgRes.json()) as { appUrl?: string; publicAppUrl?: string };
@@ -388,7 +389,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
             : `/api/public/store/${encodeURIComponent(slug)}`;
 
         // Fetch storefront catalogue immediately without blocking on url-status probes
-        const res = await fetch(endpoint, {
+        const res = await fetch(resolveApiRequestUrl(endpoint), {
           headers:
             previewMode && hasOwnerAuth
               ? { Accept: 'application/json', ...authHeaders }
@@ -532,7 +533,9 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
           ? `token=${encodeURIComponent(cleanToken)}`
           : `phone=${encodeURIComponent(cleanPhone)}`;
         const res = await fetch(
-          `/api/public/store/${encodeURIComponent(slug)}/orders/${encodeURIComponent(cleanCode)}?${query}`,
+          resolveApiRequestUrl(
+            `/api/public/store/${encodeURIComponent(slug)}/orders/${encodeURIComponent(cleanCode)}?${query}`
+          ),
           { cache: 'no-store' }
         );
         const json = (await res.json().catch(() => ({}))) as {
@@ -822,7 +825,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `ord_${Date.now()}`;
-      const res = await fetch(`/api/public/store/${encodeURIComponent(slug)}/orders`, {
+      const res = await fetch(resolveApiRequestUrl(`/api/public/store/${encodeURIComponent(slug)}/orders`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -899,7 +902,9 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
         ? `token=${encodeURIComponent(trackToken.trim())}`
         : `phone=${encodeURIComponent(trackPhone.trim())}`;
       const res = await fetch(
-        `/api/public/store/${encodeURIComponent(slug)}/orders/${encodeURIComponent(trackCode.trim())}?${query}`,
+        resolveApiRequestUrl(
+          `/api/public/store/${encodeURIComponent(slug)}/orders/${encodeURIComponent(trackCode.trim())}?${query}`
+        ),
         { cache: 'no-store' }
       );
       const json = (await res.json().catch(() => ({}))) as {
@@ -953,7 +958,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
         <div className="vv-surface-3d rounded-3xl max-w-md w-full p-8 text-center space-y-5 border border-amber-300">
           {isSafeImageUrl(b.logoUrl) ? (
             <img
-              src={b.logoUrl}
+              src={resolveApiAssetUrl(b.logoUrl)}
               alt={b.name}
               referrerPolicy="no-referrer"
               className="w-16 h-16 rounded-2xl object-cover border border-amber-300 mx-auto"
@@ -1083,12 +1088,12 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
 
   const detailGallery = detailProduct ? buildProductImageGallery(detailProduct) : [];
   const resolveOrderItemImage = (item: { productId?: string | null; productName: string; imageUrl?: string }) => {
-    if (isSafeImageUrl(item.imageUrl)) return item.imageUrl!.trim();
+    if (isSafeImageUrl(item.imageUrl)) return resolveApiAssetUrl(item.imageUrl!.trim());
     const matched = data.products.find(
       (p) => (item.productId && p.id === item.productId) || p.name.toLowerCase() === item.productName.toLowerCase()
     );
     const resolved = resolveProductPrimaryImage(matched);
-    return isSafeImageUrl(resolved.url) ? resolved.url : '';
+    return isSafeImageUrl(resolved.url) ? resolveApiAssetUrl(resolved.url) : '';
   };
 
   return (
@@ -1098,7 +1103,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
         <div className="flex items-center gap-2.5 min-w-0">
           {isSafeImageUrl(data.business.logoUrl) && !brokenImages['__logo__'] ? (
             <img
-              src={data.business.logoUrl}
+              src={resolveApiAssetUrl(data.business.logoUrl)}
               alt={`${data.business.name} logo`}
               referrerPolicy="no-referrer"
               onError={() => setBrokenImages((prev) => ({ ...prev, __logo__: true }))}
@@ -1605,7 +1610,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
           {isSafeImageUrl(data.card.coverImageUrl) && !brokenImages['__cover__'] && (
             <div className="w-full h-40 sm:h-52 border-b border-amber-300/70 bg-amber-100/60 overflow-hidden">
               <img
-                src={data.card.coverImageUrl}
+                src={resolveApiAssetUrl(data.card.coverImageUrl)}
                 alt={`${data.business.name} banner`}
                 referrerPolicy="no-referrer"
                 onError={() => setBrokenImages((prev) => ({ ...prev, __cover__: true }))}
@@ -1879,7 +1884,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                           {hasImg ? (
                             <>
                               <img
-                                src={resolvedImg.url}
+                                src={resolveApiAssetUrl(resolvedImg.url)}
                                 alt={prod.name}
                                 loading="lazy"
                                 decoding="async"
@@ -2072,7 +2077,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                 {detailGallery[detailImageIdx] ? (
                   <>
                     <img
-                      src={detailGallery[detailImageIdx]}
+                      src={resolveApiAssetUrl(detailGallery[detailImageIdx])}
                       alt={detailProduct.name}
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
@@ -2105,7 +2110,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                         detailImageIdx === idx ? 'border-orange-600' : 'border-amber-200'
                       }`}
                     >
-                      <img src={imgUrl} alt="" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                      <img src={resolveApiAssetUrl(imgUrl)} alt="" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
                     </button>
                   ))}
                 </div>
@@ -2237,7 +2242,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                       <div className="flex items-center gap-2.5 min-w-0">
                         {showCartThumb ? (
                           <img
-                            src={resolvedCartImg.url}
+                            src={resolveApiAssetUrl(resolvedCartImg.url)}
                             alt={l.product.name}
                             referrerPolicy="no-referrer"
                             onError={() =>

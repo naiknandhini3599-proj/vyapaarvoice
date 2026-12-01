@@ -40,7 +40,7 @@ import {
   suggestLibraryProductImage,
 } from '../../../shared/productImageCatalog.ts';
 import type { TranslationPack } from '../../i18n/translations.ts';
-import { apiFetchJson } from '../../lib/api.ts';
+import { apiFetchJson, resolveApiAssetUrl } from '../../lib/api.ts';
 import { apiMutationWithOfflineQueue } from '../../lib/offlineSync.ts';
 import { AudioCaptureSession, mapMicError } from '../../utils/audioRecorder.ts';
 import { downloadStructuredReportPdf, printTargetOnly } from '../../utils/pdfPrint.ts';
@@ -2064,7 +2064,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                 {isSafeImageSrc(prodImageUrl) && (
                   <div className="flex items-center gap-1.5 shrink-0">
                     <img
-                      src={prodImageUrl}
+                      src={resolveApiAssetUrl(prodImageUrl)}
                       alt="Product preview"
                       referrerPolicy="no-referrer"
                       className="w-10 h-10 rounded-lg object-cover border border-amber-300 bg-white"
@@ -2359,7 +2359,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                             >
                               {hasValidThumb ? (
                                 <img
-                                  src={resolvedThumb.url}
+                                  src={resolveApiAssetUrl(resolvedThumb.url)}
                                   alt={p.name}
                                   referrerPolicy="no-referrer"
                                   onError={() => setBrokenImages((prev) => ({ ...prev, [p.id]: true }))}
@@ -2567,7 +2567,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
               <div className="relative aspect-[4/3] w-full rounded-2xl overflow-hidden bg-amber-50 border border-amber-200 flex items-center justify-center">
                 {activeImg ? (
                   <img
-                    src={activeImg}
+                    src={resolveApiAssetUrl(activeImg)}
                     alt={detailProduct.name}
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
@@ -2588,7 +2588,7 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
                         detailImageIdx === idx ? 'border-orange-600' : 'border-amber-200'
                       }`}
                     >
-                      <img src={imgUrl} alt="" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                      <img src={resolveApiAssetUrl(imgUrl)} alt="" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
                     </button>
                   ))}
                 </div>

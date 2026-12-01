@@ -153,7 +153,21 @@ VyapaarVoice generates customer-facing Mini Store links (`/store/:slug`), WhatsA
   - `Host` / `X-Forwarded-Host`
   - `X-Forwarded-Proto https`
   - Long-lived connections / buffering disabled for `/api/notifications/stream` (SSE).
-- If hosting the frontend on a separate domain from the API, add its origin to `ALLOWED_ORIGINS` (comma-separated).
+- If hosting the frontend on a separate domain (such as Vercel) while keeping the Express API backend on Render:
+  1. **Vercel (Frontend SPA)**:
+     - `vercel.json` is included at the repository root (`npm run build` -> `dist/`, SPA rewrites excluding `/api/*`).
+     - Set **Vercel Environment Variables** (NEVER add `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, or `VAPID_PRIVATE_KEY` to Vercel):
+       - `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`
+       - `VITE_SUPABASE_URL=https://<your-project>.supabase.co`
+       - `VITE_SUPABASE_ANON_KEY=<your-supabase-anon-key>`
+       - `VITE_PUBLIC_APP_URL=https://<your-vercel-domain>.vercel.app`
+     - Trigger a fresh Vercel deployment after setting `VITE_*` variables so Vite bakes them into `dist/`.
+  2. **Render (Express Backend API)**:
+     - Preserve all existing Render server environment variables (`PORT`, `NODE_ENV=production`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, `DB_BACKEND=postgres`).
+     - Set `ALLOWED_ORIGINS=https://<your-vercel-domain>.vercel.app` (comma-separated if using custom domains too) and optionally `ALLOWED_ORIGIN_PATTERNS=https://<your-vercel-project>-*.vercel.app` for Vercel preview deployments.
+     - Set `PUBLIC_APP_URL=https://<your-vercel-domain>.vercel.app` (or your primary public storefront domain).
+  3. **Supabase Auth Redirect URLs**:
+     - Under **Authentication → URL Configuration**, keep both your Render and Vercel origins (`https://<your-vercel-domain>.vercel.app/auth/callback`, `https://<your-vercel-domain>.vercel.app/reset-password`, and your Render URLs).
 
 ---
 
