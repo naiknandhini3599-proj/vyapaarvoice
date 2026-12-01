@@ -1166,7 +1166,14 @@ export function demoCreateSale(input: CreateSaleInput) {
   const now = new Date().toISOString();
   const saleDate = input.saleDate || now.slice(0, 10);
   const saleId = makeId('sale');
-  const invoiceNumber = `VV-${new Date().getFullYear()}-${String(demoState.sales.length + 1).padStart(3, '0')}`;
+  const existingInvoices = new Set(demoState.sales.map((s) => s.invoiceNumber));
+  const year = new Date().getFullYear();
+  let seq = demoState.sales.length + 1;
+  let invoiceNumber = `VV-${year}-${String(seq).padStart(3, '0')}`;
+  while (existingInvoices.has(invoiceNumber)) {
+    seq += 1;
+    invoiceNumber = `VV-${year}-${String(seq).padStart(3, '0')}`;
+  }
 
   let customer: CustomerRecord | undefined;
   if (input.customerId) {
@@ -2720,16 +2727,21 @@ export function demoFetchPublicStorefrontOrderStatus(
 
 export function demoUpdateOrderStatus(
   orderId: string,
-  status: StorefrontOrderStatus,
+  statusInput: StorefrontOrderStatus,
   note?: string
 ): BusinessWorkspaceSnapshot | null {
   if (!demoState.orders) demoState.orders = [];
   const order = demoState.orders.find((o) => o.id === orderId);
   if (!order) return null;
-  if (isTerminalOrderStatus(order.status)) {
+  const status = (
+    String(statusInput).trim().toLowerCase() === 'confirmed' ? 'accepted' : statusInput
+  ) as StorefrontOrderStatus;
+  const rawCurrent = String(order.status || '').trim().toLowerCase();
+  const currentStatus = (rawCurrent === 'confirmed' ? 'accepted' : rawCurrent) as StorefrontOrderStatus;
+  if (isTerminalOrderStatus(currentStatus)) {
     throw new Error(`Order ${order.orderCode} is already finalized (${order.status}).`);
   }
-  if (order.status === status) return getDemoWorkspaceSnapshot();
+  if (currentStatus === status) return getDemoWorkspaceSnapshot();
   const fulfillmentType = order.fulfillmentType === 'delivery' ? 'delivery' : 'pickup';
   if (status === 'out_for_delivery' && fulfillmentType === 'pickup') {
     throw new Error(`Order ${order.orderCode} is a pickup order and cannot be marked out for delivery.`);
@@ -2739,8 +2751,8 @@ export function demoUpdateOrderStatus(
       `Order ${order.orderCode} is a store pickup order and should be marked completed when picked up.`
     );
   }
-  if (!canTransitionOrderStatus(order.status, status, fulfillmentType)) {
-    throw new Error(`Cannot transition order ${order.orderCode} from ${order.status} to ${status}.`);
+  if (!canTransitionOrderStatus(currentStatus, status, fulfillmentType)) {
+    throw new Error(`Cannot transition order ${order.orderCode} from ${currentStatus} to ${status}.`);
   }
 
   const now = new Date().toISOString();
@@ -2789,63 +2801,79 @@ export function demoUpdateOrderStatus(
     }
   } else if ((status === 'completed' || status === 'delivered') && !order.saleId) {
     order.paymentStatus = 'paid';
-    // Convert completed storefront order to a verified Sale & Cash/Counter Payment WITHOUT double-deducting stock
-    const cust = demoFindOrCreateCustomer(order.customerName, order.customerPhone);
-    const saleId = makeId('sale');
-    const invoiceNumber = `VV-ORD-${order.orderCode.replace(/^ORD-/, '')}`;
-    const saleItems: SaleItemRecord[] = order.items.map((oi) => {
-      const prod = demoState.products.find((p) => p.id === oi.productId);
-      return {
-        id: makeId('si'),
-        saleId,
-        productId: oi.productId || null,
-        productName: oi.productName,
-        quantity: oi.quantity,
-        returnedQuantity: 0,
-        unit: oi.unit,
-        unitPrice: oi.unitPrice,
-        costPriceSnapshot: prod?.purchasePrice || 0,
+    const existingSale = demoState.sales.find(
+      (s) => s.notes?.includes(`Online Storefront Order ${order.orderCode}`)
+    );
+    if (existingSale) {
+      order.saleId = existingSale.id;
+    } else {
+      // Convert completed storefront order to a verified Sale & Cash/Counter Payment WITHOUT double-deducting stock
+      const cust = demoFindOrCreateCustomer(order.customerName, order.customerPhone);
+      const saleId = makeId('sale');
+      const existingInvoices = new Set(demoState.sales.map((s) => s.invoiceNumber));
+      let invoiceNumber = `VV-ORD-${order.orderCode.replace(/^ORD-/, '')}`;
+      if (existingInvoices.has(invoiceNumber)) {
+        const yr = new Date().getFullYear();
+        let seq = demoState.sales.length + 1;
+        while (existingInvoices.has(`VV-ORD-${yr}-${String(seq).padStart(4, '0')}`)) {
+          seq += 1;
+        }
+        invoiceNumber = `VV-ORD-${yr}-${String(seq).padStart(4, '0')}`;
+      }
+      const saleItems: SaleItemRecord[] = order.items.map((oi) => {
+        const prod = demoState.products.find((p) => p.id === oi.productId);
+        return {
+          id: makeId('si'),
+          saleId,
+          productId: oi.productId || null,
+          productName: oi.productName,
+          quantity: oi.quantity,
+          returnedQuantity: 0,
+          unit: oi.unit,
+          unitPrice: oi.unitPrice,
+          costPriceSnapshot: prod?.purchasePrice || 0,
+          discountAmount: 0,
+          lineTotal: oi.lineTotal,
+        };
+      });
+      const sale: SaleRecord = {
+        id: saleId,
+        businessId: DEMO_BIZ_ID,
+        customerId: cust.id,
+        customerName: cust.name,
+        invoiceNumber,
+        saleDate: now.slice(0, 10),
+        grossAmount: order.totalAmount,
         discountAmount: 0,
-        lineTotal: oi.lineTotal,
+        taxAmount: 0,
+        netAmount: order.totalAmount,
+        paidAmount: order.totalAmount,
+        paymentMode: 'Cash',
+        status: 'completed',
+        source: 'manual',
+        notes: `Online Storefront Order ${order.orderCode} (${order.paymentMethod.replace(/_/g, ' ')})`,
+        items: saleItems,
+        createdAt: now,
       };
-    });
-    const sale: SaleRecord = {
-      id: saleId,
-      businessId: DEMO_BIZ_ID,
-      customerId: cust.id,
-      customerName: cust.name,
-      invoiceNumber,
-      saleDate: now.slice(0, 10),
-      grossAmount: order.totalAmount,
-      discountAmount: 0,
-      taxAmount: 0,
-      netAmount: order.totalAmount,
-      paidAmount: order.totalAmount,
-      paymentMode: 'Cash',
-      status: 'completed',
-      source: 'manual',
-      notes: `Online Storefront Order ${order.orderCode} (${order.paymentMethod.replace(/_/g, ' ')})`,
-      items: saleItems,
-      createdAt: now,
-    };
-    demoState.sales.unshift(sale);
-    demoState.payments.unshift({
-      id: makeId('pay'),
-      businessId: DEMO_BIZ_ID,
-      customerId: cust.id,
-      customerName: cust.name,
-      saleId,
-      invoiceNumber,
-      paymentDirection: 'incoming',
-      amount: order.totalAmount,
-      paymentMode: 'Cash',
-      paymentDate: now.slice(0, 10),
-      referenceNumber: order.orderCode,
-      note: `Settlement for Online Order ${order.orderCode}`,
-      source: 'manual',
-      createdAt: now,
-    });
-    order.saleId = saleId;
+      demoState.sales.unshift(sale);
+      demoState.payments.unshift({
+        id: makeId('pay'),
+        businessId: DEMO_BIZ_ID,
+        customerId: cust.id,
+        customerName: cust.name,
+        saleId,
+        invoiceNumber,
+        paymentDirection: 'incoming',
+        amount: order.totalAmount,
+        paymentMode: 'Cash',
+        paymentDate: now.slice(0, 10),
+        referenceNumber: order.orderCode,
+        note: `Settlement for Online Order ${order.orderCode}`,
+        source: 'manual',
+        createdAt: now,
+      });
+      order.saleId = saleId;
+    }
   }
 
   demoState.auditLogs.unshift({

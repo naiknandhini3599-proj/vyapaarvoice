@@ -83,6 +83,47 @@ function num(v: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function isPgUniqueViolation(err: { code?: string; message?: string } | null | undefined, constraintHint?: string): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  const isUnique = err.code === '23505' || /duplicate key value violates unique constraint/i.test(msg);
+  if (!isUnique) return false;
+  if (!constraintHint) return true;
+  return msg.toLowerCase().includes(constraintHint.toLowerCase());
+}
+
+function isPgStatusCheckViolation(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  return err.code === '23514' || /storefront_orders_status_check/i.test(msg);
+}
+
+async function allocatePgInvoiceNumber(
+  admin: SupabaseClient,
+  bizId: string,
+  prefix: 'VV' | 'VV-ORD',
+  attemptOffset = 0
+): Promise<string> {
+  if (attemptOffset === 0) {
+    const { data: rpcInvoice, error: rpcErr } = await admin.rpc('allocate_business_invoice_number', {
+      p_business_id: bizId,
+      p_prefix: prefix,
+    });
+    if (!rpcErr && typeof rpcInvoice === 'string' && rpcInvoice.trim()) {
+      return rpcInvoice.trim();
+    }
+  }
+
+  const year = new Date().getFullYear();
+  const { count } = await admin
+    .from('sales')
+    .select('id', { count: 'exact', head: true })
+    .eq('business_id', bizId);
+  const seq = (count || 0) + 1 + attemptOffset;
+  const entropy = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `${prefix}-${year}-${String(seq).padStart(4, '0')}-${entropy}`;
+}
+
 export class ForbiddenBusinessError extends Error {
   statusCode = 403;
   code = 'FORBIDDEN_BUSINESS_ACCESS';
@@ -976,36 +1017,62 @@ export async function dbCreateSale(user: User, input: CreateSaleInput, requested
     throw new Error('Customer selection or customer name is required for Udhaar / credit sales.');
   }
 
-  const { count } = await admin
-    .from('sales')
-    .select('id', { count: 'exact', head: true })
-    .eq('business_id', biz.id);
-  const invoiceNumber = `VV-${new Date().getFullYear()}-${String((count || 0) + 1).padStart(3, '0')}-${Math.random()
-    .toString(36)
-    .slice(2, 5)
-    .toUpperCase()}`;
+  const cleanIdemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() || null : null;
+  if (cleanIdemKey) {
+    const { data: existingSale } = await admin
+      .from('sales')
+      .select('id')
+      .eq('business_id', biz.id)
+      .eq('idempotency_key', cleanIdemKey)
+      .maybeSingle();
+    if (existingSale) {
+      return fetchWorkspaceSnapshot(user, biz.id);
+    }
+  }
 
-  const { data: saleRow, error: saleErr } = await admin
-    .from('sales')
-    .insert({
-      business_id: biz.id,
-      customer_id: customerId,
-      invoice_number: invoiceNumber,
-      sale_date: saleDate,
-      gross_amount: grossAmount,
-      discount_amount: discountAmount,
-      tax_amount: taxAmount,
-      net_amount: netAmount,
-      paid_amount: paidAmount,
-      payment_mode: input.paymentMode,
-      status: 'completed',
-      source: input.source || 'manual',
-      voice_transcript: input.voiceTranscript || null,
-      notes: input.notes || '',
-      created_by: user.id,
-    })
-    .select('*')
-    .single();
+  let invoiceNumber = '';
+  let saleRow: ({ id: string } & Record<string, unknown>) | null = null;
+  let saleErr: { code?: string; message?: string } | null = null;
+
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    invoiceNumber = await allocatePgInvoiceNumber(admin, biz.id, 'VV', attempt);
+    const res = await admin
+      .from('sales')
+      .insert({
+        business_id: biz.id,
+        customer_id: customerId,
+        invoice_number: invoiceNumber,
+        sale_date: saleDate,
+        gross_amount: grossAmount,
+        discount_amount: discountAmount,
+        tax_amount: taxAmount,
+        net_amount: netAmount,
+        paid_amount: paidAmount,
+        payment_mode: input.paymentMode,
+        status: 'completed',
+        source: input.source || 'manual',
+        voice_transcript: input.voiceTranscript || null,
+        notes: input.notes || '',
+        idempotency_key: cleanIdemKey,
+        created_by: user.id,
+      })
+      .select('*')
+      .single();
+
+    if (!res.error && res.data) {
+      saleRow = res.data as { id: string } & Record<string, unknown>;
+      saleErr = null;
+      break;
+    }
+    saleErr = res.error;
+    if (cleanIdemKey && isPgUniqueViolation(res.error, 'idempotency_key')) {
+      return fetchWorkspaceSnapshot(user, biz.id);
+    }
+    if (isPgUniqueViolation(res.error, 'invoice_number')) {
+      continue;
+    }
+    break;
+  }
 
   if (saleErr || !saleRow) throw new Error(saleErr?.message || 'Failed to save sale.');
 
@@ -3145,47 +3212,65 @@ export async function dbCreatePublicStorefrontOrder(
   const initialHistory: StorefrontOrderStatusHistoryEntry[] = [
     { status: 'pending', note: 'Order placed via Mini Store', changedAt: nowIso, actor: 'customer' },
   ];
-  const orderCode = `ORD-${Math.floor(100000 + Math.random() * 900000)}`;
+  let orderCode = `ORD-${crypto.randomInt(100000, 999999)}`;
+  let orderRow: Record<string, unknown> | null = null;
+  let orderErr: { code?: string; message?: string } | null = null;
 
-  const orderInsert: Record<string, unknown> = {
-    business_id: bizId,
-    order_code: orderCode,
-    customer_name: input.customerName.trim(),
-    customer_phone: input.customerPhone.trim(),
-    customer_email: input.customerEmail?.trim() || '',
-    customer_address: input.customerAddress?.trim() || '',
-    landmark: input.landmark?.trim() || '',
-    fulfillment_type: input.fulfillmentType,
-    payment_method: input.paymentMethod,
-    payment_status: 'unpaid',
-    notes: input.notes?.trim() || '',
-    status: 'pending',
-    subtotal_amount: subtotalAmount,
-    delivery_fee: deliveryFee,
-    total_amount: totalAmount,
-    idempotency_key: input.idempotencyKey || null,
-    tracking_token: trackingToken,
-    status_history: initialHistory,
-  };
+  for (let codeAttempt = 0; codeAttempt < 5; codeAttempt += 1) {
+    if (codeAttempt > 0) {
+      orderCode = `ORD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    }
+    const orderInsert: Record<string, unknown> = {
+      business_id: bizId,
+      order_code: orderCode,
+      customer_name: input.customerName.trim(),
+      customer_phone: input.customerPhone.trim(),
+      customer_email: input.customerEmail?.trim() || '',
+      customer_address: input.customerAddress?.trim() || '',
+      landmark: input.landmark?.trim() || '',
+      fulfillment_type: input.fulfillmentType,
+      payment_method: input.paymentMethod,
+      payment_status: 'unpaid',
+      notes: input.notes?.trim() || '',
+      status: 'pending',
+      subtotal_amount: subtotalAmount,
+      delivery_fee: deliveryFee,
+      total_amount: totalAmount,
+      idempotency_key: input.idempotencyKey || null,
+      tracking_token: trackingToken,
+      status_history: initialHistory,
+    };
 
-  let { data: orderRow, error: orderErr } = await admin
-    .from('storefront_orders')
-    .insert(orderInsert)
-    .select('*')
-    .single();
-  if (orderErr && /column .* does not exist|schema cache/i.test(orderErr.message)) {
-    delete orderInsert.customer_email;
-    delete orderInsert.landmark;
-    delete orderInsert.payment_status;
-    delete orderInsert.subtotal_amount;
-    delete orderInsert.delivery_fee;
-    delete orderInsert.tracking_token;
-    delete orderInsert.status_history;
-    ({ data: orderRow, error: orderErr } = await admin
+    let res = await admin
       .from('storefront_orders')
       .insert(orderInsert)
       .select('*')
-      .single());
+      .single();
+    if (res.error && /column .* does not exist|schema cache/i.test(res.error.message)) {
+      delete orderInsert.customer_email;
+      delete orderInsert.landmark;
+      delete orderInsert.payment_status;
+      delete orderInsert.subtotal_amount;
+      delete orderInsert.delivery_fee;
+      delete orderInsert.tracking_token;
+      delete orderInsert.status_history;
+      res = await admin
+        .from('storefront_orders')
+        .insert(orderInsert)
+        .select('*')
+        .single();
+    }
+
+    if (!res.error && res.data) {
+      orderRow = res.data as Record<string, unknown>;
+      orderErr = null;
+      break;
+    }
+    orderErr = res.error;
+    if (isPgUniqueViolation(res.error, 'order_code')) {
+      continue;
+    }
+    break;
   }
   if (orderErr || !orderRow) {
     for (const r of reserved) {
@@ -3348,12 +3433,48 @@ export async function dbFetchPublicStorefrontOrderStatus(
 export async function dbUpdateOrderStatus(
   user: User,
   orderId: string,
-  status: StorefrontOrderStatus,
+  requestedStatus: StorefrontOrderStatus,
   requestedBusinessId?: string,
   note?: string
 ) {
   const admin = requireAdmin();
   const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  const status = (
+    String(requestedStatus).trim().toLowerCase() === 'confirmed' ? 'accepted' : requestedStatus
+  ) as StorefrontOrderStatus;
+  const userMeta = (user.user_metadata || {}) as Record<string, unknown>;
+  const actorName =
+    (typeof userMeta.full_name === 'string' && userMeta.full_name.trim()) ||
+    user.email ||
+    biz.ownerName ||
+    'Shopkeeper';
+  const cleanNote = note?.trim() || '';
+
+  // Prefer single-transaction PostgreSQL RPC (migration 006) for row-locked status transition + atomic invoice allocation
+  const { data: rpcResult, error: rpcErr } = await admin.rpc('update_storefront_order_status_atomic', {
+    p_business_id: biz.id,
+    p_order_id: orderId,
+    p_next_status: status,
+    p_actor_user_id: user.id,
+    p_actor_name: actorName,
+    p_note: cleanNote,
+  });
+
+  if (!rpcErr && rpcResult && typeof rpcResult === 'object') {
+    const resObj = rpcResult as { notFound?: boolean };
+    if (resObj.notFound) return null;
+    return fetchWorkspaceSnapshot(user, biz.id);
+  }
+  if (rpcErr && !/could not find the function|42883|does not exist/i.test(rpcErr.message)) {
+    if (isPgStatusCheckViolation(rpcErr)) {
+      throw new Error(
+        `Database constraint storefront_orders_status_check rejected status "${status}". Apply supabase/migrations/006_fix_order_status_and_invoice_sequence.sql in Supabase SQL Editor.`
+      );
+    }
+    throw new Error(rpcErr.message || 'Unable to update order status.');
+  }
+
+  // Resilient pre-migration-006 fallback with idempotent sale reuse, atomic invoice retry & rollback on failure
   const { data: order } = await admin
     .from('storefront_orders')
     .select('*')
@@ -3362,11 +3483,12 @@ export async function dbUpdateOrderStatus(
     .maybeSingle();
   if (!order) return null;
 
-  const currentStatus = order.status as StorefrontOrderStatus;
+  const rawCurrent = String(order.status || '').trim().toLowerCase();
+  const currentStatus = (rawCurrent === 'confirmed' ? 'accepted' : rawCurrent) as StorefrontOrderStatus;
   if (isTerminalOrderStatus(currentStatus)) {
     throw new Error(`Order ${order.order_code} is already finalized (${order.status}).`);
   }
-  if (order.status === status) {
+  if (currentStatus === status) {
     return fetchWorkspaceSnapshot(user, biz.id);
   }
   const fulfillmentType = order.fulfillment_type === 'delivery' ? 'delivery' : 'pickup';
@@ -3382,6 +3504,7 @@ export async function dbUpdateOrderStatus(
 
   const { data: orderItems } = await admin.from('storefront_order_items').select('*').eq('order_id', order.id);
   let linkedSaleId: string | null = order.sale_id || null;
+  let newlyCreatedSaleId: string | null = null;
   let paymentStatus = String(order.payment_status || 'unpaid');
 
   if (status === 'rejected' || status === 'cancelled') {
@@ -3409,75 +3532,122 @@ export async function dbUpdateOrderStatus(
         }
       }
     }
-  } else if ((status === 'completed' || status === 'delivered') && !order.sale_id) {
+  } else if ((status === 'completed' || status === 'delivered') && !linkedSaleId) {
     paymentStatus = 'paid';
-    const customerId = await dbFindOrCreateCustomer(biz.id, order.customer_name, order.customer_phone || '');
-    const invoiceNumber = `VV-ORD-${String(order.order_code).replace(/^ORD-/, '')}`;
-    const total = num(order.total_amount);
-    const { data: saleRow, error: saleErr } = await admin
-      .from('sales')
-      .insert({
-        business_id: biz.id,
-        customer_id: customerId,
-        invoice_number: invoiceNumber,
-        sale_date: new Date().toISOString().slice(0, 10),
-        gross_amount: total,
-        discount_amount: 0,
-        tax_amount: 0,
-        net_amount: total,
-        paid_amount: total,
-        payment_mode: 'Cash',
-        status: 'completed',
-        source: 'manual',
-        notes: `Online Storefront Order ${order.order_code}`,
-        created_by: user.id,
-      })
-      .select('*')
-      .single();
-    if (saleErr || !saleRow) throw new Error(saleErr?.message || 'Unable to record order sale.');
-    linkedSaleId = saleRow.id;
+    const orderSaleIdemKey = `storefront-order:${order.id}`;
 
-    const { data: prodRows } = await admin.from('products').select('id, purchase_price').eq('business_id', biz.id);
-    const costMap = new Map((prodRows || []).map((p) => [p.id as string, num(p.purchase_price)]));
-    await admin.from('sale_items').insert(
-      (orderItems || []).map((oi) => ({
-        business_id: biz.id,
-        sale_id: saleRow.id,
-        product_id: oi.product_id,
-        product_name: oi.product_name,
-        quantity: num(oi.quantity),
-        returned_quantity: 0,
-        unit: oi.unit || 'pcs',
-        unit_price: num(oi.unit_price),
-        cost_price_snapshot: oi.product_id ? costMap.get(oi.product_id) || 0 : 0,
-        discount_amount: 0,
-        line_total: num(oi.line_total),
-      }))
-    );
-    await admin.from('payments').insert({
-      business_id: biz.id,
-      customer_id: customerId,
-      sale_id: saleRow.id,
-      payment_direction: 'incoming',
-      amount: total,
-      payment_mode: 'Cash',
-      payment_date: new Date().toISOString().slice(0, 10),
-      reference_number: order.order_code,
-      note: `Settlement for Online Order ${order.order_code}`,
-      source: 'manual',
-      created_by: user.id,
-    });
+    // Reconcile any pre-existing sale created for this order (e.g. from retry or partial failure)
+    const safeOrderCodeFilter = String(order.order_code || '').replace(/"/g, '');
+    const safeIdemFilter = orderSaleIdemKey.replace(/"/g, '');
+    const { data: existingOrderSale } = await admin
+      .from('sales')
+      .select('id')
+      .eq('business_id', biz.id)
+      .or(`idempotency_key.eq."${safeIdemFilter}",notes.eq."Online Storefront Order ${safeOrderCodeFilter}"`)
+      .limit(1)
+      .maybeSingle();
+
+    if (existingOrderSale?.id) {
+      linkedSaleId = existingOrderSale.id as string;
+    } else {
+      const customerId = await dbFindOrCreateCustomer(biz.id, order.customer_name, order.customer_phone || '');
+      const total = num(order.total_amount);
+      let saleRow: Record<string, unknown> | null = null;
+      let saleErr: { code?: string; message?: string } | null = null;
+
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        const invoiceNumber = await allocatePgInvoiceNumber(admin, biz.id, 'VV-ORD', attempt);
+        const res = await admin
+          .from('sales')
+          .insert({
+            business_id: biz.id,
+            customer_id: customerId,
+            invoice_number: invoiceNumber,
+            sale_date: new Date().toISOString().slice(0, 10),
+            gross_amount: total,
+            discount_amount: 0,
+            tax_amount: 0,
+            net_amount: total,
+            paid_amount: total,
+            payment_mode: 'Cash',
+            status: 'completed',
+            source: 'manual',
+            notes: `Online Storefront Order ${order.order_code}`,
+            idempotency_key: orderSaleIdemKey,
+            created_by: user.id,
+          })
+          .select('*')
+          .single();
+
+        if (!res.error && res.data) {
+          saleRow = res.data as Record<string, unknown>;
+          saleErr = null;
+          break;
+        }
+        saleErr = res.error;
+        if (isPgUniqueViolation(res.error, 'idempotency_key')) {
+          const { data: winner } = await admin
+            .from('sales')
+            .select('id')
+            .eq('business_id', biz.id)
+            .eq('idempotency_key', orderSaleIdemKey)
+            .maybeSingle();
+          if (winner?.id) {
+            linkedSaleId = winner.id as string;
+            saleErr = null;
+            break;
+          }
+        }
+        if (isPgUniqueViolation(res.error, 'invoice_number')) {
+          continue;
+        }
+        break;
+      }
+
+      if (saleErr || (!saleRow && !linkedSaleId)) {
+        throw new Error(saleErr?.message || 'Unable to record order sale.');
+      }
+
+      if (saleRow) {
+        linkedSaleId = saleRow.id as string;
+        newlyCreatedSaleId = linkedSaleId;
+
+        const { data: prodRows } = await admin.from('products').select('id, purchase_price').eq('business_id', biz.id);
+        const costMap = new Map((prodRows || []).map((p) => [p.id as string, num(p.purchase_price)]));
+        await admin.from('sale_items').insert(
+          (orderItems || []).map((oi) => ({
+            business_id: biz.id,
+            sale_id: linkedSaleId!,
+            product_id: oi.product_id,
+            product_name: oi.product_name,
+            quantity: num(oi.quantity),
+            returned_quantity: 0,
+            unit: oi.unit || 'pcs',
+            unit_price: num(oi.unit_price),
+            cost_price_snapshot: oi.product_id ? costMap.get(oi.product_id) || 0 : 0,
+            discount_amount: 0,
+            line_total: num(oi.line_total),
+          }))
+        );
+        await admin.from('payments').insert({
+          business_id: biz.id,
+          customer_id: customerId,
+          sale_id: linkedSaleId,
+          payment_direction: 'incoming',
+          amount: total,
+          payment_mode: 'Cash',
+          payment_date: new Date().toISOString().slice(0, 10),
+          reference_number: order.order_code,
+          note: `Settlement for Online Order ${order.order_code}`,
+          source: 'manual',
+          created_by: user.id,
+        });
+      }
+    }
   }
 
   const nowIso = new Date().toISOString();
-  const userMeta = (user.user_metadata || {}) as Record<string, unknown>;
-  const actorName =
-    (typeof userMeta.full_name === 'string' && userMeta.full_name.trim()) ||
-    user.email ||
-    biz.ownerName ||
-    'Shopkeeper';
   const prevHistory = Array.isArray(order.status_history) ? order.status_history : [];
-  const cleanNote = note?.trim() || undefined;
   const nextHistory: StorefrontOrderStatusHistoryEntry[] = [
     ...prevHistory,
     {
@@ -3519,9 +3689,22 @@ export async function dbUpdateOrderStatus(
       .eq('id', order.id)
       .eq('business_id', biz.id));
   }
-  if (ordUpdErr) throw new Error(ordUpdErr.message);
+  if (ordUpdErr) {
+    // Compensating rollback so failed status updates never leave orphaned sales rows
+    if (newlyCreatedSaleId) {
+      await admin.from('payments').delete().eq('sale_id', newlyCreatedSaleId).eq('business_id', biz.id);
+      await admin.from('sale_items').delete().eq('sale_id', newlyCreatedSaleId).eq('business_id', biz.id);
+      await admin.from('sales').delete().eq('id', newlyCreatedSaleId).eq('business_id', biz.id);
+    }
+    if (isPgStatusCheckViolation(ordUpdErr)) {
+      throw new Error(
+        `Database constraint storefront_orders_status_check rejected status "${status}". Apply supabase/migrations/006_fix_order_status_and_invoice_sequence.sql in Supabase SQL Editor.`
+      );
+    }
+    throw new Error(ordUpdErr.message);
+  }
 
-  // Best-effort append to order_status_history table if migration 002/005 is applied
+  // Best-effort append to order_status_history table if migration 002/005/006 is applied
   await admin
     .from('order_status_history')
     .insert({
@@ -3537,7 +3720,7 @@ export async function dbUpdateOrderStatus(
   await logAudit(biz.id, user.id, 'storefront_order', order.id, `order.${status}`, null, {
     orderCode: order.order_code,
     status,
-    note: cleanNote,
+    note: cleanNote || undefined,
     ...(status === 'delivered' ? { deliveredAt: nowIso, deliveredBy: user.id } : {}),
   });
   return fetchWorkspaceSnapshot(user, biz.id);

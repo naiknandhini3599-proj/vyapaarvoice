@@ -215,6 +215,45 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     bootstrappedNotifDbs.add(db);
   }
 
+  async function allocateUniqueMongoInvoiceNumber(
+    db: Db,
+    businessId: string,
+    prefix: 'VV' | 'VV-ORD',
+    session?: ClientSession,
+    preferredSuffix?: string
+  ): Promise<string> {
+    const year = new Date().getFullYear();
+    const existingCount = await col(db, MONGO_COLLECTIONS.sales).countDocuments(
+      { businessId },
+      sessionOpts(session)
+    );
+    let seq = existingCount + 1;
+
+    if (preferredSuffix) {
+      const cleanPreferred = `${prefix}-${preferredSuffix.replace(/^ORD-/, '')}`;
+      const taken = await col(db, MONGO_COLLECTIONS.sales).findOne(
+        { businessId, invoiceNumber: cleanPreferred },
+        sessionOpts(session)
+      );
+      if (!taken) return cleanPreferred;
+    }
+
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      const candidate =
+        attempt === 0
+          ? `${prefix}-${year}-${String(seq).padStart(4, '0')}`
+          : `${prefix}-${year}-${String(seq + attempt).padStart(4, '0')}-${randomBytes(2).toString('hex').toUpperCase()}`;
+      const taken = await col(db, MONGO_COLLECTIONS.sales).findOne(
+        { businessId, invoiceNumber: candidate },
+        sessionOpts(session)
+      );
+      if (!taken) return candidate;
+      seq += 1;
+    }
+
+    return `${prefix}-${year}-${randomBytes(4).toString('hex').toUpperCase()}`;
+  }
+
   function mapMongoNotification(doc: Document): AppNotificationRecord {
     return {
       id: String(doc.id),
@@ -1422,41 +1461,48 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           throw new Error('Customer selection or customer name is required for Udhaar / credit sales.');
         }
 
-        const count = await col(db, MONGO_COLLECTIONS.sales).countDocuments(
-          { businessId: biz.id },
-          sessionOpts(session)
-        );
-        const invoiceNumber = `VV-${new Date().getFullYear()}-${String(count + 1).padStart(3, '0')}-${Math.random()
-          .toString(36)
-          .slice(2, 5)
-          .toUpperCase()}`;
-
         const now = nowIso();
         const saleId = newId();
-        await col(db, MONGO_COLLECTIONS.sales).insertOne(
-          {
-            id: saleId,
-            businessId: biz.id,
-            customerId,
-            invoiceNumber,
-            saleDate,
-            grossAmount,
-            discountAmount,
-            taxAmount,
-            netAmount,
-            paidAmount,
-            paymentMode: input.paymentMode,
-            status: 'completed',
-            source: input.source || 'manual',
-            voiceTranscript: input.voiceTranscript || null,
-            notes: input.notes || '',
-            idempotencyKey: safeIdemKey || null,
-            createdBy: supabaseUserId,
-            createdAt: now,
-            updatedAt: now,
-          },
-          sessionOpts(session)
-        );
+        let invoiceNumber = '';
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          invoiceNumber = await allocateUniqueMongoInvoiceNumber(db, biz.id, 'VV', session);
+          try {
+            await col(db, MONGO_COLLECTIONS.sales).insertOne(
+              {
+                id: saleId,
+                businessId: biz.id,
+                customerId,
+                invoiceNumber,
+                saleDate,
+                grossAmount,
+                discountAmount,
+                taxAmount,
+                netAmount,
+                paidAmount,
+                paymentMode: input.paymentMode,
+                status: 'completed',
+                source: input.source || 'manual',
+                voiceTranscript: input.voiceTranscript || null,
+                notes: input.notes || '',
+                idempotencyKey: safeIdemKey || null,
+                createdBy: supabaseUserId,
+                createdAt: now,
+                updatedAt: now,
+              },
+              sessionOpts(session)
+            );
+            break;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '';
+            if (safeIdemKey && /uq_sales_biz_idem/i.test(msg)) {
+              return buildSnapshotFromDb(db, user, biz.id, session);
+            }
+            if (/E11000|uq_sales_biz_invoice/i.test(msg) && attempt < 5) {
+              continue;
+            }
+            throw err;
+          }
+        }
 
         const itemDocs = preparedItems.map((it) => ({
           id: newId(),
@@ -4027,11 +4073,14 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
     async dbUpdateOrderStatus(
       user: User,
       orderId: string,
-      status: StorefrontOrderStatus,
+      statusInput: StorefrontOrderStatus,
       requestedBusinessId?: string,
       note?: string
     ) {
       const safeOrderId = assertPlainString(orderId, 'orderId');
+      const status = (
+        String(statusInput).trim().toLowerCase() === 'confirmed' ? 'accepted' : statusInput
+      ) as StorefrontOrderStatus;
       return deps.withTransaction(async ({ db, session }) => {
         const { business: biz, activeRole } = await resolveBusinessContext(db, user, requestedBusinessId, session);
         requireRole(activeRole, ['owner', 'manager', 'staff'], 'update storefront order status');
@@ -4042,11 +4091,12 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
           sessionOpts(session)
         );
         if (!order) return null;
-        const currentStatus = order.status as StorefrontOrderStatus;
+        const rawCurrent = String(order.status || '').trim().toLowerCase();
+        const currentStatus = (rawCurrent === 'confirmed' ? 'accepted' : rawCurrent) as StorefrontOrderStatus;
         if (isTerminalOrderStatus(currentStatus)) {
           throw new Error(`Order ${String(order.orderCode)} is already finalized (${String(order.status)}).`);
         }
-        if (order.status === status) return buildSnapshotFromDb(db, user, biz.id, session);
+        if (currentStatus === status) return buildSnapshotFromDb(db, user, biz.id, session);
         const fulfillmentType = order.fulfillmentType === 'delivery' ? 'delivery' : 'pickup';
         if (status === 'out_for_delivery' && fulfillmentType === 'pickup') {
           throw new Error(`Order ${String(order.orderCode)} is a pickup order and cannot be marked out for delivery.`);
@@ -4100,90 +4150,133 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               }
             }
           }
-        } else if ((status === 'completed' || status === 'delivered') && !order.saleId) {
+        } else if ((status === 'completed' || status === 'delivered') && !linkedSaleId) {
           paymentStatus = 'paid';
-          const customerId = await findOrCreateCustomer(
-            db,
-            biz.id,
-            String(order.customerName),
-            String(order.customerPhone || ''),
-            session
-          );
-          const invoiceNumber = `VV-ORD-${String(order.orderCode).replace(/^ORD-/, '')}`;
-          const total = num(order.totalAmount);
-          const now = nowIso();
-          linkedSaleId = newId();
-
-          await col(db, MONGO_COLLECTIONS.sales).insertOne(
+          const orderSaleIdemKey = `storefront-order:${safeOrderId}`;
+          const existingSale = await col(db, MONGO_COLLECTIONS.sales).findOne(
             {
-              id: linkedSaleId,
               businessId: biz.id,
-              customerId,
-              invoiceNumber,
-              saleDate: now.slice(0, 10),
-              grossAmount: total,
-              discountAmount: 0,
-              taxAmount: 0,
-              netAmount: total,
-              paidAmount: total,
-              paymentMode: 'Cash',
-              status: 'completed',
-              source: 'manual',
-              voiceTranscript: null,
-              notes: `Online Storefront Order ${String(order.orderCode)}`,
-              idempotencyKey: null,
-              createdBy: supabaseUserId,
-              createdAt: now,
-              updatedAt: now,
+              $or: [
+                { idempotencyKey: orderSaleIdemKey },
+                { notes: `Online Storefront Order ${String(order.orderCode)}` },
+              ],
             },
             sessionOpts(session)
           );
 
-          const prodRows = await col(db, MONGO_COLLECTIONS.products)
-            .find({ businessId: biz.id }, sessionOpts(session))
-            .toArray();
-          const costMap = new Map(prodRows.map((p) => [String(p.id), num(p.purchasePrice)]));
+          if (existingSale?.id) {
+            linkedSaleId = String(existingSale.id);
+          } else {
+            const customerId = await findOrCreateCustomer(
+              db,
+              biz.id,
+              String(order.customerName),
+              String(order.customerPhone || ''),
+              session
+            );
+            const total = num(order.totalAmount);
+            const now = nowIso();
+            linkedSaleId = newId();
 
-          if (orderItems.length > 0) {
-            await col(db, MONGO_COLLECTIONS.sale_items).insertMany(
-              orderItems.map((oi) => ({
+            for (let attempt = 0; attempt < 6; attempt += 1) {
+              const invoiceNumber = await allocateUniqueMongoInvoiceNumber(
+                db,
+                biz.id,
+                'VV-ORD',
+                session,
+                attempt === 0 ? String(order.orderCode) : undefined
+              );
+              try {
+                await col(db, MONGO_COLLECTIONS.sales).insertOne(
+                  {
+                    id: linkedSaleId,
+                    businessId: biz.id,
+                    customerId,
+                    invoiceNumber,
+                    saleDate: now.slice(0, 10),
+                    grossAmount: total,
+                    discountAmount: 0,
+                    taxAmount: 0,
+                    netAmount: total,
+                    paidAmount: total,
+                    paymentMode: 'Cash',
+                    status: 'completed',
+                    source: 'manual',
+                    voiceTranscript: null,
+                    notes: `Online Storefront Order ${String(order.orderCode)}`,
+                    idempotencyKey: orderSaleIdemKey,
+                    createdBy: supabaseUserId,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                  sessionOpts(session)
+                );
+                break;
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : '';
+                if (/uq_sales_biz_idem/i.test(msg)) {
+                  const winner = await col(db, MONGO_COLLECTIONS.sales).findOne(
+                    { businessId: biz.id, idempotencyKey: orderSaleIdemKey },
+                    sessionOpts(session)
+                  );
+                  if (winner?.id) {
+                    linkedSaleId = String(winner.id);
+                    break;
+                  }
+                }
+                if (/E11000|uq_sales_biz_invoice/i.test(msg) && attempt < 5) {
+                  continue;
+                }
+                throw err;
+              }
+            }
+
+            const prodRows = await col(db, MONGO_COLLECTIONS.products)
+              .find({ businessId: biz.id }, sessionOpts(session))
+              .toArray();
+            const costMap = new Map(prodRows.map((p) => [String(p.id), num(p.purchasePrice)]));
+
+            if (orderItems.length > 0) {
+              await col(db, MONGO_COLLECTIONS.sale_items).insertMany(
+                orderItems.map((oi) => ({
+                  id: newId(),
+                  businessId: biz.id,
+                  saleId: linkedSaleId!,
+                  productId: oi.productId ? String(oi.productId) : null,
+                  productName: String(oi.productName),
+                  quantity: num(oi.quantity),
+                  returnedQuantity: 0,
+                  unit: String(oi.unit || 'pcs'),
+                  unitPrice: num(oi.unitPrice),
+                  costPriceSnapshot: oi.productId ? costMap.get(String(oi.productId)) || 0 : 0,
+                  discountAmount: 0,
+                  lineTotal: num(oi.lineTotal),
+                  createdAt: now,
+                })),
+                sessionOpts(session)
+              );
+            }
+
+            await col(db, MONGO_COLLECTIONS.payments).insertOne(
+              {
                 id: newId(),
                 businessId: biz.id,
-                saleId: linkedSaleId!,
-                productId: oi.productId ? String(oi.productId) : null,
-                productName: String(oi.productName),
-                quantity: num(oi.quantity),
-                returnedQuantity: 0,
-                unit: String(oi.unit || 'pcs'),
-                unitPrice: num(oi.unitPrice),
-                costPriceSnapshot: oi.productId ? costMap.get(String(oi.productId)) || 0 : 0,
-                discountAmount: 0,
-                lineTotal: num(oi.lineTotal),
+                customerId,
+                saleId: linkedSaleId,
+                paymentDirection: 'incoming',
+                amount: total,
+                paymentMode: 'Cash',
+                paymentDate: now.slice(0, 10),
+                referenceNumber: String(order.orderCode),
+                note: `Settlement for Online Order ${String(order.orderCode)}`,
+                source: 'manual',
+                idempotencyKey: null,
+                createdBy: supabaseUserId,
                 createdAt: now,
-              })),
+              },
               sessionOpts(session)
             );
           }
-
-          await col(db, MONGO_COLLECTIONS.payments).insertOne(
-            {
-              id: newId(),
-              businessId: biz.id,
-              customerId,
-              saleId: linkedSaleId,
-              paymentDirection: 'incoming',
-              amount: total,
-              paymentMode: 'Cash',
-              paymentDate: now.slice(0, 10),
-              referenceNumber: String(order.orderCode),
-              note: `Settlement for Online Order ${String(order.orderCode)}`,
-              source: 'manual',
-              idempotencyKey: null,
-              createdBy: supabaseUserId,
-              createdAt: now,
-            },
-            sessionOpts(session)
-          );
         }
 
         const now = nowIso();

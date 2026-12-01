@@ -38,6 +38,14 @@ function matchesCondition(value: unknown, cond: unknown): boolean {
 
 function matchesFilter(doc: Document, filter: Filter<Document>): boolean {
   for (const [key, expected] of Object.entries(filter || {})) {
+    if (key === '$or' && Array.isArray(expected)) {
+      if (!expected.some((sub) => matchesFilter(doc, sub as Filter<Document>))) return false;
+      continue;
+    }
+    if (key === '$and' && Array.isArray(expected)) {
+      if (!expected.every((sub) => matchesFilter(doc, sub as Filter<Document>))) return false;
+      continue;
+    }
     const val = getByPath(doc, key);
     if (!matchesCondition(val, expected)) return false;
   }

@@ -2214,7 +2214,8 @@ export function createApp(options: CreateAppOptions = {}) {
         'cancelled',
       ];
       const body = req.body as { status?: string; note?: string };
-      const status = String(body.status || '').trim() as StorefrontOrderStatus;
+      const rawStatus = String(body.status || '').trim().toLowerCase();
+      const status = (rawStatus === 'confirmed' ? 'accepted' : rawStatus) as StorefrontOrderStatus;
       const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : undefined;
       if (!VALID_STATUSES.includes(status)) {
         res.status(400).json({ error: 'Valid order status is required.' });
