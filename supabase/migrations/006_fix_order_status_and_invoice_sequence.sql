@@ -6,8 +6,9 @@
 
 BEGIN;
 
--- 1. Ensure delivery & tracking columns exist on public.storefront_orders without altering existing rows
+-- 1. Ensure sale_id & delivery/tracking columns exist on public.storefront_orders without altering existing rows
 ALTER TABLE public.storefront_orders
+  ADD COLUMN IF NOT EXISTS sale_id UUID REFERENCES public.sales(id) ON DELETE SET NULL,
   ADD COLUMN IF NOT EXISTS customer_email TEXT DEFAULT '',
   ADD COLUMN IF NOT EXISTS landmark TEXT DEFAULT '',
   ADD COLUMN IF NOT EXISTS subtotal_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
@@ -19,9 +20,122 @@ ALTER TABLE public.storefront_orders
   ADD COLUMN IF NOT EXISTS delivered_by TEXT DEFAULT '',
   ADD COLUMN IF NOT EXISTS delivered_by_name TEXT DEFAULT '';
 
--- 2. Narrowly replace ONLY status CHECK constraints on public.storefront_orders
+-- 1b. Preserve & reconcile legacy sales_id (plural) <-> sale_id (singular) without dropping or overwriting links
+DO $$
+DECLARE
+  v_has_sales_id BOOLEAN := FALSE;
+  v_conflict_count BIGINT := 0;
+  v_orphan_count BIGINT := 0;
+BEGIN
+  SELECT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'storefront_orders'
+      AND column_name = 'sales_id'
+  ) INTO v_has_sales_id;
+
+  IF v_has_sales_id THEN
+    EXECUTE $sql$
+      SELECT COUNT(*)
+      FROM public.storefront_orders
+      WHERE sales_id IS NOT NULL
+        AND sale_id IS NOT NULL
+        AND sales_id <> sale_id
+    $sql$ INTO v_conflict_count;
+
+    IF v_conflict_count > 0 THEN
+      RAISE EXCEPTION 'Cannot safely migrate storefront_orders: % row(s) have conflicting sales_id and sale_id values.', v_conflict_count;
+    END IF;
+
+    EXECUTE $sql$
+      SELECT COUNT(*)
+      FROM public.storefront_orders o
+      WHERE o.sales_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.sales s
+          WHERE s.id = o.sales_id
+            AND s.business_id = o.business_id
+        )
+    $sql$ INTO v_orphan_count;
+
+    IF v_orphan_count > 0 THEN
+      RAISE EXCEPTION 'Cannot safely migrate storefront_orders: % row(s) reference a missing or cross-business sales_id.', v_orphan_count;
+    END IF;
+
+    EXECUTE $sql$
+      UPDATE public.storefront_orders
+      SET sale_id = sales_id
+      WHERE sale_id IS NULL
+        AND sales_id IS NOT NULL
+    $sql$;
+
+    EXECUTE $sql$
+      UPDATE public.storefront_orders
+      SET sales_id = sale_id
+      WHERE sales_id IS NULL
+        AND sale_id IS NOT NULL
+    $sql$;
+  END IF;
+END $$;
+
+-- 1c. Preserve historical subtotal_amount and derive payment_status = 'paid' ONLY from linked verified sales/payments.
+--     Never interpret payment_method (cash_on_delivery / pay_at_store / cash_on_pickup) as payment_status.
+UPDATE public.storefront_orders
+SET subtotal_amount = total_amount
+WHERE subtotal_amount = 0
+  AND delivery_fee = 0
+  AND total_amount > 0;
+
+UPDATE public.storefront_orders o
+SET payment_status = 'paid'
+FROM public.sales s
+WHERE o.sale_id = s.id
+  AND o.business_id = s.business_id
+  AND o.payment_status = 'unpaid'
+  AND s.status <> 'cancelled'
+  AND (
+    s.paid_amount >= s.net_amount
+    OR EXISTS (
+      SELECT 1
+      FROM public.payments p
+      WHERE p.sale_id = s.id
+        AND p.business_id = o.business_id
+        AND p.payment_direction = 'incoming'
+        AND p.amount >= s.net_amount
+    )
+  );
+
+-- 2. Pre-validate existing order statuses and narrowly replace ONLY status CHECK constraints on public.storefront_orders
 --    Uses pg_constraint.conkey against pg_attribute(attname = 'status') so payment_status
 --    and all unrelated CHECK constraints (fulfillment_type, payment_method, total_amount) are untouched.
+DO $$
+DECLARE
+  v_invalid_statuses TEXT;
+BEGIN
+  SELECT string_agg(DISTINCT COALESCE(status, '<NULL>'), ', ' ORDER BY COALESCE(status, '<NULL>'))
+  INTO v_invalid_statuses
+  FROM public.storefront_orders
+  WHERE status IS NULL
+     OR status NOT IN (
+       'pending',
+       'accepted',
+       'confirmed',
+       'preparing',
+       'ready',
+       'out_for_delivery',
+       'delivered',
+       'completed',
+       'rejected',
+       'cancelled'
+     );
+
+  IF v_invalid_statuses IS NOT NULL THEN
+    RAISE EXCEPTION 'Cannot update storefront_orders_status_check: unexpected existing status value(s): %', v_invalid_statuses;
+  END IF;
+END $$;
+
 DO $$
 DECLARE
   v_status_attnum SMALLINT;
@@ -290,7 +404,7 @@ BEGIN
 
   -- Serialize allocation per (business_id, prefix, fiscal_year) for the full transaction
   PERFORM pg_advisory_xact_lock(
-    ('x' || substr(md5('vv_inv:' || p_business_id::text || ':' || v_prefix || ':' || v_year::text), 1, 16))::bit(64)::bigint
+    hashtextextended('vv_inv:' || p_business_id::text || ':' || v_prefix || ':' || v_year::text, 0)
   );
 
   v_prefix_regex := regexp_replace(v_prefix, '([.^$*+?()[\]{}|\\])', '\\\1', 'g');
@@ -387,6 +501,8 @@ DECLARE
   v_next_stock NUMERIC(12,3);
   v_cost_snapshot NUMERIC(12,2);
   v_existing_sale_valid BOOLEAN := FALSE;
+  v_has_sales_id_col BOOLEAN := FALSE;
+  v_linked_sale_settled BOOLEAN := FALSE;
 BEGIN
   IF p_business_id IS NULL OR p_order_id IS NULL THEN
     RAISE EXCEPTION 'business_id and order_id are required.' USING ERRCODE = '22023';
@@ -440,6 +556,14 @@ BEGIN
     RAISE EXCEPTION 'Valid order status is required.' USING ERRCODE = '22023';
   END IF;
 
+  SELECT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'storefront_orders'
+      AND column_name = 'sales_id'
+  ) INTO v_has_sales_id_col;
+
   -- Lock order row to serialize concurrent status/completion requests
   SELECT * INTO v_order
   FROM public.storefront_orders
@@ -456,12 +580,11 @@ BEGIN
   END IF;
 
   v_idem_key := 'storefront-order:' || v_order.id::text;
+  v_sale_id := COALESCE(v_order.sale_id, NULLIF(to_jsonb(v_order)->>'sales_id', '')::uuid);
 
   -- Idempotency check BEFORE rejecting finalized orders:
   -- retrying an already-completed Delivered/Completed (or matching) transition safely returns existing IDs.
   IF v_order.status = v_next_status THEN
-    v_sale_id := v_order.sale_id;
-
     IF v_order.status IN ('delivered', 'completed') AND v_sale_id IS NULL THEN
       SELECT id INTO v_sale_id
       FROM public.sales
@@ -473,13 +596,39 @@ BEGIN
         )
       ORDER BY created_at DESC
       LIMIT 1;
+    END IF;
 
-      IF v_sale_id IS NOT NULL THEN
+    IF v_sale_id IS NOT NULL THEN
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.sales s
+        WHERE s.id = v_sale_id
+          AND s.business_id = p_business_id
+          AND s.status <> 'cancelled'
+          AND (
+            s.paid_amount >= s.net_amount
+            OR EXISTS (
+              SELECT 1
+              FROM public.payments p
+              WHERE p.sale_id = s.id
+                AND p.business_id = p_business_id
+                AND p.payment_direction = 'incoming'
+                AND p.amount >= s.net_amount
+            )
+          )
+      ) INTO v_linked_sale_settled;
+
+      IF v_order.sale_id IS DISTINCT FROM v_sale_id OR (v_linked_sale_settled AND v_order.payment_status <> 'paid') THEN
         UPDATE public.storefront_orders
         SET sale_id = v_sale_id,
-            payment_status = 'paid'
+            payment_status = CASE WHEN v_linked_sale_settled THEN 'paid' ELSE COALESCE(NULLIF(payment_status, ''), 'unpaid') END
         WHERE id = v_order.id
           AND business_id = p_business_id;
+      END IF;
+
+      IF v_has_sales_id_col THEN
+        EXECUTE 'UPDATE public.storefront_orders SET sales_id = COALESCE(sales_id, $1) WHERE id = $2 AND business_id = $3'
+          USING v_sale_id, v_order.id, p_business_id;
       END IF;
     END IF;
 
@@ -520,7 +669,6 @@ BEGIN
     RAISE EXCEPTION 'Cannot transition order % from % to %.', v_order.order_code, v_order.status, v_next_status;
   END IF;
 
-  v_sale_id := v_order.sale_id;
   v_payment_status := COALESCE(NULLIF(v_order.payment_status, ''), 'unpaid');
 
   IF v_next_status IN ('rejected', 'cancelled') THEN
@@ -549,8 +697,6 @@ BEGIN
       END IF;
     END LOOP;
   ELSIF v_next_status IN ('completed', 'delivered') THEN
-    v_payment_status := 'paid';
-
     IF v_sale_id IS NOT NULL THEN
       SELECT EXISTS (
         SELECT 1 FROM public.sales s WHERE s.id = v_sale_id AND s.business_id = p_business_id
@@ -577,6 +723,31 @@ BEGIN
         UPDATE public.sales
         SET idempotency_key = COALESCE(idempotency_key, v_idem_key)
         WHERE id = v_sale_id AND business_id = p_business_id;
+      END IF;
+    END IF;
+
+    IF v_sale_id IS NOT NULL THEN
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.sales s
+        WHERE s.id = v_sale_id
+          AND s.business_id = p_business_id
+          AND s.status <> 'cancelled'
+          AND (
+            s.paid_amount >= s.net_amount
+            OR EXISTS (
+              SELECT 1
+              FROM public.payments p
+              WHERE p.sale_id = s.id
+                AND p.business_id = p_business_id
+                AND p.payment_direction = 'incoming'
+                AND p.amount >= s.net_amount
+            )
+          )
+      ) INTO v_linked_sale_settled;
+
+      IF v_linked_sale_settled THEN
+        v_payment_status := 'paid';
       END IF;
     END IF;
 
@@ -648,15 +819,19 @@ BEGIN
           );
         END LOOP;
 
-        INSERT INTO public.payments (
-          business_id, customer_id, sale_id, payment_direction,
-          amount, payment_mode, payment_date, reference_number, note, source, idempotency_key, created_by
-        ) VALUES (
-          p_business_id, v_customer_id, v_sale_id, 'incoming',
-          v_order.total_amount, 'Cash', CURRENT_DATE, v_order.order_code,
-          'Settlement for Online Order ' || v_order.order_code, 'manual', v_idem_key, v_effective_actor_id
-        )
-        ON CONFLICT (business_id, idempotency_key) DO NOTHING;
+        IF COALESCE(v_order.total_amount, 0) > 0 THEN
+          INSERT INTO public.payments (
+            business_id, customer_id, sale_id, payment_direction,
+            amount, payment_mode, payment_date, reference_number, note, source, idempotency_key, created_by
+          ) VALUES (
+            p_business_id, v_customer_id, v_sale_id, 'incoming',
+            v_order.total_amount, 'Cash', CURRENT_DATE, v_order.order_code,
+            'Settlement for Online Order ' || v_order.order_code, 'manual', v_idem_key, v_effective_actor_id
+          )
+          ON CONFLICT (business_id, idempotency_key) DO NOTHING;
+        END IF;
+
+        v_payment_status := 'paid';
       END IF;
     END IF;
   END IF;
@@ -681,6 +856,11 @@ BEGIN
       updated_at = v_now
   WHERE id = v_order.id
     AND business_id = p_business_id;
+
+  IF v_has_sales_id_col AND v_sale_id IS NOT NULL THEN
+    EXECUTE 'UPDATE public.storefront_orders SET sales_id = COALESCE(sales_id, $1) WHERE id = $2 AND business_id = $3'
+      USING v_sale_id, v_order.id, p_business_id;
+  END IF;
 
   INSERT INTO public.order_status_history (
     order_id, business_id, status, note, actor, changed_at

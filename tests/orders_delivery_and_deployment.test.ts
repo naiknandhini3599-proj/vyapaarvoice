@@ -20,8 +20,15 @@ import {
 } from '../server/demoStore.ts';
 import {
   allocatePgInvoiceNumber,
+  dbCreateSaleWithDeps,
+  dbRecordCreditWithDeps,
+  dbRecordPaymentWithDeps,
   dbUpdateOrderStatusWithDeps,
+  extractPgCheckConstraintName,
   ForbiddenBusinessError,
+  isPgMissingFunctionError,
+  isPgStatusCheckViolation,
+  mapPgCheckConstraintError,
 } from '../server/db.ts';
 import type { BusinessProfile, BusinessWorkspaceSnapshot } from '../shared/types.ts';
 import { InMemoryMongoHarness } from './helpers/inMemoryMongo.ts';
@@ -764,10 +771,15 @@ test('Migration 006 SQL enforces SECURITY DEFINER auth, idempotency before final
   assert.ok(idempIdx > 0 && finalizedIdx > 0, 'Both idempotency check and finalized check must exist');
   assert.ok(idempIdx < finalizedIdx, 'Idempotent retry check must run BEFORE finalized order rejection');
 
-  // Invoice sequence table, 64-bit advisory lock, MAX+COUNT seeding, and idempotent insert guards
+  // Invoice sequence table, hashtextextended advisory lock, zero-amount payment guard, MAX+COUNT seeding, and idempotent insert guards
   assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.business_invoice_counters/i);
   assert.match(sql, /PRIMARY KEY \(business_id, prefix, fiscal_year\)/i);
-  assert.match(sql, /pg_advisory_xact_lock/i);
+  assert.match(
+    sql,
+    /pg_advisory_xact_lock\(\s*hashtextextended\('vv_inv:'\s*\|\|\s*p_business_id::text\s*\|\|\s*':'\s*\|\|\s*v_prefix\s*\|\|\s*':'\s*\|\|\s*v_year::text,\s*0\)\s*\)/i
+  );
+  assert.doesNotMatch(sql, /::bit\(64\)/i);
+  assert.match(sql, /IF COALESCE\(v_order\.total_amount,\s*0\)\s*>\s*0\s+THEN/i);
   assert.match(sql, /'storefront-order:'\s*\|\|\s*v_order\.id::text/i);
   assert.match(sql, /ON CONFLICT \(business_id, idempotency_key\) DO NOTHING/i);
 });
@@ -1333,3 +1345,1134 @@ test('TypeScript PostgreSQL adapter calls authorized atomic RPCs, propagates 425
     assert.equal(payments.length, 1);
   });
 });
+
+test('GET /api/setup/schema-sql includes migrations 001 through 007 in exact chronological order', async () => {
+  const app = createApp({ mountApi404: true });
+  await withTestServer(app, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/setup/schema-sql`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { sql: string };
+    assert.ok(typeof body.sql === 'string' && body.sql.length > 1000);
+
+    const idx1 = body.sql.indexOf('-- Migration: 001_initial_schema.sql');
+    const idx2 = body.sql.indexOf('-- Migration 002:');
+    const idx3 = body.sql.indexOf('-- Migration 003:');
+    const idx4 = body.sql.indexOf('-- Migration 004:');
+    const idx5 = body.sql.indexOf('-- Migration 005:');
+    const idx6 = body.sql.indexOf('-- Migration 006:');
+    const idx7 = body.sql.indexOf('-- Migration 007:');
+
+    assert.ok(idx1 >= 0, 'Migration 001 must be present');
+    assert.ok(idx2 > idx1, 'Migration 002 must follow 001');
+    assert.ok(idx3 > idx2, 'Migration 003 must follow 002');
+    assert.ok(idx4 > idx3, 'Migration 004 must follow 003');
+    assert.ok(idx5 > idx4, 'Migration 005 must follow 004');
+    assert.ok(idx6 > idx5, 'Migration 006 must follow 005');
+    assert.ok(idx7 > idx6, 'Migration 007 must follow 006');
+    assert.match(body.sql, /CREATE OR REPLACE FUNCTION public\.update_storefront_order_status_atomic/i);
+    assert.match(body.sql, /CREATE OR REPLACE FUNCTION public\.allocate_business_invoice_number/i);
+    assert.match(body.sql, /CREATE OR REPLACE FUNCTION public\.create_sale_atomic/i);
+  });
+});
+
+test('dbRecordCreditWithDeps forwards idempotencyKey to dbCreateSaleWithDeps and credit_transactions inserts', async () => {
+  const biz: BusinessProfile = {
+    id: 'biz-cred-1',
+    name: 'Kirana Credit Mart',
+    ownerName: 'Asha Patel',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'kirana-credit-mart',
+  };
+  const user = makeSupabaseUser('user-cred-1', 'asha@kirana.in', 'Asha Patel');
+  const fakeSnapshot = { business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot;
+
+  // 1. Voice Udhaar with createSale=true forwards idempotencyKey to create_sale_atomic RPC
+  const rpcArgsList: Array<{ fn: string; args: Record<string, unknown> }> = [];
+  const saleRpcAdmin = {
+    from: (table: string) => ({
+      select: () => ({
+        eq: async () => (table === 'products' ? { data: [], error: null } : { data: [], error: null }),
+      }),
+    }),
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      rpcArgsList.push({ fn, args });
+      return { data: { saleId: 'sale-udhaar-1', invoiceNumber: 'VV-2026-0001', idempotent: false }, error: null };
+    },
+  } as unknown as Parameters<typeof dbRecordCreditWithDeps>[0]['admin'];
+
+  await dbRecordCreditWithDeps({
+    admin: saleRpcAdmin,
+    user,
+    biz,
+    input: {
+      customerId: 'cust-1',
+      customerName: 'Ramesh',
+      entryType: 'credit_given',
+      amount: 350,
+      note: 'Sugar and tea',
+      source: 'voice',
+      createSale: true,
+      idempotencyKey: '  voice-udhaar-idem-001  ',
+    },
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+
+  assert.equal(rpcArgsList.length, 1);
+  assert.equal(rpcArgsList[0].fn, 'create_sale_atomic');
+  assert.equal(rpcArgsList[0].args.p_idempotency_key, 'voice-udhaar-idem-001');
+  assert.equal(rpcArgsList[0].args.p_payment_mode, 'Udhaar');
+
+  // 2. Direct credit_transactions insert forwards idempotency_key and skips customer increment on 23505 duplicate retry
+  const insertedPayloads: Array<Record<string, unknown>> = [];
+  let customerUpdateCalls = 0;
+  let dupAttempt = 0;
+  const creditAdmin = {
+    from: (table: string) => ({
+      select: () => ({
+        eq: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: null, error: null }),
+            single: async () => ({ data: { total_credit: 100, total_adjustments: 0 }, error: null }),
+          }),
+        }),
+      }),
+      insert: (payload: Record<string, unknown>) => {
+        if (table === 'credit_transactions') {
+          insertedPayloads.push(payload);
+        }
+        return {
+          select: () => ({
+            single: async () => {
+              dupAttempt += 1;
+              if (dupAttempt === 1) {
+                return { data: { id: 'ct-1' }, error: null };
+              }
+              return {
+                data: null,
+                error: {
+                  code: '23505',
+                  message: 'duplicate key value violates unique constraint "credit_transactions_business_id_idempotency_key_key"',
+                },
+              };
+            },
+          }),
+        };
+      },
+      update: () => ({
+        eq: () => ({
+          eq: async () => {
+            if (table === 'customers') customerUpdateCalls += 1;
+            return { error: null };
+          },
+        }),
+      }),
+    }),
+  } as unknown as Parameters<typeof dbRecordCreditWithDeps>[0]['admin'];
+
+  await dbRecordCreditWithDeps({
+    admin: creditAdmin,
+    user,
+    biz,
+    input: {
+      customerId: 'cust-1',
+      customerName: 'Ramesh',
+      entryType: 'credit_given',
+      amount: 200,
+      source: 'voice',
+      createSale: false,
+      idempotencyKey: 'voice-credit-idem-99',
+    },
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(insertedPayloads[0]?.idempotency_key, 'voice-credit-idem-99');
+  assert.equal(customerUpdateCalls, 1);
+
+  // Concurrent duplicate hitting 23505 returns snapshot cleanly without updating customer credit a second time
+  await dbRecordCreditWithDeps({
+    admin: creditAdmin,
+    user,
+    biz,
+    input: {
+      customerId: 'cust-1',
+      customerName: 'Ramesh',
+      entryType: 'credit_given',
+      amount: 200,
+      source: 'voice',
+      createSale: false,
+      idempotencyKey: 'voice-credit-idem-99',
+    },
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(customerUpdateCalls, 1, 'Duplicate credit_transactions insert must not double-increment customer total_credit');
+});
+
+test('Migration 007 defines transactional create_sale_atomic and dbCreateSaleWithDeps rolls back cleanly on fallback partial failure', async () => {
+  const migration007Path = path.resolve(process.cwd(), 'supabase/migrations/007_atomic_create_sale.sql');
+  const sql7 = fs.readFileSync(migration007Path, 'utf8');
+  assert.match(sql7, /^BEGIN;/m);
+  assert.match(sql7, /^COMMIT;/m);
+  assert.match(sql7, /CREATE OR REPLACE FUNCTION public\.create_sale_atomic/i);
+  assert.match(sql7, /SET search_path = public, auth/i);
+  assert.match(sql7, /ERRCODE = '42501'/i);
+  assert.match(sql7, /public\.allocate_business_invoice_number\(/i);
+  assert.match(
+    sql7,
+    /pg_advisory_xact_lock\(\s*hashtextextended\('vv_sale_idem:'\s*\|\|\s*p_business_id::text\s*\|\|\s*':'\s*\|\|\s*v_clean_idem,\s*0\)\s*\)/i
+  );
+  assert.doesNotMatch(sql7, /::bit\(64\)/i);
+  assert.match(sql7, /ON CONFLICT \(business_id, idempotency_key\) DO NOTHING/i);
+  assert.match(sql7, /REVOKE ALL ON FUNCTION public\.create_sale_atomic\(/i);
+  assert.match(sql7, /GRANT EXECUTE ON FUNCTION public\.create_sale_atomic\(/i);
+
+  const biz: BusinessProfile = {
+    id: 'biz-sale-1',
+    name: 'Kirana Atomic Mart',
+    ownerName: 'Asha Patel',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'kirana-atomic-mart',
+  };
+  const user = makeSupabaseUser('user-sale-1', 'asha@kirana.in', 'Asha Patel');
+  const fakeSnapshot = { business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot;
+
+  // 1. Authorization 42501 from create_sale_atomic propagates as ForbiddenBusinessError without fallback
+  const deniedAdmin = {
+    from: () => ({
+      select: () => ({
+        eq: async () => ({ data: [], error: null }),
+      }),
+    }),
+    rpc: async () => ({
+      data: null,
+      error: { code: '42501', message: 'Forbidden: caller is not authorized for this business.' },
+    }),
+  } as unknown as Parameters<typeof dbCreateSaleWithDeps>[0]['admin'];
+
+  await assert.rejects(
+    () =>
+      dbCreateSaleWithDeps({
+        admin: deniedAdmin,
+        user,
+        biz,
+        input: {
+          paymentMode: 'Cash',
+          items: [{ productName: 'Sugar', quantity: 1, unitPrice: 50 }],
+        },
+        fetchSnapshot: async () => fakeSnapshot,
+      }),
+    (err: unknown) => err instanceof ForbiddenBusinessError
+  );
+
+  // 2. Pre-007 fallback rolls back sales, sale_items, stock_movements, payments, and product stock when customer credit update fails
+  const state = {
+    sales: [{ id: 'sale-new-1' }] as Array<{ id: string }>,
+    saleItemsCount: 0,
+    productStock: 10,
+    stockMovementsCount: 0,
+    paymentsCount: 0,
+    creditTxCount: 0,
+    customerCredit: 100,
+  };
+  const deletedTables: string[] = [];
+
+  const rollbackAdmin = {
+    rpc: async (fn: string) => {
+      if (fn === 'create_sale_atomic') {
+        return { data: null, error: { code: '42883', message: 'function create_sale_atomic does not exist' } };
+      }
+      if (fn === 'allocate_business_invoice_number') {
+        return { data: 'VV-2026-0009', error: null };
+      }
+      return { data: null, error: null };
+    },
+    from: (table: string) => {
+      const makeDeleteChain = () => {
+        const node: Record<string, unknown> = {
+          eq: () => node,
+          then: (resolve: (val: { error: null }) => void) => {
+            deletedTables.push(table);
+            if (table === 'sales') state.sales = [];
+            if (table === 'sale_items') state.saleItemsCount = 0;
+            if (table === 'stock_movements') state.stockMovementsCount = 0;
+            if (table === 'payments') state.paymentsCount = 0;
+            if (table === 'credit_transactions') state.creditTxCount = 0;
+            return Promise.resolve({ error: null }).then(resolve);
+          },
+        };
+        return node;
+      };
+
+      return {
+        select: () => ({
+          eq: () => {
+            if (table === 'products') {
+              return Promise.resolve({
+                data: [{ id: 'prod-1', name: 'Rice 1kg', unit: 'kg', purchase_price: 40, available_stock: state.productStock, aliases: [] }],
+                error: null,
+              });
+            }
+            return {
+              eq: () => ({
+                single: async () =>
+                  table === 'customers'
+                    ? { data: { total_credit: state.customerCredit }, error: null }
+                    : { data: null, error: null },
+                maybeSingle: async () => ({ data: null, error: null }),
+              }),
+            };
+          },
+        }),
+        insert: (payload: unknown) => {
+          if (table === 'sales') {
+            return {
+              select: () => ({
+                single: async () => ({ data: { id: 'sale-new-1' }, error: null }),
+              }),
+            };
+          }
+          if (table === 'sale_items') {
+            state.saleItemsCount = Array.isArray(payload) ? payload.length : 1;
+            return Promise.resolve({ error: null });
+          }
+          if (table === 'stock_movements') {
+            state.stockMovementsCount += 1;
+            return Promise.resolve({ error: null });
+          }
+          if (table === 'payments') {
+            state.paymentsCount += 1;
+            return Promise.resolve({ error: null });
+          }
+          if (table === 'credit_transactions') {
+            state.creditTxCount += 1;
+            return Promise.resolve({ error: null });
+          }
+          return Promise.resolve({ error: null });
+        },
+        update: (patch: Record<string, unknown>) => ({
+          eq: () => ({
+            eq: async () => {
+              if (table === 'products' && typeof patch.available_stock === 'number') {
+                state.productStock = patch.available_stock;
+                return { error: null };
+              }
+              if (table === 'customers') {
+                return {
+                  error: {
+                    code: '23514',
+                    message: 'new row for relation "customers" violates check constraint "customers_total_credit_check"',
+                  },
+                };
+              }
+              return { error: null };
+            },
+          }),
+        }),
+        delete: () => makeDeleteChain(),
+      };
+    },
+  } as unknown as Parameters<typeof dbCreateSaleWithDeps>[0]['admin'];
+
+  await assert.rejects(
+    () =>
+      dbCreateSaleWithDeps({
+        admin: rollbackAdmin,
+        user,
+        biz,
+        input: {
+          customerId: 'cust-1',
+          paymentMode: 'Mixed',
+          paidAmount: 20,
+          items: [{ productId: 'prod-1', productName: 'Rice 1kg', quantity: 2, unitPrice: 50 }],
+        },
+        fetchSnapshot: async () => fakeSnapshot,
+      }),
+    /customers_total_credit_check/i
+  );
+
+  assert.equal(state.productStock, 10, 'Product stock must be restored on downstream partial failure');
+  assert.equal(state.sales.length, 0, 'Orphaned sale row must be rolled back');
+  assert.equal(state.saleItemsCount, 0, 'Sale items must be rolled back');
+  assert.equal(state.stockMovementsCount, 0, 'Stock movements must be rolled back');
+  assert.equal(state.paymentsCount, 0, 'Payments must be rolled back');
+  assert.equal(state.creditTxCount, 0, 'Credit transactions must be rolled back');
+  assert.ok(deletedTables.includes('credit_transactions'));
+  assert.ok(deletedTables.includes('payments'));
+  assert.ok(deletedTables.includes('stock_movements'));
+  assert.ok(deletedTables.includes('sale_items'));
+  assert.ok(deletedTables.includes('sales'));
+});
+
+test('SQLSTATE 23514 check constraint handling maps specific constraints without mislabeling unrelated checks', async () => {
+  const statusErr = {
+    code: '23514',
+    message: 'new row for relation "storefront_orders" violates check constraint "storefront_orders_status_check"',
+  };
+  const paymentStatusErr = {
+    code: '23514',
+    message: 'new row for relation "storefront_orders" violates check constraint "storefront_orders_payment_status_check"',
+  };
+  const stockErr = {
+    code: '23514',
+    message: 'new row for relation "products" violates check constraint "products_available_stock_check"',
+  };
+  const genericCheckErr = {
+    code: '23514',
+    message: 'new row for relation "sales" violates check constraint "sales_net_amount_check"',
+  };
+
+  assert.equal(extractPgCheckConstraintName(statusErr), 'storefront_orders_status_check');
+  assert.equal(extractPgCheckConstraintName(paymentStatusErr), 'storefront_orders_payment_status_check');
+  assert.equal(isPgStatusCheckViolation(statusErr), true);
+  assert.equal(isPgStatusCheckViolation(paymentStatusErr), false);
+  assert.equal(isPgStatusCheckViolation(stockErr), false);
+  assert.equal(isPgStatusCheckViolation(genericCheckErr), false);
+
+  const mappedStatus = mapPgCheckConstraintError(statusErr, { status: 'out_for_delivery' });
+  assert.match(mappedStatus?.message || '', /storefront_orders_status_check/i);
+  assert.match(mappedStatus?.message || '', /out_for_delivery/i);
+
+  const mappedPayStatus = mapPgCheckConstraintError(paymentStatusErr, { status: 'delivered' });
+  assert.match(mappedPayStatus?.message || '', /storefront_orders_payment_status_check/i);
+  assert.doesNotMatch(mappedPayStatus?.message || '', /storefront_orders_status_check/i);
+
+  const mappedStock = mapPgCheckConstraintError(stockErr);
+  assert.match(mappedStock?.message || '', /products_available_stock_check/i);
+
+  const mappedSaleAmt = mapPgCheckConstraintError(genericCheckErr);
+  assert.match(mappedSaleAmt?.message || '', /sales_net_amount_check/i);
+
+  // Verify dbUpdateOrderStatusWithDeps preserves payment_status check error instead of reporting storefront_orders_status_check
+  const biz: BusinessProfile = {
+    id: 'biz-chk-1',
+    name: 'Check Mart',
+    ownerName: 'Owner',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'check-mart',
+  };
+  const user = makeSupabaseUser('user-chk-1', 'owner@checkmart.in', 'Owner');
+  const payCheckRpcAdmin = {
+    rpc: async () => ({ data: null, error: paymentStatusErr }),
+  } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+  await assert.rejects(
+    () =>
+      dbUpdateOrderStatusWithDeps({
+        admin: payCheckRpcAdmin,
+        user,
+        biz,
+        orderId: 'ord-chk-1',
+        requestedStatus: 'delivered',
+      }),
+    (err: unknown) =>
+      err instanceof Error &&
+      /storefront_orders_payment_status_check/i.test(err.message) &&
+      !/storefront_orders_status_check/i.test(err.message)
+  );
+});
+
+test('Migration 006 reconciles legacy sales_id safely, derives payment_status only from verified sales/payments, and pre-validates statuses', () => {
+  const sql = fs.readFileSync(
+    path.resolve(process.cwd(), 'supabase/migrations/006_fix_order_status_and_invoice_sequence.sql'),
+    'utf8'
+  );
+
+  // Ensures sale_id is added if missing and reconciles legacy sales_id without dropping sales_id
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS sale_id UUID REFERENCES public\.sales\(id\) ON DELETE SET NULL/i);
+  assert.match(sql, /column_name = 'sales_id'/i);
+  assert.match(sql, /conflicting sales_id and sale_id values/i);
+  assert.match(sql, /reference a missing or cross-business sales_id/i);
+  assert.match(sql, /SET sale_id = sales_id/i);
+  assert.match(sql, /SET sales_id = sale_id/i);
+  assert.doesNotMatch(sql, /DROP COLUMN[^\n]*sales_id/i);
+  assert.doesNotMatch(sql, /RENAME COLUMN\s+sales_id/i);
+
+  // Preserves pre-002 subtotal_amount and never assumes payment_method means payment_status
+  assert.match(sql, /SET subtotal_amount = total_amount/i);
+  assert.match(sql, /FROM public\.sales s/i);
+  assert.match(sql, /s\.paid_amount >= s\.net_amount/i);
+  assert.doesNotMatch(sql, /SET payment_status\s*=[^\n]*payment_method/i);
+  assert.doesNotMatch(sql, /WHERE[^\n]*payment_method\s*(IN|=)/i);
+
+  // Pre-validates existing statuses and supports both sale_id and sales_id inside update_storefront_order_status_atomic
+  assert.match(sql, /unexpected existing status value\(s\)/i);
+  assert.match(sql, /COALESCE\(v_order\.sale_id, NULLIF\(to_jsonb\(v_order\)->>'sales_id', ''\)::uuid\)/i);
+});
+
+test('dbRecordPaymentWithDeps enforces idempotencyKey deduplication and rolls back payment when customer total_paid update fails', async () => {
+  const biz: BusinessProfile = {
+    id: 'biz-pay-1',
+    name: 'Pay Mart',
+    ownerName: 'Owner',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'pay-mart',
+  };
+  const user = makeSupabaseUser('user-pay-1', 'owner@paymart.in', 'Owner');
+  const fakeSnapshot = { business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot;
+
+  // 1. Forwards idempotency_key and prevents duplicate customer total_paid increment on 23505 retry
+  const insertedPayloads: Array<Record<string, unknown>> = [];
+  let customerUpdates = 0;
+  let insertAttempt = 0;
+  const idemPayAdmin = {
+    from: (table: string) => ({
+      select: () => ({
+        eq: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: null, error: null }),
+            single: async () => ({ data: { total_paid: 500 }, error: null }),
+          }),
+        }),
+      }),
+      insert: (payload: Record<string, unknown>) => {
+        if (table === 'payments') insertedPayloads.push(payload);
+        return {
+          select: () => ({
+            single: async () => {
+              insertAttempt += 1;
+              if (insertAttempt === 1) {
+                return { data: { id: 'pay-1', ...payload }, error: null };
+              }
+              return {
+                data: null,
+                error: {
+                  code: '23505',
+                  message: 'duplicate key value violates unique constraint "payments_business_id_idempotency_key_key"',
+                },
+              };
+            },
+          }),
+        };
+      },
+      update: () => ({
+        eq: () => ({
+          eq: async () => {
+            if (table === 'customers') customerUpdates += 1;
+            return { error: null };
+          },
+        }),
+      }),
+    }),
+  } as unknown as Parameters<typeof dbRecordPaymentWithDeps>[0]['admin'];
+
+  await dbRecordPaymentWithDeps({
+    admin: idemPayAdmin,
+    user,
+    biz,
+    input: {
+      customerId: 'cust-1',
+      amount: 150,
+      paymentMode: 'UPI',
+      idempotencyKey: '  pay-idem-001  ',
+    },
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(insertedPayloads[0]?.idempotency_key, 'pay-idem-001');
+  assert.equal(customerUpdates, 1);
+
+  await dbRecordPaymentWithDeps({
+    admin: idemPayAdmin,
+    user,
+    biz,
+    input: {
+      customerId: 'cust-1',
+      amount: 150,
+      paymentMode: 'UPI',
+      idempotencyKey: 'pay-idem-001',
+    },
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(customerUpdates, 1, 'Duplicate payment retry must not double-increment customer total_paid');
+
+  // 2. Rolls back newly inserted payment when customer update fails
+  let deletedPaymentId: string | null = null;
+  const rollbackPayAdmin = {
+    from: (table: string) => ({
+      select: () => ({
+        eq: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: null, error: null }),
+            single: async () => ({ data: { total_paid: 500 }, error: null }),
+          }),
+        }),
+      }),
+      insert: (payload: Record<string, unknown>) => ({
+        select: () => ({
+          single: async () => ({ data: { id: 'pay-rollback-1', ...payload }, error: null }),
+        }),
+      }),
+      update: () => ({
+        eq: () => ({
+          eq: async () => ({
+            error: {
+              code: '23514',
+              message: 'new row for relation "customers" violates check constraint "customers_total_paid_check"',
+            },
+          }),
+        }),
+      }),
+      delete: () => ({
+        eq: (_col: string, val: string) => ({
+          eq: async () => {
+            if (table === 'payments') deletedPaymentId = val;
+            return { error: null };
+          },
+        }),
+      }),
+    }),
+  } as unknown as Parameters<typeof dbRecordPaymentWithDeps>[0]['admin'];
+
+  await assert.rejects(
+    () =>
+      dbRecordPaymentWithDeps({
+        admin: rollbackPayAdmin,
+        user,
+        biz,
+        input: {
+          customerId: 'cust-1',
+          amount: 150,
+          paymentMode: 'Cash',
+        },
+        fetchSnapshot: async () => fakeSnapshot,
+      }),
+    /customers_total_paid_check/i
+  );
+  assert.equal(deletedPaymentId, 'pay-rollback-1', 'Failed customer total_paid update must roll back inserted payment');
+});
+
+test('dbUpdateOrderStatusWithDeps fallback handles legacy sales_id without duplicate sales and rolls back on partial failure', async () => {
+  const biz: BusinessProfile = {
+    id: 'biz-leg-1',
+    name: 'Legacy Mart',
+    ownerName: 'Owner',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'legacy-mart',
+  };
+  const user = makeSupabaseUser('user-leg-1', 'owner@legacymart.in', 'Owner');
+  const fakeSnapshot = { business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot;
+
+  // 1. Order already linked via live legacy sales_id (no sale_id/payment_status columns) does not insert a duplicate sale
+  let saleInsertCount = 0;
+  const orderUpdates: Array<Record<string, unknown>> = [];
+  const legacySalesIdAdmin = {
+    rpc: async () => ({ data: null, error: { code: '42883', message: 'function update_storefront_order_status_atomic does not exist' } }),
+    from: (table: string) => ({
+      select: () => ({
+        eq: () => ({
+          eq: () => ({
+            maybeSingle: async () => {
+              if (table === 'storefront_orders') {
+                return {
+                  data: {
+                    id: 'ord-leg-1',
+                    business_id: biz.id,
+                    order_code: 'ORD-100200',
+                    status: 'out_for_delivery',
+                    fulfillment_type: 'delivery',
+                    sales_id: 'existing-sale-via-sales-id',
+                    total_amount: 120,
+                    customer_name: 'Riya',
+                    customer_phone: '9876543210',
+                  },
+                  error: null,
+                };
+              }
+              if (table === 'sales') {
+                return {
+                  data: { id: 'existing-sale-via-sales-id', paid_amount: 120, net_amount: 120, status: 'completed' },
+                  error: null,
+                };
+              }
+              return { data: null, error: null };
+            },
+          }),
+          then: (resolve: (v: { data: unknown[]; error: null }) => void) =>
+            Promise.resolve({ data: [], error: null }).then(resolve),
+        }),
+      }),
+      insert: async () => {
+        if (table === 'sales') saleInsertCount += 1;
+        return { data: null, error: null };
+      },
+      update: (patch: Record<string, unknown>) => ({
+        eq: () => ({
+          eq: async () => {
+            if (table === 'storefront_orders') {
+              orderUpdates.push(patch);
+              if ('payment_status' in patch) {
+                return { error: { message: 'column "payment_status" of relation "storefront_orders" does not exist' } };
+              }
+              if ('sale_id' in patch) {
+                return { error: { message: 'column "sale_id" of relation "storefront_orders" does not exist' } };
+              }
+            }
+            return { error: null };
+          },
+        }),
+      }),
+    }),
+  } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+  await dbUpdateOrderStatusWithDeps({
+    admin: legacySalesIdAdmin,
+    user,
+    biz,
+    orderId: 'ord-leg-1',
+    requestedStatus: 'delivered',
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+
+  assert.equal(saleInsertCount, 0, 'Existing sales_id link must prevent duplicate sale creation');
+  const finalPatch = orderUpdates[orderUpdates.length - 1];
+  assert.equal(finalPatch?.status, 'delivered');
+  assert.equal(finalPatch?.sales_id, 'existing-sale-via-sales-id');
+  assert.equal('sale_id' in (finalPatch || {}), false);
+
+  // 2. Partial failure during payments.insert rolls back newly created sale_items and sales rows
+  const rolledBack: string[] = [];
+  const partialOrderFailAdmin = {
+    rpc: async (fn: string) => {
+      if (fn === 'update_storefront_order_status_atomic') {
+        return { data: null, error: { code: '42883', message: 'function does not exist' } };
+      }
+      if (fn === 'allocate_business_invoice_number') {
+        return { data: 'VV-ORD-2026-0042', error: null };
+      }
+      return { data: null, error: null };
+    },
+    from: (table: string) => {
+      const deleteChain = () => {
+        const node: Record<string, unknown> = {
+          eq: () => node,
+          then: (resolve: (v: { error: null }) => void) => {
+            rolledBack.push(table);
+            return Promise.resolve({ error: null }).then(resolve);
+          },
+        };
+        return node;
+      };
+      return {
+        select: () => ({
+          eq: () => {
+            if (table === 'customers' || table === 'products') {
+              return Promise.resolve({
+                data: table === 'customers' ? [{ id: 'cust-leg-1', name: 'Riya', phone: '9876543210' }] : [],
+                error: null,
+              });
+            }
+            return {
+              eq: () => ({
+                maybeSingle: async () =>
+                  table === 'storefront_orders'
+                    ? {
+                        data: {
+                          id: 'ord-fail-1',
+                          business_id: biz.id,
+                          order_code: 'ORD-777888',
+                          status: 'out_for_delivery',
+                          fulfillment_type: 'delivery',
+                          sale_id: null,
+                          total_amount: 240,
+                          customer_name: 'Riya',
+                          customer_phone: '9876543210',
+                        },
+                        error: null,
+                      }
+                    : { data: null, error: null },
+                or: () => ({
+                  limit: () => ({
+                    maybeSingle: async () => ({ data: null, error: null }),
+                  }),
+                }),
+              }),
+              or: () => ({
+                limit: () => ({
+                  maybeSingle: async () => ({ data: null, error: null }),
+                }),
+              }),
+              then: (resolve: (v: { data: unknown[]; error: null }) => void) =>
+                Promise.resolve({
+                  data:
+                    table === 'storefront_order_items'
+                      ? [{ product_id: null, product_name: 'Atta', quantity: 1, unit: 'bag', unit_price: 240, line_total: 240 }]
+                      : [],
+                  error: null,
+                }).then(resolve),
+            };
+          },
+        }),
+        insert: () => {
+          if (table === 'sales') {
+            return {
+              select: () => ({
+                single: async () => ({ data: { id: 'sale-ord-rollback-1' }, error: null }),
+              }),
+            };
+          }
+          if (table === 'payments') {
+            return Promise.resolve({
+              error: {
+                code: '23514',
+                message: 'new row for relation "payments" violates check constraint "payments_amount_check"',
+              },
+            });
+          }
+          return Promise.resolve({ error: null });
+        },
+        delete: () => deleteChain(),
+      };
+    },
+  } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+  await assert.rejects(
+    () =>
+      dbUpdateOrderStatusWithDeps({
+        admin: partialOrderFailAdmin,
+        user,
+        biz,
+        orderId: 'ord-fail-1',
+        requestedStatus: 'delivered',
+        fetchSnapshot: async () => fakeSnapshot,
+      }),
+    /payments_amount_check/i
+  );
+  assert.ok(rolledBack.includes('payments'));
+  assert.ok(rolledBack.includes('sale_items'));
+  assert.ok(rolledBack.includes('sales'));
+});
+
+test('Zero-amount storefront order skips payments insert while positive-amount order still records payment', async () => {
+  const biz: BusinessProfile = {
+    id: 'biz-zero-pay-1',
+    name: 'Zero Promo Mart',
+    ownerName: 'Owner',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'zero-promo-mart',
+  };
+  const user = makeSupabaseUser('user-zero-1', 'owner@zeropromo.in', 'Owner');
+  const fakeSnapshot = { business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot;
+
+  const runCompletionForAmount = async (totalAmount: number) => {
+    const paymentInserts: Array<Record<string, unknown>> = [];
+    const orderUpdates: Array<Record<string, unknown>> = [];
+    let saleInserted = false;
+
+    const mockAdmin = {
+      rpc: async (fn: string) => {
+        if (fn === 'update_storefront_order_status_atomic') {
+          return {
+            data: null,
+            error: {
+              code: 'PGRST202',
+              message: 'Could not find the function public.update_storefront_order_status_atomic(...) in the schema cache',
+            },
+          };
+        }
+        if (fn === 'allocate_business_invoice_number') {
+          return { data: `VV-ORD-2026-010${totalAmount}`, error: null };
+        }
+        return { data: null, error: null };
+      },
+      from: (table: string) => ({
+        select: () => ({
+          eq: () => {
+            if (table === 'customers' || table === 'products') {
+              return Promise.resolve({
+                data: table === 'customers' ? [{ id: 'cust-z-1', name: 'Promo Buyer', phone: '9876543210' }] : [],
+                error: null,
+              });
+            }
+            return {
+              eq: () => ({
+                maybeSingle: async () =>
+                  table === 'storefront_orders'
+                    ? {
+                        data: {
+                          id: `ord-amt-${totalAmount}`,
+                          business_id: biz.id,
+                          order_code: `ORD-Z-${totalAmount}`,
+                          status: 'out_for_delivery',
+                          fulfillment_type: 'delivery',
+                          sale_id: null,
+                          total_amount: totalAmount,
+                          payment_status: 'unpaid',
+                          customer_name: 'Promo Buyer',
+                          customer_phone: '9876543210',
+                        },
+                        error: null,
+                      }
+                    : { data: null, error: null },
+                or: () => ({
+                  limit: () => ({
+                    maybeSingle: async () => ({ data: null, error: null }),
+                  }),
+                }),
+              }),
+              or: () => ({
+                limit: () => ({
+                  maybeSingle: async () => ({ data: null, error: null }),
+                }),
+              }),
+              then: (resolve: (v: { data: unknown[]; error: null }) => void) =>
+                Promise.resolve({
+                  data:
+                    table === 'storefront_order_items'
+                      ? [
+                          {
+                            product_id: null,
+                            product_name: 'Promo Sample',
+                            quantity: 1,
+                            unit: 'pcs',
+                            unit_price: totalAmount,
+                            line_total: totalAmount,
+                          },
+                        ]
+                      : [],
+                  error: null,
+                }).then(resolve),
+            };
+          },
+        }),
+        insert: (payload: Record<string, unknown>) => {
+          if (table === 'sales') {
+            saleInserted = true;
+            return {
+              select: () => ({
+                single: async () => ({ data: { id: `sale-amt-${totalAmount}` }, error: null }),
+              }),
+            };
+          }
+          if (table === 'payments') {
+            paymentInserts.push(payload);
+            if (Number(payload.amount) <= 0) {
+              return Promise.resolve({
+                error: {
+                  code: '23514',
+                  message: 'new row for relation "payments" violates check constraint "payments_amount_check"',
+                },
+              });
+            }
+          }
+          return Promise.resolve({ error: null });
+        },
+        update: (patch: Record<string, unknown>) => ({
+          eq: () => ({
+            eq: async () => {
+              if (table === 'storefront_orders') orderUpdates.push(patch);
+              return { error: null };
+            },
+          }),
+        }),
+      }),
+    } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+    const snap = await dbUpdateOrderStatusWithDeps({
+      admin: mockAdmin,
+      user,
+      biz,
+      orderId: `ord-amt-${totalAmount}`,
+      requestedStatus: 'delivered',
+      fetchSnapshot: async () => fakeSnapshot,
+    });
+    return { snap, saleInserted, paymentInserts, orderUpdates };
+  };
+
+  // ₹0 order completes cleanly without inserting a zero-value payment row
+  const zeroRes = await runCompletionForAmount(0);
+  assert.equal(zeroRes.snap, fakeSnapshot);
+  assert.equal(zeroRes.saleInserted, true);
+  assert.equal(zeroRes.paymentInserts.length, 0, '₹0 order must NOT insert a 0-amount payment');
+  assert.equal(zeroRes.orderUpdates[0]?.status, 'delivered');
+  assert.equal(zeroRes.orderUpdates[0]?.payment_status, 'paid');
+
+  // Positive-amount order still inserts payment normally
+  const posRes = await runCompletionForAmount(250);
+  assert.equal(posRes.snap, fakeSnapshot);
+  assert.equal(posRes.saleInserted, true);
+  assert.equal(posRes.paymentInserts.length, 1);
+  assert.equal(posRes.paymentInserts[0]?.amount, 250);
+});
+
+test('isPgMissingFunctionError triggers fallback only for missing functions and surfaces 42P01/42703 schema errors', async () => {
+  // Genuine missing-function errors
+  assert.equal(isPgMissingFunctionError({ code: '42883', message: 'function public.foo() does not exist' }), true);
+  assert.equal(isPgMissingFunctionError({ code: '42883', message: 'function does not exist' }), true);
+  assert.equal(
+    isPgMissingFunctionError({
+      code: 'PGRST202',
+      message: 'Could not find the function public.create_sale_atomic(...) in the schema cache',
+    }),
+    true
+  );
+  assert.equal(
+    isPgMissingFunctionError({
+      message: 'Could not find the function public.update_storefront_order_status_atomic(p_business_id) in the schema cache',
+    }),
+    true
+  );
+
+  // Missing-table & missing-column errors must NOT match
+  assert.equal(isPgMissingFunctionError({ code: '42P01', message: 'relation "public.business_invoice_counters" does not exist' }), false);
+  assert.equal(isPgMissingFunctionError({ message: 'relation "public.order_status_history" does not exist' }), false);
+  assert.equal(isPgMissingFunctionError({ code: '42703', message: 'column "payment_status" does not exist' }), false);
+  assert.equal(isPgMissingFunctionError({ message: 'column "sale_id" of relation "storefront_orders" does not exist' }), false);
+  assert.equal(isPgMissingFunctionError({ code: 'PGRST204', message: "Could not find the 'payment_status' column in the schema cache" }), false);
+  assert.equal(isPgMissingFunctionError({ code: 'PGRST205', message: "Could not find the table 'public.storefront_orders' in the schema cache" }), false);
+
+  const biz: BusinessProfile = {
+    id: 'biz-rpc-guard-1',
+    name: 'Guard Mart',
+    ownerName: 'Owner',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'guard-mart',
+  };
+  const user = makeSupabaseUser('user-guard-1', 'owner@guardmart.in', 'Owner');
+  const fakeSnapshot = { business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot;
+
+  // Missing-table (42P01) inside update_storefront_order_status_atomic must NOT trigger fallback
+  let fallbackQueried = false;
+  const tableErrAdmin = {
+    rpc: async () => ({
+      data: null,
+      error: { code: '42P01', message: 'relation "public.business_invoice_counters" does not exist' },
+    }),
+    from: () => {
+      fallbackQueried = true;
+      return { select: () => ({ eq: async () => ({ data: [], error: null }) }) };
+    },
+  } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+  await assert.rejects(
+    () =>
+      dbUpdateOrderStatusWithDeps({
+        admin: tableErrAdmin,
+        user,
+        biz,
+        orderId: 'ord-1',
+        requestedStatus: 'delivered',
+        fetchSnapshot: async () => fakeSnapshot,
+      }),
+    /business_invoice_counters/i
+  );
+  assert.equal(fallbackQueried, false, '42P01 missing-table error must surface instead of triggering fallback');
+
+  // Missing-column (42703) inside create_sale_atomic must NOT trigger fallback
+  let saleFallbackQueried = false;
+  const colErrSaleAdmin = {
+    rpc: async () => ({
+      data: null,
+      error: { code: '42703', message: 'column "idempotency_key" does not exist' },
+    }),
+    from: (table: string) => {
+      if (table !== 'products') saleFallbackQueried = true;
+      return {
+        select: () => ({
+          eq: async () => ({ data: [], error: null }),
+        }),
+      };
+    },
+  } as unknown as Parameters<typeof dbCreateSaleWithDeps>[0]['admin'];
+
+  await assert.rejects(
+    () =>
+      dbCreateSaleWithDeps({
+        admin: colErrSaleAdmin,
+        user,
+        biz,
+        input: {
+          paymentMode: 'Cash',
+          items: [{ productName: 'Milk', quantity: 1, unitPrice: 30 }],
+        },
+        fetchSnapshot: async () => fakeSnapshot,
+      }),
+    /idempotency_key/i
+  );
+  assert.equal(saleFallbackQueried, false, '42703 missing-column error must surface instead of triggering fallback');
+
+  // Genuine PGRST202 missing-function triggers fallback cleanly in dbCreateSaleWithDeps
+  let fallbackSaleCalled = false;
+  const missingSaleRpcAdmin = {
+    rpc: async (fn: string) => {
+      if (fn === 'create_sale_atomic') {
+        return {
+          data: null,
+          error: {
+            code: 'PGRST202',
+            message: 'Could not find the function public.create_sale_atomic in the schema cache',
+          },
+        };
+      }
+      if (fn === 'allocate_business_invoice_number') {
+        return { data: 'VV-2026-0077', error: null };
+      }
+      return { data: null, error: null };
+    },
+    from: (table: string) => ({
+      select: () => ({
+        eq: () =>
+          table === 'products'
+            ? Promise.resolve({ data: [], error: null })
+            : { eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) },
+      }),
+      insert: () => {
+        if (table === 'sales') {
+          fallbackSaleCalled = true;
+          return {
+            select: () => ({
+              single: async () => ({ data: { id: 'sale-fallback-ok' }, error: null }),
+            }),
+          };
+        }
+        return Promise.resolve({ error: null });
+      },
+    }),
+  } as unknown as Parameters<typeof dbCreateSaleWithDeps>[0]['admin'];
+
+  const fallbackSaleSnap = await dbCreateSaleWithDeps({
+    admin: missingSaleRpcAdmin,
+    user,
+    biz,
+    input: {
+      paymentMode: 'Cash',
+      items: [{ productName: 'Bread', quantity: 1, unitPrice: 40 }],
+    },
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(fallbackSaleSnap, fakeSnapshot);
+  assert.equal(fallbackSaleCalled, true, 'Genuine PGRST202 missing RPC must use fallback');
+});
+
+

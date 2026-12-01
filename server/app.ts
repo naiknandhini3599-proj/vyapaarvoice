@@ -766,6 +766,8 @@ export function createApp(options: CreateAppOptions = {}) {
       const sql3Path = path.join(rootDir, 'supabase', 'migrations', '003_card_cover_socials_image_source.sql');
       const sql4Path = path.join(rootDir, 'supabase', 'migrations', '004_smart_notifications_system.sql');
       const sql5Path = path.join(rootDir, 'supabase', 'migrations', '005_order_delivery_workflow.sql');
+      const sql6Path = path.join(rootDir, 'supabase', 'migrations', '006_fix_order_status_and_invoice_sequence.sql');
+      const sql7Path = path.join(rootDir, 'supabase', 'migrations', '007_atomic_create_sale.sql');
       let sql = fs.readFileSync(sql1Path, 'utf8');
       if (fs.existsSync(sql2Path)) {
         sql += `\n\n-- ======================================================\n-- Migration 002: Storefront Orders & Storage\n-- ======================================================\n\n${fs.readFileSync(sql2Path, 'utf8')}`;
@@ -778,6 +780,12 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       if (fs.existsSync(sql5Path)) {
         sql += `\n\n-- ======================================================\n-- Migration 005: Delivery Completion Status & Order Indexes\n-- ======================================================\n\n${fs.readFileSync(sql5Path, 'utf8')}`;
+      }
+      if (fs.existsSync(sql6Path)) {
+        sql += `\n\n-- ======================================================\n-- Migration 006: Order Status Constraint, Atomic RPCs & Invoice Sequence\n-- ======================================================\n\n${fs.readFileSync(sql6Path, 'utf8')}`;
+      }
+      if (fs.existsSync(sql7Path)) {
+        sql += `\n\n-- ======================================================\n-- Migration 007: Transactional Atomic Sale Creation RPC\n-- ======================================================\n\n${fs.readFileSync(sql7Path, 'utf8')}`;
       }
       res.json({ sql });
     } catch (err) {

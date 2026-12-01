@@ -83,7 +83,12 @@ function num(v: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function isPgUniqueViolation(err: { code?: string; message?: string } | null | undefined, constraintHint?: string): boolean {
+type PgErrorLike =
+  | { code?: string; message?: string; details?: string; hint?: string; constraint?: string }
+  | null
+  | undefined;
+
+function isPgUniqueViolation(err: PgErrorLike, constraintHint?: string): boolean {
   if (!err) return false;
   const msg = String(err.message || '');
   const isUnique = err.code === '23505' || /duplicate key value violates unique constraint/i.test(msg);
@@ -92,22 +97,107 @@ function isPgUniqueViolation(err: { code?: string; message?: string } | null | u
   return msg.toLowerCase().includes(constraintHint.toLowerCase());
 }
 
-function isPgStatusCheckViolation(err: { code?: string; message?: string } | null | undefined): boolean {
-  if (!err) return false;
-  const msg = String(err.message || '');
-  return err.code === '23514' || /storefront_orders_status_check/i.test(msg);
+export function extractPgCheckConstraintName(err: PgErrorLike): string | null {
+  if (!err) return null;
+  if (typeof err.constraint === 'string' && err.constraint.trim()) {
+    return err.constraint.trim();
+  }
+  const combined = `${String(err.message || '')} ${String(err.details || '')}`;
+  const match = /violates check constraint\s+"([^"]+)"/i.exec(combined);
+  if (match?.[1]) return match[1].trim();
+  return null;
 }
 
-function isPgAuthorizationError(err: { code?: string; message?: string } | null | undefined): boolean {
+export function isPgStatusCheckViolation(err: PgErrorLike): boolean {
+  if (!err) return false;
+  const constraintName = extractPgCheckConstraintName(err);
+  if (constraintName) {
+    return (
+      constraintName === 'storefront_orders_status_check' ||
+      constraintName === 'order_status_history_status_check'
+    );
+  }
+  const combined = `${String(err.message || '')} ${String(err.details || '')}`;
+  return /\bstorefront_orders_status_check\b|\border_status_history_status_check\b/i.test(combined);
+}
+
+export function mapPgCheckConstraintError(
+  err: PgErrorLike,
+  context?: { status?: string }
+): Error | null {
+  if (!err) return null;
+  const constraintName = extractPgCheckConstraintName(err);
+  const msg = String(err.message || '');
+  const isCheck = err.code === '23514' || /violates check constraint/i.test(msg) || Boolean(constraintName);
+  if (!isCheck) return null;
+
+  if (isPgStatusCheckViolation(err)) {
+    const statusLabel = context?.status ? `"${context.status}"` : 'the requested value';
+    return new Error(
+      `Database constraint ${constraintName || 'storefront_orders_status_check'} rejected status ${statusLabel}. Apply supabase/migrations/006_fix_order_status_and_invoice_sequence.sql in Supabase SQL Editor.`
+    );
+  }
+
+  switch (constraintName) {
+    case 'storefront_orders_payment_status_check':
+      return new Error(
+        'Order payment status failed database validation (storefront_orders_payment_status_check). Allowed values are unpaid, pending, paid, or refunded.'
+      );
+    case 'storefront_orders_fulfillment_type_check':
+      return new Error(
+        'Invalid fulfillment type (storefront_orders_fulfillment_type_check). Allowed values are pickup or delivery.'
+      );
+    case 'storefront_orders_payment_method_check':
+      return new Error('Invalid storefront payment method (storefront_orders_payment_method_check).');
+    case 'products_available_stock_check':
+      return new Error(
+        'Insufficient stock: product available stock cannot become negative (products_available_stock_check).'
+      );
+    case 'customers_total_credit_check':
+    case 'customers_total_paid_check':
+    case 'customers_total_adjustments_check':
+      return new Error(
+        `Customer balance validation failed (${constraintName}). Balance totals cannot be negative.`
+      );
+    case 'sales_payment_mode_check':
+      return new Error(
+        'Invalid payment mode (sales_payment_mode_check). Allowed values are Cash, UPI, Udhaar, or Mixed.'
+      );
+    case 'sales_net_amount_check':
+    case 'sales_gross_amount_check':
+    case 'sales_paid_amount_check':
+    case 'sales_discount_amount_check':
+    case 'sales_tax_amount_check':
+      return new Error(`Sale amount validation failed (${constraintName}). Amounts cannot be negative.`);
+    case 'payments_amount_check':
+    case 'credit_transactions_amount_check':
+      return new Error(`Transaction amount must be positive (${constraintName}).`);
+    default:
+      return new Error(
+        constraintName
+          ? `Database validation failed on constraint "${constraintName}": ${msg || 'Invalid value.'}`
+          : msg || 'Database check constraint validation failed.'
+      );
+  }
+}
+
+function isPgAuthorizationError(err: PgErrorLike): boolean {
   if (!err) return false;
   const msg = String(err.message || '');
   return err.code === '42501' || /forbidden|authentication required|not authorized|caller identity mismatch/i.test(msg);
 }
 
-function isPgMissingFunctionError(err: { code?: string; message?: string } | null | undefined): boolean {
+export function isPgMissingFunctionError(err: PgErrorLike): boolean {
   if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  if (code === '42P01' || code === '42703' || code === 'PGRST204' || code === 'PGRST205') {
+    return false;
+  }
+  if (code === '42883' || code === 'PGRST202') {
+    return true;
+  }
   const msg = String(err.message || '');
-  return err.code === '42883' || /could not find the function|does not exist/i.test(msg);
+  return /could not find the function|\bfunction\b[^.\n]*\bdoes not exist\b/i.test(msg);
 }
 
 export async function allocatePgInvoiceNumber(
@@ -832,7 +922,7 @@ export async function fetchWorkspaceSnapshot(
         subtotalAmount: o.subtotal_amount !== undefined && o.subtotal_amount !== null ? num(o.subtotal_amount) : num(o.total_amount),
         deliveryFee: num(o.delivery_fee, 0),
         totalAmount: num(o.total_amount),
-        saleId: o.sale_id || null,
+        saleId: o.sale_id || o.sales_id || null,
         trackingToken: o.tracking_token || '',
         deliveredAt: o.delivered_at || null,
         deliveredBy: o.delivered_by || null,
@@ -896,7 +986,8 @@ export async function fetchWorkspaceSnapshot(
   };
 }
 
-async function logAudit(
+async function logAuditWithAdmin(
+  admin: SupabaseClient,
   bizId: string,
   userId: string,
   entityType: string,
@@ -905,7 +996,6 @@ async function logAudit(
   beforeData?: unknown,
   afterData?: unknown
 ) {
-  const admin = requireAdmin();
   await admin.from('audit_logs').insert({
     business_id: bizId,
     actor_user_id: userId,
@@ -915,6 +1005,18 @@ async function logAudit(
     before_data: beforeData ?? null,
     after_data: afterData ?? null,
   });
+}
+
+async function logAudit(
+  bizId: string,
+  userId: string,
+  entityType: string,
+  entityId: string | null,
+  action: string,
+  beforeData?: unknown,
+  afterData?: unknown
+) {
+  return logAuditWithAdmin(requireAdmin(), bizId, userId, entityType, entityId, action, beforeData, afterData);
 }
 
 export async function dbUpdateBusiness(
@@ -955,8 +1057,12 @@ export async function dbUpdateBusiness(
   return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-async function dbFindOrCreateCustomer(bizId: string, name: string, phone = ''): Promise<string> {
-  const admin = requireAdmin();
+async function findOrCreateCustomerWithAdmin(
+  admin: SupabaseClient,
+  bizId: string,
+  name: string,
+  phone = ''
+): Promise<string> {
   const clean = name.trim();
   if (!clean) {
     throw new Error('Customer name is required.');
@@ -980,19 +1086,24 @@ async function dbFindOrCreateCustomer(bizId: string, name: string, phone = ''): 
     .insert({ business_id: bizId, name: clean, phone: phone.trim() })
     .select('id')
     .single();
-  if (error || !created) throw new Error(error?.message || 'Unable to create customer.');
+  if (error || !created) throw mapPgCheckConstraintError(error) || new Error(error?.message || 'Unable to create customer.');
   return created.id;
 }
 
-export async function dbCreateSale(user: User, input: CreateSaleInput, requestedBusinessId?: string) {
-  const admin = requireAdmin();
-  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
-  const saleDate = input.saleDate || new Date().toISOString().slice(0, 10);
+async function dbFindOrCreateCustomer(bizId: string, name: string, phone = ''): Promise<string> {
+  return findOrCreateCustomerWithAdmin(requireAdmin(), bizId, name, phone);
+}
 
-  let customerId: string | null = input.customerId || null;
-  if (!customerId && input.customerName?.trim()) {
-    customerId = await dbFindOrCreateCustomer(biz.id, input.customerName.trim());
-  }
+export async function dbCreateSaleWithDeps(params: {
+  admin: SupabaseClient;
+  user: User;
+  biz: BusinessProfile;
+  input: CreateSaleInput;
+  fetchSnapshot?: (user: User, businessId?: string) => Promise<BusinessWorkspaceSnapshot>;
+}): Promise<BusinessWorkspaceSnapshot> {
+  const { admin, user, biz, input } = params;
+  const loadSnapshot = params.fetchSnapshot ?? fetchWorkspaceSnapshot;
+  const saleDate = input.saleDate || new Date().toISOString().slice(0, 10);
 
   const { data: prodRows } = await admin.from('products').select('*').eq('business_id', biz.id);
   const products = prodRows || [];
@@ -1036,11 +1147,54 @@ export async function dbCreateSale(user: User, input: CreateSaleInput, requested
         : netAmount;
 
   const creditDueCheck = roundCurrency(Math.max(0, netAmount - paidAmount));
-  if ((input.paymentMode === 'Udhaar' || creditDueCheck > 0) && !customerId) {
+  if ((input.paymentMode === 'Udhaar' || creditDueCheck > 0) && !input.customerId && !input.customerName?.trim()) {
     throw new Error('Customer selection or customer name is required for Udhaar / credit sales.');
   }
 
   const cleanIdemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() || null : null;
+
+  // Prefer single-transaction PostgreSQL RPC (migration 007) for atomic sale, inventory, payment & credit writes
+  const { data: rpcResult, error: rpcErr } = await admin.rpc('create_sale_atomic', {
+    p_business_id: biz.id,
+    p_actor_user_id: user.id,
+    p_customer_id: input.customerId || null,
+    p_customer_name: input.customerName?.trim() || null,
+    p_sale_date: saleDate,
+    p_gross_amount: grossAmount,
+    p_discount_amount: discountAmount,
+    p_tax_amount: taxAmount,
+    p_net_amount: netAmount,
+    p_paid_amount: paidAmount,
+    p_payment_mode: input.paymentMode,
+    p_source: input.source || 'manual',
+    p_voice_transcript: input.voiceTranscript || null,
+    p_notes: input.notes || '',
+    p_idempotency_key: cleanIdemKey,
+    p_items: preparedItems.map((it) => ({
+      productId: it.productId,
+      productName: it.productName,
+      quantity: it.quantity,
+      unit: it.unit,
+      unitPrice: it.unitPrice,
+      costPriceSnapshot: it.costPriceSnapshot,
+      discountAmount: it.discountAmount,
+      lineTotal: it.lineTotal,
+    })),
+  });
+
+  if (!rpcErr && rpcResult && typeof rpcResult === 'object') {
+    return loadSnapshot(user, biz.id);
+  }
+  if (rpcErr && !isPgMissingFunctionError(rpcErr)) {
+    if (isPgAuthorizationError(rpcErr)) {
+      throw new ForbiddenBusinessError(rpcErr.message || 'Forbidden: caller is not authorized for this business.');
+    }
+    const checkErr = mapPgCheckConstraintError(rpcErr);
+    if (checkErr) throw checkErr;
+    throw new Error(rpcErr.message || 'Failed to save sale.');
+  }
+
+  // Pre-migration-007 fallback with idempotency dedup and reverse-order compensating rollback
   if (cleanIdemKey) {
     const { data: existingSale } = await admin
       .from('sales')
@@ -1049,13 +1203,18 @@ export async function dbCreateSale(user: User, input: CreateSaleInput, requested
       .eq('idempotency_key', cleanIdemKey)
       .maybeSingle();
     if (existingSale) {
-      return fetchWorkspaceSnapshot(user, biz.id);
+      return loadSnapshot(user, biz.id);
     }
+  }
+
+  let customerId: string | null = input.customerId || null;
+  if (!customerId && input.customerName?.trim()) {
+    customerId = await findOrCreateCustomerWithAdmin(admin, biz.id, input.customerName.trim());
   }
 
   let invoiceNumber = '';
   let saleRow: ({ id: string } & Record<string, unknown>) | null = null;
-  let saleErr: { code?: string; message?: string } | null = null;
+  let saleErr: PgErrorLike = null;
 
   for (let attempt = 0; attempt < 6; attempt += 1) {
     invoiceNumber = await allocatePgInvoiceNumber(admin, biz.id, user.id, 'VV', attempt);
@@ -1089,7 +1248,7 @@ export async function dbCreateSale(user: User, input: CreateSaleInput, requested
     }
     saleErr = res.error;
     if (cleanIdemKey && isPgUniqueViolation(res.error, 'idempotency_key')) {
-      return fetchWorkspaceSnapshot(user, biz.id);
+      return loadSnapshot(user, biz.id);
     }
     if (isPgUniqueViolation(res.error, 'invoice_number')) {
       continue;
@@ -1097,97 +1256,224 @@ export async function dbCreateSale(user: User, input: CreateSaleInput, requested
     break;
   }
 
-  if (saleErr || !saleRow) throw new Error(saleErr?.message || 'Failed to save sale.');
-
-  // Insert sale_items and roll back sale header if item insertion fails
-  const itemRows = preparedItems.map((it) => ({
-    business_id: biz.id,
-    sale_id: saleRow.id,
-    product_id: it.productId,
-    product_name: it.productName,
-    quantity: it.quantity,
-    returned_quantity: 0,
-    unit: it.unit,
-    unit_price: it.unitPrice,
-    cost_price_snapshot: it.costPriceSnapshot,
-    discount_amount: it.discountAmount,
-    line_total: it.lineTotal,
-  }));
-  const { error: itemsErr } = await admin.from('sale_items').insert(itemRows);
-  if (itemsErr) {
-    await admin.from('sales').delete().eq('id', saleRow.id);
-    throw new Error(itemsErr.message);
+  if (saleErr || !saleRow) {
+    throw mapPgCheckConstraintError(saleErr) || new Error(saleErr?.message || 'Failed to save sale.');
   }
 
-  for (const it of preparedItems) {
-    if (it.matched) {
-      const current = num(it.matched.available_stock);
-      const nextStock = Math.max(0, roundQty(current - it.quantity));
-      const delta = roundQty(nextStock - current);
-      const { error: updErr } = await admin.from('products').update({ available_stock: nextStock }).eq('id', it.matched.id);
-      if (updErr) throw new Error(updErr.message);
-      const { error: smErr } = await admin.from('stock_movements').insert({
+  const originalProductStocks = new Map<string, number>();
+  let stockMovementsInserted = false;
+  let paymentInserted = false;
+  let creditTxInserted = false;
+  let customerCreditRestore: { id: string; previousCredit: number } | null = null;
+  let saleItemsInserted = false;
+
+  const rollbackSaleFallback = async () => {
+    if (customerCreditRestore) {
+      await Promise.resolve(
+        admin
+          .from('customers')
+          .update({ total_credit: customerCreditRestore.previousCredit })
+          .eq('id', customerCreditRestore.id)
+          .eq('business_id', biz.id)
+      ).catch(() => {});
+    }
+    if (creditTxInserted) {
+      await Promise.resolve(
+        admin
+          .from('credit_transactions')
+          .delete()
+          .eq('sale_id', saleRow.id)
+          .eq('business_id', biz.id)
+      ).catch(() => {});
+    }
+    if (paymentInserted) {
+      await Promise.resolve(
+        admin
+          .from('payments')
+          .delete()
+          .eq('sale_id', saleRow.id)
+          .eq('business_id', biz.id)
+      ).catch(() => {});
+    }
+    if (stockMovementsInserted) {
+      await Promise.resolve(
+        admin
+          .from('stock_movements')
+          .delete()
+          .eq('reference_id', saleRow.id)
+          .eq('reference_type', 'sale')
+          .eq('business_id', biz.id)
+      ).catch(() => {});
+    }
+    for (const [productId, previousStock] of originalProductStocks.entries()) {
+      await Promise.resolve(
+        admin
+          .from('products')
+          .update({ available_stock: previousStock })
+          .eq('id', productId)
+          .eq('business_id', biz.id)
+      ).catch(() => {});
+    }
+    if (saleItemsInserted) {
+      await Promise.resolve(
+        admin
+          .from('sale_items')
+          .delete()
+          .eq('sale_id', saleRow.id)
+          .eq('business_id', biz.id)
+      ).catch(() => {});
+    }
+    await Promise.resolve(
+      admin
+        .from('sales')
+        .delete()
+        .eq('id', saleRow.id)
+        .eq('business_id', biz.id)
+    ).catch(() => {});
+  };
+
+  try {
+    const itemRows = preparedItems.map((it) => ({
+      business_id: biz.id,
+      sale_id: saleRow.id,
+      product_id: it.productId,
+      product_name: it.productName,
+      quantity: it.quantity,
+      returned_quantity: 0,
+      unit: it.unit,
+      unit_price: it.unitPrice,
+      cost_price_snapshot: it.costPriceSnapshot,
+      discount_amount: it.discountAmount,
+      line_total: it.lineTotal,
+    }));
+    const { error: itemsErr } = await admin.from('sale_items').insert(itemRows);
+    if (itemsErr) {
+      throw mapPgCheckConstraintError(itemsErr) || new Error(itemsErr.message);
+    }
+    saleItemsInserted = true;
+
+    const currentStockByProduct = new Map<string, number>();
+    for (const it of preparedItems) {
+      if (it.matched) {
+        const productId = String(it.matched.id);
+        const current = currentStockByProduct.has(productId)
+          ? currentStockByProduct.get(productId)!
+          : num(it.matched.available_stock);
+        if (!originalProductStocks.has(productId)) {
+          originalProductStocks.set(productId, current);
+        }
+        const nextStock = Math.max(0, roundQty(current - it.quantity));
+        const delta = roundQty(nextStock - current);
+        const { error: updErr } = await admin
+          .from('products')
+          .update({ available_stock: nextStock })
+          .eq('id', productId)
+          .eq('business_id', biz.id);
+        if (updErr) {
+          throw mapPgCheckConstraintError(updErr) || new Error(updErr.message);
+        }
+        currentStockByProduct.set(productId, nextStock);
+
+        const { error: smErr } = await admin.from('stock_movements').insert({
+          business_id: biz.id,
+          product_id: productId,
+          movement_type: 'sale',
+          quantity_delta: delta,
+          balance_after: nextStock,
+          reference_type: 'sale',
+          reference_id: saleRow.id,
+          note: `Invoice ${invoiceNumber}`,
+          created_by: user.id,
+        });
+        if (smErr) {
+          throw mapPgCheckConstraintError(smErr) || new Error(smErr.message);
+        }
+        stockMovementsInserted = true;
+      }
+    }
+
+    if (paidAmount > 0 && input.paymentMode !== 'Udhaar') {
+      const { error: payErr } = await admin.from('payments').insert({
         business_id: biz.id,
-        product_id: it.matched.id,
-        movement_type: 'sale',
-        quantity_delta: delta,
-        balance_after: nextStock,
-        reference_type: 'sale',
-        reference_id: saleRow.id,
-        note: `Invoice ${invoiceNumber}`,
+        customer_id: customerId,
+        sale_id: saleRow.id,
+        payment_direction: 'incoming',
+        amount: paidAmount,
+        payment_mode: input.paymentMode === 'UPI' ? 'UPI' : 'Cash',
+        payment_date: saleDate,
+        note: `Payment for ${invoiceNumber}`,
+        source: input.source || 'manual',
+        idempotency_key: cleanIdemKey ? `sale-pay:${cleanIdemKey}` : null,
         created_by: user.id,
       });
-      if (smErr) throw new Error(smErr.message);
+      if (payErr) {
+        throw mapPgCheckConstraintError(payErr) || new Error(payErr.message);
+      }
+      paymentInserted = true;
     }
-  }
 
-  if (paidAmount > 0 && input.paymentMode !== 'Udhaar') {
-    const { error: payErr } = await admin.from('payments').insert({
-      business_id: biz.id,
-      customer_id: customerId,
-      sale_id: saleRow.id,
-      payment_direction: 'incoming',
-      amount: paidAmount,
-      payment_mode: input.paymentMode === 'UPI' ? 'UPI' : 'Cash',
-      payment_date: saleDate,
-      note: `Payment for ${invoiceNumber}`,
-      source: input.source || 'manual',
-      created_by: user.id,
-    });
-    if (payErr) throw new Error(payErr.message);
-  }
+    const creditDue = roundCurrency(Math.max(0, netAmount - paidAmount));
+    if (creditDue > 0 && customerId) {
+      const { error: credErr } = await admin.from('credit_transactions').insert({
+        business_id: biz.id,
+        customer_id: customerId,
+        sale_id: saleRow.id,
+        entry_type: 'credit_given',
+        amount: creditDue,
+        transaction_date: saleDate,
+        note: `Invoice ${invoiceNumber} (${input.paymentMode})`,
+        source: input.source || 'manual',
+        idempotency_key: cleanIdemKey ? `sale-credit:${cleanIdemKey}` : null,
+        created_by: user.id,
+      });
+      if (credErr) {
+        throw mapPgCheckConstraintError(credErr) || new Error(credErr.message);
+      }
+      creditTxInserted = true;
 
-  const creditDue = roundCurrency(Math.max(0, netAmount - paidAmount));
-  if (creditDue > 0 && customerId) {
-    const { error: credErr } = await admin.from('credit_transactions').insert({
-      business_id: biz.id,
-      customer_id: customerId,
-      sale_id: saleRow.id,
-      entry_type: 'credit_given',
-      amount: creditDue,
-      transaction_date: saleDate,
-      note: `Invoice ${invoiceNumber} (${input.paymentMode})`,
-      source: input.source || 'manual',
-      created_by: user.id,
-    });
-    if (credErr) throw new Error(credErr.message);
-    const { data: cust } = await admin.from('customers').select('total_credit').eq('id', customerId).single();
-    if (cust) {
+      const { data: cust, error: custFetchErr } = await admin
+        .from('customers')
+        .select('total_credit')
+        .eq('id', customerId)
+        .eq('business_id', biz.id)
+        .single();
+      if (custFetchErr || !cust) {
+        throw new Error(custFetchErr?.message || 'Unable to load customer credit balance.');
+      }
+      const prevCredit = num(cust.total_credit);
       const { error: custErr } = await admin
         .from('customers')
-        .update({ total_credit: roundCurrency(num(cust.total_credit) + creditDue) })
-        .eq('id', customerId);
-      if (custErr) throw new Error(custErr.message);
+        .update({ total_credit: roundCurrency(prevCredit + creditDue) })
+        .eq('id', customerId)
+        .eq('business_id', biz.id);
+      if (custErr) {
+        throw mapPgCheckConstraintError(custErr) || new Error(custErr.message);
+      }
+      customerCreditRestore = { id: customerId, previousCredit: prevCredit };
     }
+  } catch (err) {
+    await rollbackSaleFallback();
+    throw err;
   }
 
-  await logAudit(biz.id, user.id, 'sale', saleRow.id, 'sale.created', null, {
+  await logAuditWithAdmin(admin, biz.id, user.id, 'sale', saleRow.id, 'sale.created', null, {
     invoiceNumber,
     netAmount,
     paymentMode: input.paymentMode,
   });
 
-  return fetchWorkspaceSnapshot(user, biz.id);
+  return loadSnapshot(user, biz.id);
+}
+
+export async function dbCreateSale(user: User, input: CreateSaleInput, requestedBusinessId?: string) {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  return dbCreateSaleWithDeps({
+    admin,
+    user,
+    biz,
+    input,
+  });
 }
 
 export async function dbCancelSale(user: User, saleId: string, requestedBusinessId?: string) {
@@ -1511,91 +1797,177 @@ export async function dbUpsertCustomer(
   return fetchWorkspaceSnapshot(user, biz.id);
 }
 
-export async function dbRecordCredit(
-  user: User,
-  input: {
-    customerId?: string;
-    customerName: string;
-    phone?: string;
-    entryType?: 'credit_given' | 'adjustment';
-    amount: number;
-    note?: string;
-    source?: 'voice' | 'manual';
-    createSale?: boolean;
-    idempotencyKey?: string;
-  },
-  requestedBusinessId?: string
-) {
-  const admin = requireAdmin();
-  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
-  const customerId = input.customerId || (await dbFindOrCreateCustomer(biz.id, input.customerName, input.phone || ''));
+export interface RecordCreditInput {
+  customerId?: string;
+  customerName: string;
+  phone?: string;
+  entryType?: 'credit_given' | 'adjustment';
+  amount: number;
+  note?: string;
+  source?: 'voice' | 'manual';
+  createSale?: boolean;
+  idempotencyKey?: string;
+}
+
+export async function dbRecordCreditWithDeps(params: {
+  admin: SupabaseClient;
+  user: User;
+  biz: BusinessProfile;
+  input: RecordCreditInput;
+  fetchSnapshot?: (user: User, businessId?: string) => Promise<BusinessWorkspaceSnapshot>;
+}): Promise<BusinessWorkspaceSnapshot> {
+  const { admin, user, biz, input } = params;
+  const loadSnapshot = params.fetchSnapshot ?? fetchWorkspaceSnapshot;
   const entryType = input.entryType === 'adjustment' ? 'adjustment' : 'credit_given';
   const amount = roundCurrency(Number(input.amount));
+  const cleanIdemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() || null : null;
 
   if (entryType === 'credit_given' && input.createSale) {
-    return dbCreateSale(
+    return dbCreateSaleWithDeps({
+      admin,
       user,
-      {
-        customerId,
+      biz,
+      input: {
+        customerId: input.customerId,
         customerName: input.customerName,
         paymentMode: 'Udhaar',
         source: input.source || 'manual',
         notes: input.note || 'Customer Udhaar sale',
+        ...(cleanIdemKey ? { idempotencyKey: cleanIdemKey } : {}),
         items: [{ productName: input.note?.trim() || 'Credit Goods', quantity: 1, unit: 'order', unitPrice: amount }],
       },
-      biz.id
-    );
+      fetchSnapshot: loadSnapshot,
+    });
   }
 
-  await admin.from('credit_transactions').insert({
-    business_id: biz.id,
-    customer_id: customerId,
-    entry_type: entryType,
-    amount,
-    transaction_date: new Date().toISOString().slice(0, 10),
-    note: input.note || (entryType === 'credit_given' ? 'Udhaar given' : 'Credit adjustment'),
-    source: input.source || 'manual',
-    created_by: user.id,
-  });
-
-  const { data: cust } = await admin.from('customers').select('total_credit, total_adjustments').eq('id', customerId).single();
-  if (cust) {
-    if (entryType === 'credit_given') {
-      await admin
-        .from('customers')
-        .update({ total_credit: roundCurrency(num(cust.total_credit) + amount) })
-        .eq('id', customerId);
-    } else {
-      await admin
-        .from('customers')
-        .update({ total_adjustments: roundCurrency(num(cust.total_adjustments) + amount) })
-        .eq('id', customerId);
+  if (cleanIdemKey) {
+    const { data: existingCredit } = await admin
+      .from('credit_transactions')
+      .select('id')
+      .eq('business_id', biz.id)
+      .eq('idempotency_key', cleanIdemKey)
+      .maybeSingle();
+    if (existingCredit) {
+      return loadSnapshot(user, biz.id);
     }
   }
-  return fetchWorkspaceSnapshot(user, biz.id);
+
+  const customerId =
+    input.customerId || (await findOrCreateCustomerWithAdmin(admin, biz.id, input.customerName, input.phone || ''));
+
+  const { data: insertedCredit, error: credErr } = await admin
+    .from('credit_transactions')
+    .insert({
+      business_id: biz.id,
+      customer_id: customerId,
+      entry_type: entryType,
+      amount,
+      transaction_date: new Date().toISOString().slice(0, 10),
+      note: input.note || (entryType === 'credit_given' ? 'Udhaar given' : 'Credit adjustment'),
+      source: input.source || 'manual',
+      idempotency_key: cleanIdemKey,
+      created_by: user.id,
+    })
+    .select('id')
+    .single();
+
+  if (credErr) {
+    if (cleanIdemKey && isPgUniqueViolation(credErr, 'idempotency_key')) {
+      return loadSnapshot(user, biz.id);
+    }
+    throw mapPgCheckConstraintError(credErr) || new Error(credErr.message || 'Failed to record credit transaction.');
+  }
+
+  const { data: cust, error: custFetchErr } = await admin
+    .from('customers')
+    .select('total_credit, total_adjustments')
+    .eq('id', customerId)
+    .eq('business_id', biz.id)
+    .single();
+  if (custFetchErr) {
+    if (insertedCredit?.id) {
+      await Promise.resolve(
+        admin.from('credit_transactions').delete().eq('id', insertedCredit.id).eq('business_id', biz.id)
+      ).catch(() => {});
+    }
+    throw new Error(custFetchErr.message);
+  }
+  if (cust) {
+    const updatePatch =
+      entryType === 'credit_given'
+        ? { total_credit: roundCurrency(num(cust.total_credit) + amount) }
+        : { total_adjustments: roundCurrency(num(cust.total_adjustments) + amount) };
+    const { error: custUpdErr } = await admin
+      .from('customers')
+      .update(updatePatch)
+      .eq('id', customerId)
+      .eq('business_id', biz.id);
+    if (custUpdErr) {
+      if (insertedCredit?.id) {
+        await Promise.resolve(
+          admin.from('credit_transactions').delete().eq('id', insertedCredit.id).eq('business_id', biz.id)
+        ).catch(() => {});
+      }
+      throw mapPgCheckConstraintError(custUpdErr) || new Error(custUpdErr.message);
+    }
+  }
+  return loadSnapshot(user, biz.id);
 }
 
-export async function dbRecordPayment(
+export async function dbRecordCredit(
   user: User,
-  input: {
-    customerId?: string;
-    customerName?: string;
-    saleId?: string;
-    amount: number;
-    paymentMode: 'Cash' | 'UPI' | 'Bank';
-    paymentDate?: string;
-    referenceNumber?: string;
-    note?: string;
-    source?: 'voice' | 'manual';
-    idempotencyKey?: string;
-  },
+  input: RecordCreditInput,
   requestedBusinessId?: string
 ) {
   const admin = requireAdmin();
   const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  return dbRecordCreditWithDeps({
+    admin,
+    user,
+    biz,
+    input,
+  });
+}
+
+export interface RecordPaymentInput {
+  customerId?: string;
+  customerName?: string;
+  saleId?: string;
+  amount: number;
+  paymentMode: 'Cash' | 'UPI' | 'Bank';
+  paymentDate?: string;
+  referenceNumber?: string;
+  note?: string;
+  source?: 'voice' | 'manual';
+  idempotencyKey?: string;
+}
+
+export async function dbRecordPaymentWithDeps(params: {
+  admin: SupabaseClient;
+  user: User;
+  biz: BusinessProfile;
+  input: RecordPaymentInput;
+  fetchSnapshot?: (user: User, businessId?: string) => Promise<BusinessWorkspaceSnapshot>;
+}): Promise<BusinessWorkspaceSnapshot> {
+  const { admin, user, biz, input } = params;
+  const loadSnapshot = params.fetchSnapshot ?? fetchWorkspaceSnapshot;
+  const cleanIdemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() || null : null;
+
+  if (cleanIdemKey) {
+    const { data: existingPayment } = await admin
+      .from('payments')
+      .select('id')
+      .eq('business_id', biz.id)
+      .eq('idempotency_key', cleanIdemKey)
+      .maybeSingle();
+    if (existingPayment) {
+      return loadSnapshot(user, biz.id);
+    }
+  }
+
   let customerId = input.customerId || null;
   if (!customerId && input.customerName?.trim()) {
-    customerId = await dbFindOrCreateCustomer(biz.id, input.customerName.trim());
+    customerId = await findOrCreateCustomerWithAdmin(admin, biz.id, input.customerName.trim());
   }
   const amount = roundCurrency(Number(input.amount));
 
@@ -1612,24 +1984,67 @@ export async function dbRecordPayment(
       reference_number: input.referenceNumber || '',
       note: input.note || 'Payment received',
       source: input.source || 'manual',
+      idempotency_key: cleanIdemKey,
       created_by: user.id,
     })
     .select('*')
     .single();
-  if (error) throw new Error(error.message);
+  if (error) {
+    if (cleanIdemKey && isPgUniqueViolation(error, 'idempotency_key')) {
+      return loadSnapshot(user, biz.id);
+    }
+    throw mapPgCheckConstraintError(error) || new Error(error.message);
+  }
 
   if (customerId) {
-    const { data: cust } = await admin.from('customers').select('total_paid').eq('id', customerId).single();
+    const { data: cust, error: custFetchErr } = await admin
+      .from('customers')
+      .select('total_paid')
+      .eq('id', customerId)
+      .eq('business_id', biz.id)
+      .single();
+    if (custFetchErr) {
+      if (payRow?.id) {
+        await Promise.resolve(
+          admin.from('payments').delete().eq('id', payRow.id).eq('business_id', biz.id)
+        ).catch(() => {});
+      }
+      throw new Error(custFetchErr.message);
+    }
     if (cust) {
-      await admin
+      const { error: custUpdErr } = await admin
         .from('customers')
         .update({ total_paid: roundCurrency(num(cust.total_paid) + amount) })
-        .eq('id', customerId);
+        .eq('id', customerId)
+        .eq('business_id', biz.id);
+      if (custUpdErr) {
+        if (payRow?.id) {
+          await Promise.resolve(
+            admin.from('payments').delete().eq('id', payRow.id).eq('business_id', biz.id)
+          ).catch(() => {});
+        }
+        throw mapPgCheckConstraintError(custUpdErr) || new Error(custUpdErr.message);
+      }
     }
   }
 
-  await logAudit(biz.id, user.id, 'payment', payRow?.id || null, 'payment.recorded', null, payRow);
-  return fetchWorkspaceSnapshot(user, biz.id);
+  await logAuditWithAdmin(admin, biz.id, user.id, 'payment', payRow?.id || null, 'payment.recorded', null, payRow);
+  return loadSnapshot(user, biz.id);
+}
+
+export async function dbRecordPayment(
+  user: User,
+  input: RecordPaymentInput,
+  requestedBusinessId?: string
+) {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  return dbRecordPaymentWithDeps({
+    admin,
+    user,
+    biz,
+    input,
+  });
 }
 
 export async function dbUpsertProduct(
@@ -2962,7 +3377,7 @@ function mapPgOrder(orderRow: Record<string, any>, itemRows: Array<Record<string
         : num(orderRow.total_amount),
     deliveryFee: num(orderRow.delivery_fee, 0),
     totalAmount: num(orderRow.total_amount),
-    saleId: orderRow.sale_id || null,
+    saleId: orderRow.sale_id || orderRow.sales_id || null,
     trackingToken: orderRow.tracking_token || '',
     deliveredAt: orderRow.delivered_at || null,
     deliveredBy: orderRow.delivered_by || null,
@@ -3125,7 +3540,7 @@ export async function dbCreatePublicStorefrontOrder(
   if (!rpcError && rpcData) {
     return rpcData as StorefrontOrderRecord;
   }
-  if (rpcError && !/could not find the function|42883|does not exist/i.test(rpcError.message)) {
+  if (rpcError && !isPgMissingFunctionError(rpcError)) {
     throw new Error(rpcError.message.replace(/^STORE_UNAVAILABLE:\s*/i, ''));
   }
 
@@ -3494,11 +3909,8 @@ export async function dbUpdateOrderStatusWithDeps(params: {
     if (isPgAuthorizationError(rpcErr)) {
       throw new ForbiddenBusinessError(rpcErr.message || 'Forbidden: caller is not authorized for this business.');
     }
-    if (isPgStatusCheckViolation(rpcErr)) {
-      throw new Error(
-        `Database constraint storefront_orders_status_check rejected status "${status}". Apply supabase/migrations/006_fix_order_status_and_invoice_sequence.sql in Supabase SQL Editor.`
-      );
-    }
+    const checkErr = mapPgCheckConstraintError(rpcErr, { status });
+    if (checkErr) throw checkErr;
     throw new Error(rpcErr.message || 'Unable to update order status.');
   }
 
@@ -3513,24 +3925,58 @@ export async function dbUpdateOrderStatusWithDeps(params: {
 
   const rawCurrent = String(order.status || '').trim().toLowerCase();
   const currentStatus = (rawCurrent === 'confirmed' ? 'accepted' : rawCurrent) as StorefrontOrderStatus;
+  const existingOrderSaleId = (order.sale_id || order.sales_id || null) as string | null;
+
+  const updateOrderRowSafe = async (patch: Record<string, unknown>) => {
+    const attemptUpdate = async (candidate: Record<string, unknown>) =>
+      admin.from('storefront_orders').update(candidate).eq('id', order.id).eq('business_id', biz.id);
+
+    let nextPatch: Record<string, unknown> = { ...patch };
+    let { error } = await attemptUpdate(nextPatch);
+    if (error && /column .* does not exist|schema cache/i.test(error.message)) {
+      const strippedPatch: Record<string, unknown> = { ...nextPatch };
+      delete strippedPatch.payment_status;
+      delete strippedPatch.status_history;
+      delete strippedPatch.delivered_at;
+      delete strippedPatch.delivered_by;
+      delete strippedPatch.delivered_by_name;
+      if ('sale_id' in strippedPatch && /\bsale_id\b/i.test(error.message)) {
+        strippedPatch.sales_id = strippedPatch.sale_id;
+        delete strippedPatch.sale_id;
+      }
+      nextPatch = strippedPatch;
+      ({ error } = await attemptUpdate(nextPatch));
+      if (error && 'sale_id' in nextPatch && /column .* does not exist|schema cache/i.test(error.message)) {
+        const legacySalePatch: Record<string, unknown> = { ...nextPatch, sales_id: nextPatch.sale_id };
+        delete legacySalePatch.sale_id;
+        ({ error } = await attemptUpdate(legacySalePatch));
+      }
+    }
+    return error || null;
+  };
+
   if (currentStatus === status) {
-    if ((status === 'completed' || status === 'delivered') && !order.sale_id) {
+    if ((status === 'completed' || status === 'delivered') && !existingOrderSaleId) {
       const orderSaleIdemKey = `storefront-order:${order.id}`;
       const safeOrderCodeFilter = String(order.order_code || '').replace(/"/g, '');
       const safeIdemFilter = orderSaleIdemKey.replace(/"/g, '');
       const { data: existingSale } = await admin
         .from('sales')
-        .select('id')
+        .select('id, paid_amount, net_amount, status')
         .eq('business_id', biz.id)
         .or(`idempotency_key.eq."${safeIdemFilter}",notes.eq."Online Storefront Order ${safeOrderCodeFilter}"`)
         .limit(1)
         .maybeSingle();
       if (existingSale?.id) {
-        await admin
-          .from('storefront_orders')
-          .update({ sale_id: existingSale.id, payment_status: 'paid' })
-          .eq('id', order.id)
-          .eq('business_id', biz.id);
+        const saleSettled =
+          existingSale.status !== 'cancelled' && num(existingSale.paid_amount) >= num(existingSale.net_amount);
+        const reconcileErr = await updateOrderRowSafe({
+          sale_id: existingSale.id,
+          ...(saleSettled ? { payment_status: 'paid' } : {}),
+        });
+        if (reconcileErr) {
+          throw mapPgCheckConstraintError(reconcileErr, { status }) || new Error(reconcileErr.message);
+        }
       }
     }
     return loadSnapshot(user, biz.id);
@@ -3550,7 +3996,7 @@ export async function dbUpdateOrderStatusWithDeps(params: {
   }
 
   const { data: orderItems } = await admin.from('storefront_order_items').select('*').eq('order_id', order.id);
-  let linkedSaleId: string | null = order.sale_id || null;
+  let linkedSaleId: string | null = existingOrderSaleId;
   let newlyCreatedSaleId: string | null = null;
   let paymentStatus = String(order.payment_status || 'unpaid');
 
@@ -3561,11 +4007,19 @@ export async function dbUpdateOrderStatusWithDeps(params: {
           .from('products')
           .select('available_stock')
           .eq('id', oi.product_id)
+          .eq('business_id', biz.id)
           .maybeSingle();
         if (prod) {
           const next = roundQty(num(prod.available_stock) + num(oi.quantity));
-          await admin.from('products').update({ available_stock: next }).eq('id', oi.product_id);
-          await admin.from('stock_movements').insert({
+          const { error: prodUpdErr } = await admin
+            .from('products')
+            .update({ available_stock: next })
+            .eq('id', oi.product_id)
+            .eq('business_id', biz.id);
+          if (prodUpdErr) {
+            throw mapPgCheckConstraintError(prodUpdErr) || new Error(prodUpdErr.message);
+          }
+          const { error: smErr } = await admin.from('stock_movements').insert({
             business_id: biz.id,
             product_id: oi.product_id,
             movement_type: 'adjustment',
@@ -3576,11 +4030,13 @@ export async function dbUpdateOrderStatusWithDeps(params: {
             note: `Restored stock from ${status} order ${order.order_code}`,
             created_by: user.id,
           });
+          if (smErr) {
+            throw mapPgCheckConstraintError(smErr) || new Error(smErr.message);
+          }
         }
       }
     }
   } else if ((status === 'completed' || status === 'delivered') && !linkedSaleId) {
-    paymentStatus = 'paid';
     const orderSaleIdemKey = `storefront-order:${order.id}`;
 
     // Reconcile any pre-existing sale created for this order (e.g. from retry or partial failure)
@@ -3588,7 +4044,7 @@ export async function dbUpdateOrderStatusWithDeps(params: {
     const safeIdemFilter = orderSaleIdemKey.replace(/"/g, '');
     const { data: existingOrderSale } = await admin
       .from('sales')
-      .select('id')
+      .select('id, paid_amount, net_amount, status')
       .eq('business_id', biz.id)
       .or(`idempotency_key.eq."${safeIdemFilter}",notes.eq."Online Storefront Order ${safeOrderCodeFilter}"`)
       .limit(1)
@@ -3596,11 +4052,22 @@ export async function dbUpdateOrderStatusWithDeps(params: {
 
     if (existingOrderSale?.id) {
       linkedSaleId = existingOrderSale.id as string;
+      if (
+        existingOrderSale.status !== 'cancelled' &&
+        num(existingOrderSale.paid_amount) >= num(existingOrderSale.net_amount)
+      ) {
+        paymentStatus = 'paid';
+      }
     } else {
-      const customerId = await dbFindOrCreateCustomer(biz.id, order.customer_name, order.customer_phone || '');
+      const customerId = await findOrCreateCustomerWithAdmin(
+        admin,
+        biz.id,
+        order.customer_name,
+        order.customer_phone || ''
+      );
       const total = num(order.total_amount);
       let saleRow: Record<string, unknown> | null = null;
-      let saleErr: { code?: string; message?: string } | null = null;
+      let saleErr: PgErrorLike = null;
 
       for (let attempt = 0; attempt < 6; attempt += 1) {
         const invoiceNumber = await allocatePgInvoiceNumber(admin, biz.id, user.id, 'VV-ORD', attempt);
@@ -3635,12 +4102,15 @@ export async function dbUpdateOrderStatusWithDeps(params: {
         if (isPgUniqueViolation(res.error, 'idempotency_key')) {
           const { data: winner } = await admin
             .from('sales')
-            .select('id')
+            .select('id, paid_amount, net_amount, status')
             .eq('business_id', biz.id)
             .eq('idempotency_key', orderSaleIdemKey)
             .maybeSingle();
           if (winner?.id) {
             linkedSaleId = winner.id as string;
+            if (winner.status !== 'cancelled' && num(winner.paid_amount) >= num(winner.net_amount)) {
+              paymentStatus = 'paid';
+            }
             saleErr = null;
             break;
           }
@@ -3652,45 +4122,82 @@ export async function dbUpdateOrderStatusWithDeps(params: {
       }
 
       if (saleErr || (!saleRow && !linkedSaleId)) {
-        throw new Error(saleErr?.message || 'Unable to record order sale.');
+        throw mapPgCheckConstraintError(saleErr) || new Error(saleErr?.message || 'Unable to record order sale.');
       }
 
       if (saleRow) {
         linkedSaleId = saleRow.id as string;
         newlyCreatedSaleId = linkedSaleId;
+        paymentStatus = 'paid';
 
-        const { data: prodRows } = await admin.from('products').select('id, purchase_price').eq('business_id', biz.id);
-        const costMap = new Map((prodRows || []).map((p) => [p.id as string, num(p.purchase_price)]));
-        await admin.from('sale_items').insert(
-          (orderItems || []).map((oi) => ({
-            business_id: biz.id,
-            sale_id: linkedSaleId!,
-            product_id: oi.product_id,
-            product_name: oi.product_name,
-            quantity: num(oi.quantity),
-            returned_quantity: 0,
-            unit: oi.unit || 'pcs',
-            unit_price: num(oi.unit_price),
-            cost_price_snapshot: oi.product_id ? costMap.get(oi.product_id) || 0 : 0,
-            discount_amount: 0,
-            line_total: num(oi.line_total),
-          }))
-        );
-        await admin.from('payments').insert({
-          business_id: biz.id,
-          customer_id: customerId,
-          sale_id: linkedSaleId,
-          payment_direction: 'incoming',
-          amount: total,
-          payment_mode: 'Cash',
-          payment_date: new Date().toISOString().slice(0, 10),
-          reference_number: order.order_code,
-          note: `Settlement for Online Order ${order.order_code}`,
-          source: 'manual',
-          idempotency_key: orderSaleIdemKey,
-          created_by: user.id,
-        });
+        try {
+          const { data: prodRows } = await admin
+            .from('products')
+            .select('id, purchase_price')
+            .eq('business_id', biz.id);
+          const costMap = new Map((prodRows || []).map((p) => [p.id as string, num(p.purchase_price)]));
+          if ((orderItems || []).length > 0) {
+            const { error: itemsErr } = await admin.from('sale_items').insert(
+              (orderItems || []).map((oi) => ({
+                business_id: biz.id,
+                sale_id: linkedSaleId!,
+                product_id: oi.product_id,
+                product_name: oi.product_name,
+                quantity: num(oi.quantity),
+                returned_quantity: 0,
+                unit: oi.unit || 'pcs',
+                unit_price: num(oi.unit_price),
+                cost_price_snapshot: oi.product_id ? costMap.get(oi.product_id) || 0 : 0,
+                discount_amount: 0,
+                line_total: num(oi.line_total),
+              }))
+            );
+            if (itemsErr) {
+              throw mapPgCheckConstraintError(itemsErr) || new Error(itemsErr.message);
+            }
+          }
+          if (total > 0) {
+            const { error: payErr } = await admin.from('payments').insert({
+              business_id: biz.id,
+              customer_id: customerId,
+              sale_id: linkedSaleId,
+              payment_direction: 'incoming',
+              amount: total,
+              payment_mode: 'Cash',
+              payment_date: new Date().toISOString().slice(0, 10),
+              reference_number: order.order_code,
+              note: `Settlement for Online Order ${order.order_code}`,
+              source: 'manual',
+              idempotency_key: orderSaleIdemKey,
+              created_by: user.id,
+            });
+            if (payErr && !isPgUniqueViolation(payErr, 'idempotency_key')) {
+              throw mapPgCheckConstraintError(payErr) || new Error(payErr.message);
+            }
+          }
+        } catch (err) {
+          await Promise.resolve(
+            admin.from('payments').delete().eq('sale_id', newlyCreatedSaleId).eq('business_id', biz.id)
+          ).catch(() => {});
+          await Promise.resolve(
+            admin.from('sale_items').delete().eq('sale_id', newlyCreatedSaleId).eq('business_id', biz.id)
+          ).catch(() => {});
+          await Promise.resolve(
+            admin.from('sales').delete().eq('id', newlyCreatedSaleId).eq('business_id', biz.id)
+          ).catch(() => {});
+          throw err;
+        }
       }
+    }
+  } else if ((status === 'completed' || status === 'delivered') && linkedSaleId) {
+    const { data: linkedSale } = await admin
+      .from('sales')
+      .select('id, paid_amount, net_amount, status')
+      .eq('id', linkedSaleId)
+      .eq('business_id', biz.id)
+      .maybeSingle();
+    if (linkedSale && linkedSale.status !== 'cancelled' && num(linkedSale.paid_amount) >= num(linkedSale.net_amount)) {
+      paymentStatus = 'paid';
     }
   }
 
@@ -3720,52 +4227,40 @@ export async function dbUpdateOrderStatusWithDeps(params: {
         }
       : {}),
   };
-  let { error: ordUpdErr } = await admin
-    .from('storefront_orders')
-    .update(orderUpdate)
-    .eq('id', order.id)
-    .eq('business_id', biz.id);
-  if (ordUpdErr && /column .* does not exist|schema cache/i.test(ordUpdErr.message)) {
-    delete orderUpdate.payment_status;
-    delete orderUpdate.status_history;
-    delete orderUpdate.delivered_at;
-    delete orderUpdate.delivered_by;
-    delete orderUpdate.delivered_by_name;
-    ({ error: ordUpdErr } = await admin
-      .from('storefront_orders')
-      .update(orderUpdate)
-      .eq('id', order.id)
-      .eq('business_id', biz.id));
-  }
+  const ordUpdErr = await updateOrderRowSafe(orderUpdate);
   if (ordUpdErr) {
     // Compensating rollback so failed status updates never leave orphaned sales rows
     if (newlyCreatedSaleId) {
-      await admin.from('payments').delete().eq('sale_id', newlyCreatedSaleId).eq('business_id', biz.id);
-      await admin.from('sale_items').delete().eq('sale_id', newlyCreatedSaleId).eq('business_id', biz.id);
-      await admin.from('sales').delete().eq('id', newlyCreatedSaleId).eq('business_id', biz.id);
+      await Promise.resolve(
+        admin.from('payments').delete().eq('sale_id', newlyCreatedSaleId).eq('business_id', biz.id)
+      ).catch(() => {});
+      await Promise.resolve(
+        admin.from('sale_items').delete().eq('sale_id', newlyCreatedSaleId).eq('business_id', biz.id)
+      ).catch(() => {});
+      await Promise.resolve(
+        admin.from('sales').delete().eq('id', newlyCreatedSaleId).eq('business_id', biz.id)
+      ).catch(() => {});
     }
-    if (isPgStatusCheckViolation(ordUpdErr)) {
-      throw new Error(
-        `Database constraint storefront_orders_status_check rejected status "${status}". Apply supabase/migrations/006_fix_order_status_and_invoice_sequence.sql in Supabase SQL Editor.`
-      );
-    }
+    const checkErr = mapPgCheckConstraintError(ordUpdErr, { status });
+    if (checkErr) throw checkErr;
     throw new Error(ordUpdErr.message);
   }
 
-  // Best-effort append to order_status_history table if migration 002/005/006 is applied
-  await admin
-    .from('order_status_history')
-    .insert({
-      order_id: order.id,
-      business_id: biz.id,
-      status,
-      note: cleanNote || '',
-      actor: 'shopkeeper',
-      changed_at: nowIso,
-    })
-    .then(() => {});
+  // Append to order_status_history when migration 002/005/006 is applied; skip only if table is absent pre-migration
+  const { error: histErr } = await admin.from('order_status_history').insert({
+    order_id: order.id,
+    business_id: biz.id,
+    status,
+    note: cleanNote || '',
+    actor: 'shopkeeper',
+    changed_at: nowIso,
+  });
+  if (histErr && histErr.code !== '42P01' && !/could not find the table|relation .* does not exist/i.test(histErr.message)) {
+    const checkErr = mapPgCheckConstraintError(histErr, { status });
+    if (checkErr) throw checkErr;
+  }
 
-  await logAudit(biz.id, user.id, 'storefront_order', order.id, `order.${status}`, null, {
+  await logAuditWithAdmin(admin, biz.id, user.id, 'storefront_order', order.id, `order.${status}`, null, {
     orderCode: order.order_code,
     status,
     note: cleanNote || undefined,
