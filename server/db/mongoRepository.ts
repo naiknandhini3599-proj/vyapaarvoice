@@ -4093,10 +4093,32 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
         if (!order) return null;
         const rawCurrent = String(order.status || '').trim().toLowerCase();
         const currentStatus = (rawCurrent === 'confirmed' ? 'accepted' : rawCurrent) as StorefrontOrderStatus;
+        if (currentStatus === status) {
+          if ((status === 'delivered' || status === 'completed') && !order.saleId) {
+            const orderSaleIdemKey = `storefront-order:${safeOrderId}`;
+            const existingSale = await col(db, MONGO_COLLECTIONS.sales).findOne(
+              {
+                businessId: biz.id,
+                $or: [
+                  { idempotencyKey: orderSaleIdemKey },
+                  { notes: `Online Storefront Order ${String(order.orderCode)}` },
+                ],
+              },
+              sessionOpts(session)
+            );
+            if (existingSale?.id) {
+              await col(db, MONGO_COLLECTIONS.storefront_orders).updateOne(
+                { id: safeOrderId, businessId: biz.id },
+                { $set: { saleId: String(existingSale.id), paymentStatus: 'paid', updatedAt: nowIso() } },
+                sessionOpts(session)
+              );
+            }
+          }
+          return buildSnapshotFromDb(db, user, biz.id, session);
+        }
         if (isTerminalOrderStatus(currentStatus)) {
           throw new Error(`Order ${String(order.orderCode)} is already finalized (${String(order.status)}).`);
         }
-        if (currentStatus === status) return buildSnapshotFromDb(db, user, biz.id, session);
         const fulfillmentType = order.fulfillmentType === 'delivery' ? 'delivery' : 'pickup';
         if (status === 'out_for_delivery' && fulfillmentType === 'pickup') {
           throw new Error(`Order ${String(order.orderCode)} is a pickup order and cannot be marked out for delivery.`);

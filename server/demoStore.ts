@@ -2738,10 +2738,10 @@ export function demoUpdateOrderStatus(
   ) as StorefrontOrderStatus;
   const rawCurrent = String(order.status || '').trim().toLowerCase();
   const currentStatus = (rawCurrent === 'confirmed' ? 'accepted' : rawCurrent) as StorefrontOrderStatus;
+  if (currentStatus === status) return getDemoWorkspaceSnapshot();
   if (isTerminalOrderStatus(currentStatus)) {
     throw new Error(`Order ${order.orderCode} is already finalized (${order.status}).`);
   }
-  if (currentStatus === status) return getDemoWorkspaceSnapshot();
   const fulfillmentType = order.fulfillmentType === 'delivery' ? 'delivery' : 'pickup';
   if (status === 'out_for_delivery' && fulfillmentType === 'pickup') {
     throw new Error(`Order ${order.orderCode} is a pickup order and cannot be marked out for delivery.`);

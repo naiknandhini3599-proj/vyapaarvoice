@@ -18,6 +18,12 @@ import {
   demoUpsertBusinessCard,
   getDemoWorkspaceSnapshot,
 } from '../server/demoStore.ts';
+import {
+  allocatePgInvoiceNumber,
+  dbUpdateOrderStatusWithDeps,
+  ForbiddenBusinessError,
+} from '../server/db.ts';
+import type { BusinessProfile, BusinessWorkspaceSnapshot } from '../shared/types.ts';
 import { InMemoryMongoHarness } from './helpers/inMemoryMongo.ts';
 import { resolvePublicStorefrontOrigin } from '../server/supabase.ts';
 import { canTransitionOrderStatus, getNextAllowedStatuses } from '../shared/orders.ts';
@@ -594,13 +600,29 @@ test('End-to-end API JSON contract, Draft/Paused/Live storefront, full delivery 
     assert.equal(deliveredData.snapshot.payments[0].amount, 325);
     assert.equal(deliveredData.snapshot.products.find((p) => p.id === productId)?.availableStock, 7);
 
-    // Duplicate delivered -> delivered must fail cleanly
+    // Duplicate delivered -> delivered must be idempotent (200, same saleId, zero duplicate sales/payments)
     const duplicateDelivered = await fetch(`${baseUrl}/api/orders/${deliveryOrder.id}/status`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
       body: JSON.stringify({ status: 'delivered' }),
     });
-    assert.equal(duplicateDelivered.status, 400);
+    assert.equal(duplicateDelivered.status, 200);
+    const dupDeliveredJson = (await duplicateDelivered.json()) as {
+      order: { status: string; saleId?: string | null };
+      snapshot: { sales: Array<{ id: string }>; payments: Array<{ id: string }> };
+    };
+    assert.equal(dupDeliveredJson.order.status, 'delivered');
+    assert.equal(dupDeliveredJson.order.saleId, deliveredData.order.saleId);
+    assert.equal(dupDeliveredJson.snapshot.sales.length, 1);
+    assert.equal(dupDeliveredJson.snapshot.payments.length, 1);
+
+    // Mutating delivered -> cancelled must still fail cleanly (400)
+    const cancelAfterDelivered = await fetch(`${baseUrl}/api/orders/${deliveryOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'cancelled' }),
+    });
+    assert.equal(cancelAfterDelivered.status, 400);
 
     // Public tracker exposes delivered + deliveredAt cleanly without leaking internal deliveredBy user ID
     const trackRes = await fetch(
@@ -657,10 +679,26 @@ test('End-to-end API JSON contract, Draft/Paused/Live storefront, full delivery 
     assert.equal(pickupDoneData.snapshot.sales.length, 2);
     // Stock remains 7 (no double deduction on either delivered or completed)
     assert.equal(pickupDoneData.snapshot.products.find((p) => p.id === productId)?.availableStock, 7);
+
+    // Duplicate completed -> completed on pickup order is idempotent (200, same saleId, zero duplicate sales)
+    const repeatPickupCompleted = await fetch(`${baseUrl}/api/orders/${pickupOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'completed' }),
+    });
+    assert.equal(repeatPickupCompleted.status, 200);
+    const repeatPickupJson = (await repeatPickupCompleted.json()) as {
+      order: { status: string; saleId?: string | null };
+      snapshot: { sales: Array<{ id: string }>; payments: Array<{ id: string }> };
+    };
+    assert.equal(repeatPickupJson.order.status, 'completed');
+    assert.equal(repeatPickupJson.order.saleId, pickupDoneData.order.saleId);
+    assert.equal(repeatPickupJson.snapshot.sales.length, 2);
+    assert.equal(repeatPickupJson.snapshot.payments.length, 2);
   });
 });
 
-test('Migration 006 SQL safely widens storefront_orders_status_check and preserves sales unique constraint with atomic invoice allocation', () => {
+test('Migration 006 SQL enforces SECURITY DEFINER auth, idempotency before finalized rejection, narrow status constraint drop & atomic invoice sequence', () => {
   const sql = fs.readFileSync(
     path.resolve(process.cwd(), 'supabase/migrations/006_fix_order_status_and_invoice_sequence.sql'),
     'utf8'
@@ -681,17 +719,57 @@ test('Migration 006 SQL safely widens storefront_orders_status_check and preserv
     assert.ok(sql.includes(`'${status}'`), `Migration 006 must allow status '${status}'`);
   }
 
+  // Transaction wrapper & non-destructive rollback docs
+  assert.match(sql, /^BEGIN;/m);
+  assert.match(sql, /^COMMIT;/m);
+  assert.match(sql, /ROLLBACK STRATEGY/i);
+
+  // Narrow constraint replacement via conkey on attname='status', preserving payment_status
+  assert.match(sql, /attname = 'status'/i);
+  assert.match(sql, /conkey = ARRAY\[v_status_attnum\]/i);
   assert.match(sql, /ADD CONSTRAINT storefront_orders_status_check/i);
-  assert.match(sql, /ADD CONSTRAINT storefront_orders_payment_status_check/i);
-  assert.match(sql, /pg_get_constraintdef\(oid\)\s*!~\*\s*'payment_status'/i);
-  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.order_status_history/i);
-  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.business_invoice_counters/i);
-  assert.match(sql, /CREATE OR REPLACE FUNCTION public\.allocate_business_invoice_number/i);
-  assert.match(sql, /pg_advisory_xact_lock/i);
-  assert.match(sql, /CREATE OR REPLACE FUNCTION public\.update_storefront_order_status_atomic/i);
-  assert.match(sql, /FOR UPDATE/i);
-  assert.match(sql, /'storefront-order:'\s*\|\|\s*v_order\.id::text/i);
+  assert.doesNotMatch(sql, /DROP CONSTRAINT[^\n]*payment_status/i);
   assert.doesNotMatch(sql, /DROP CONSTRAINT[^\n]*sales_business_id_invoice_number_key/i);
+
+  // Authorization checks & execution permissions on both SECURITY DEFINER functions
+  assert.match(sql, /SET search_path = public, auth/i);
+  assert.match(sql, /DROP FUNCTION IF EXISTS public\.allocate_business_invoice_number\(UUID, TEXT, INTEGER\)/i);
+  assert.match(sql, /auth\.uid\(\)/i);
+  assert.match(sql, /public\.is_business_member\(p_business_id\)/i);
+  assert.match(sql, /bm\.role IN \('owner', 'manager', 'staff'\)/i);
+  assert.match(sql, /ERRCODE = '42501'/i);
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION public\.allocate_business_invoice_number\(UUID, TEXT, INTEGER, UUID\) FROM PUBLIC, anon;/i
+  );
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.allocate_business_invoice_number\(UUID, TEXT, INTEGER, UUID\) TO authenticated, service_role;/i
+  );
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION public\.update_storefront_order_status_atomic\(UUID, UUID, TEXT, UUID, TEXT, TEXT\) FROM PUBLIC, anon;/i
+  );
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.update_storefront_order_status_atomic\(UUID, UUID, TEXT, UUID, TEXT, TEXT\) TO authenticated, service_role;/i
+  );
+
+  // Idempotent retry check MUST appear before finalized order rejection inside update_storefront_order_status_atomic
+  const fnStart = sql.indexOf('CREATE OR REPLACE FUNCTION public.update_storefront_order_status_atomic');
+  assert.ok(fnStart >= 0);
+  const fnBody = sql.slice(fnStart);
+  const idempIdx = fnBody.indexOf('IF v_order.status = v_next_status THEN');
+  const finalizedIdx = fnBody.indexOf("IF v_order.status IN ('delivered', 'completed', 'rejected', 'cancelled') THEN");
+  assert.ok(idempIdx > 0 && finalizedIdx > 0, 'Both idempotency check and finalized check must exist');
+  assert.ok(idempIdx < finalizedIdx, 'Idempotent retry check must run BEFORE finalized order rejection');
+
+  // Invoice sequence table, 64-bit advisory lock, MAX+COUNT seeding, and idempotent insert guards
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS public\.business_invoice_counters/i);
+  assert.match(sql, /PRIMARY KEY \(business_id, prefix, fiscal_year\)/i);
+  assert.match(sql, /pg_advisory_xact_lock/i);
+  assert.match(sql, /'storefront-order:'\s*\|\|\s*v_order\.id::text/i);
+  assert.match(sql, /ON CONFLICT \(business_id, idempotency_key\) DO NOTHING/i);
 });
 
 test('Concurrent order completions, confirmed status alias, manual sales & orphaned sale reconciliation never trigger duplicate invoice errors', async () => {
@@ -967,4 +1045,291 @@ test('Demo store normalizes confirmed alias and prevents duplicate invoices on o
   assert.ok(completedOrder?.saleId);
   const invoices = deliveredSnap.sales.map((s) => s.invoiceNumber);
   assert.equal(new Set(invoices).size, invoices.length, 'Demo sales must have strictly unique invoice numbers');
+
+  // Repeating identical delivered transition in demo mode is idempotent
+  const repeatDemoSnap = demoUpdateOrderStatus(created.id, 'delivered');
+  assert.ok(repeatDemoSnap);
+  assert.equal(repeatDemoSnap.sales.length, deliveredSnap.sales.length);
+  assert.equal(repeatDemoSnap.orders.find((o) => o.id === created.id)?.saleId, completedOrder?.saleId);
+});
+
+test('TypeScript PostgreSQL adapter calls authorized atomic RPCs, propagates 42501 auth errors, handles idempotent retries & duplicate online order races', async () => {
+  const biz: BusinessProfile = {
+    id: 'biz-pg-1',
+    name: 'Kirana Express',
+    ownerName: 'Asha Patel',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'kirana-express',
+  };
+  const user = makeSupabaseUser('user-pg-1', 'asha@kirana.in', 'Asha Patel');
+  const fakeSnapshot = { business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot;
+
+  // 1. allocatePgInvoiceNumber passes p_actor_user_id, p_year & p_prefix and propagates 42501 without falling back
+  const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+  const authDeniedAdmin = {
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      rpcCalls.push({ fn, args });
+      return { data: null, error: { code: '42501', message: 'Forbidden: caller is not authorized for this business.' } };
+    },
+  } as unknown as Parameters<typeof allocatePgInvoiceNumber>[0];
+
+  await assert.rejects(
+    () => allocatePgInvoiceNumber(authDeniedAdmin, biz.id, user.id, 'VV-ORD', 0),
+    (err: unknown) => err instanceof ForbiddenBusinessError && /not authorized/i.test(err.message)
+  );
+  assert.equal(rpcCalls[0].fn, 'allocate_business_invoice_number');
+  assert.equal(rpcCalls[0].args.p_business_id, biz.id);
+  assert.equal(rpcCalls[0].args.p_prefix, 'VV-ORD');
+  assert.equal(rpcCalls[0].args.p_actor_user_id, user.id);
+  assert.equal(typeof rpcCalls[0].args.p_year, 'number');
+
+  // 2. dbUpdateOrderStatusWithDeps invokes update_storefront_order_status_atomic, handles idempotent noOp & notFound & 42501
+  const statusCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+  const atomicSuccessAdmin = {
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      statusCalls.push({ fn, args });
+      if (args.p_order_id === 'missing-order') {
+        return { data: { notFound: true }, error: null };
+      }
+      if (args.p_next_status === 'delivered') {
+        return {
+          data: {
+            notFound: false,
+            noOp: true,
+            idempotent: true,
+            orderId: args.p_order_id,
+            saleId: 'sale-existing-1',
+            status: 'delivered',
+          },
+          error: null,
+        };
+      }
+      return {
+        data: { notFound: false, noOp: false, idempotent: false, orderId: args.p_order_id, saleId: null, status: args.p_next_status },
+        error: null,
+      };
+    },
+  } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+  // 'confirmed' normalizes to 'accepted'
+  const confirmedSnap = await dbUpdateOrderStatusWithDeps({
+    admin: atomicSuccessAdmin,
+    user,
+    biz,
+    orderId: 'ord-1',
+    requestedStatus: 'confirmed' as unknown as 'accepted',
+    note: 'Confirmed by owner',
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(confirmedSnap, fakeSnapshot);
+  assert.equal(statusCalls[0].fn, 'update_storefront_order_status_atomic');
+  assert.equal(statusCalls[0].args.p_next_status, 'accepted');
+  assert.equal(statusCalls[0].args.p_actor_user_id, user.id);
+  assert.equal(statusCalls[0].args.p_business_id, biz.id);
+
+  // Repeated 'delivered' returning { noOp: true, idempotent: true } succeeds cleanly
+  const idempotentSnap = await dbUpdateOrderStatusWithDeps({
+    admin: atomicSuccessAdmin,
+    user,
+    biz,
+    orderId: 'ord-1',
+    requestedStatus: 'delivered',
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(idempotentSnap, fakeSnapshot);
+
+  // Missing order returning { notFound: true } maps to null
+  const missingSnap = await dbUpdateOrderStatusWithDeps({
+    admin: atomicSuccessAdmin,
+    user,
+    biz,
+    orderId: 'missing-order',
+    requestedStatus: 'accepted',
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(missingSnap, null);
+
+  // Forbidden error (42501) from RPC propagates as ForbiddenBusinessError (HTTP 403)
+  await assert.rejects(
+    () =>
+      dbUpdateOrderStatusWithDeps({
+        admin: authDeniedAdmin as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'],
+        user,
+        biz,
+        orderId: 'ord-1',
+        requestedStatus: 'delivered',
+        fetchSnapshot: async () => fakeSnapshot,
+      }),
+    (err: unknown) => err instanceof ForbiddenBusinessError
+  );
+
+  // 2b. Pre-migration 42883 fallback reconciles repeated 'delivered' safely without creating duplicate sales
+  let fallbackSaleInsertCalls = 0;
+  let fallbackOrderUpdateCalls = 0;
+  const fallbackIdemAdmin = {
+    rpc: async () => ({ data: null, error: { code: '42883', message: 'function update_storefront_order_status_atomic does not exist' } }),
+    from: (table: string) => ({
+      select: () => ({
+        eq: () => ({
+          eq: () => ({
+            maybeSingle: async () =>
+              table === 'storefront_orders'
+                ? {
+                    data: {
+                      id: 'ord-done',
+                      business_id: biz.id,
+                      order_code: 'ORD-555111',
+                      status: 'delivered',
+                      sale_id: null,
+                      fulfillment_type: 'delivery',
+                    },
+                    error: null,
+                  }
+                : { data: null, error: null },
+          }),
+          or: () => ({
+            limit: () => ({
+              maybeSingle: async () => ({ data: { id: 'sale-orphan-555' }, error: null }),
+            }),
+          }),
+        }),
+      }),
+      insert: async () => {
+        if (table === 'sales') fallbackSaleInsertCalls += 1;
+        return { data: null, error: null };
+      },
+      update: () => ({
+        eq: () => ({
+          eq: async () => {
+            if (table === 'storefront_orders') fallbackOrderUpdateCalls += 1;
+            return { error: null };
+          },
+        }),
+      }),
+    }),
+  } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+  const fallbackIdemSnap = await dbUpdateOrderStatusWithDeps({
+    admin: fallbackIdemAdmin,
+    user,
+    biz,
+    orderId: 'ord-done',
+    requestedStatus: 'delivered',
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+  assert.equal(fallbackIdemSnap, fakeSnapshot);
+  assert.equal(fallbackSaleInsertCalls, 0, 'Repeated delivered fallback must never insert another sale');
+  assert.equal(fallbackOrderUpdateCalls, 1, 'Orphaned sale_id must be linked cleanly');
+
+  // 3. Concurrent duplicate online-order completion requests in HTTP API create only ONE sale & payment
+  const harness = new InMemoryMongoHarness();
+  const db = harness.getDb();
+  await ensureMongoCollectionsAndIndexes(db);
+  const mongoRepo = createMongoRepository({
+    getDb: async () => db,
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+  const owner = makeSupabaseUser(randomUUID(), 'dup-order@kirana.in', 'Asha Patel');
+  const app = createApp({
+    db: mongoRepo,
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+      if (token === 'tok-dup') return { user: owner, provider: 'supabase' };
+      return null;
+    },
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    const setupRes = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dup' },
+      body: JSON.stringify({
+        ownerName: 'Asha Patel',
+        mobileNumber: '9820011223',
+        businessName: 'Dup Guard Kirana',
+        businessType: 'Grocery',
+        businessLocation: 'Pune',
+        preferredLanguage: 'en',
+      }),
+    });
+    const bizId = ((await setupRes.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+    const slug = 'dup-guard-kirana';
+    await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dup', 'X-Business-Id': bizId },
+      body: JSON.stringify({ publicSlug: slug, storeTitle: 'Dup Guard', isPublished: true, allowPickup: true, allowDelivery: true }),
+    });
+    const prodRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dup', 'X-Business-Id': bizId },
+      body: JSON.stringify({ name: 'Atta 5kg', sellingPrice: 220, purchasePrice: 180, availableStock: 20, unit: 'bag' }),
+    });
+    const prodId = ((await prodRes.json()) as { snapshot: { products: Array<{ id: string }> } }).snapshot.products[0].id;
+
+    // Concurrent duplicate checkout with same Idempotency-Key creates only 1 order & deducts stock once
+    const idem = `idem-order-${randomUUID()}`;
+    const [o1, o2] = await Promise.all([
+      fetch(`${baseUrl}/api/public/store/${slug}/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idem },
+        body: JSON.stringify({
+          customerName: 'Neha Sharma',
+          customerPhone: '9812345678',
+          customerAddress: 'Lane 4',
+          fulfillmentType: 'delivery',
+          paymentMethod: 'cash_on_delivery',
+          items: [{ productId: prodId, quantity: 2 }],
+        }),
+      }),
+      fetch(`${baseUrl}/api/public/store/${slug}/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idem },
+        body: JSON.stringify({
+          customerName: 'Neha Sharma',
+          customerPhone: '9812345678',
+          customerAddress: 'Lane 4',
+          fulfillmentType: 'delivery',
+          paymentMethod: 'cash_on_delivery',
+          items: [{ productId: prodId, quantity: 2 }],
+        }),
+      }),
+    ]);
+    assert.equal(o1.status, 201);
+    assert.equal(o2.status, 201);
+    const j1 = (await o1.json()) as { order: { id: string } };
+    const j2 = (await o2.json()) as { order: { id: string } };
+    assert.equal(j1.order.id, j2.order.id);
+
+    await fetch(`${baseUrl}/api/orders/${j1.order.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dup', 'X-Business-Id': bizId },
+      body: JSON.stringify({ status: 'out_for_delivery' }),
+    });
+
+    // Concurrent duplicate 'delivered' updates both succeed idempotently with exactly 1 sale & 1 payment
+    const [d1, d2] = await Promise.all([
+      fetch(`${baseUrl}/api/orders/${j1.order.id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dup', 'X-Business-Id': bizId },
+        body: JSON.stringify({ status: 'delivered' }),
+      }),
+      fetch(`${baseUrl}/api/orders/${j1.order.id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dup', 'X-Business-Id': bizId },
+        body: JSON.stringify({ status: 'delivered' }),
+      }),
+    ]);
+    assert.equal(d1.status, 200);
+    assert.equal(d2.status, 200);
+    const sales = await db.collection(MONGO_COLLECTIONS.sales).find({ businessId: bizId }).toArray();
+    const payments = await db.collection(MONGO_COLLECTIONS.payments).find({ businessId: bizId }).toArray();
+    assert.equal(sales.length, 1);
+    assert.equal(payments.length, 1);
+  });
 });

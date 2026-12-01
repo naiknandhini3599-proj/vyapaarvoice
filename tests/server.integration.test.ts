@@ -995,7 +995,7 @@ test('Mini Store, Digital Card, Image Upload, Multi-Shop Isolation & Order Lifec
     assert.equal(doneSnap.sales[0].netAmount, 110);
     assert.equal(doneSnap.products.find((p) => p.id === prodA1Id)?.availableStock, 0);
 
-    // Finalized order cannot be mutated again (neither cancelled nor repeated delivered)
+    // Finalized order cannot be mutated to another status, while retrying identical delivered status is idempotent
     const mutateFinal = await fetch(`${baseUrl}/api/orders/${winningOrder.id}/status`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
@@ -1008,7 +1008,14 @@ test('Mini Store, Digital Card, Image Upload, Multi-Shop Isolation & Order Lifec
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token-a', 'X-Business-Id': bizA },
       body: JSON.stringify({ status: 'delivered' }),
     });
-    assert.equal(repeatDelivered.status, 400);
+    assert.equal(repeatDelivered.status, 200);
+    const repeatPayload = (await repeatDelivered.json()) as {
+      order: { id: string; status: string; saleId?: string | null };
+      snapshot: { sales: Array<{ id: string }>; payments: Array<{ id: string }> };
+    };
+    assert.equal(repeatPayload.order.status, 'delivered');
+    assert.equal(repeatPayload.snapshot.sales.length, 1);
+    assert.equal(repeatPayload.snapshot.payments.length, 1);
   });
 });
 

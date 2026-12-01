@@ -98,23 +98,46 @@ function isPgStatusCheckViolation(err: { code?: string; message?: string } | nul
   return err.code === '23514' || /storefront_orders_status_check/i.test(msg);
 }
 
-async function allocatePgInvoiceNumber(
+function isPgAuthorizationError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  return err.code === '42501' || /forbidden|authentication required|not authorized|caller identity mismatch/i.test(msg);
+}
+
+function isPgMissingFunctionError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '');
+  return err.code === '42883' || /could not find the function|does not exist/i.test(msg);
+}
+
+export async function allocatePgInvoiceNumber(
   admin: SupabaseClient,
   bizId: string,
+  userId: string,
   prefix: 'VV' | 'VV-ORD',
   attemptOffset = 0
 ): Promise<string> {
+  const year = new Date().getFullYear();
   if (attemptOffset === 0) {
     const { data: rpcInvoice, error: rpcErr } = await admin.rpc('allocate_business_invoice_number', {
       p_business_id: bizId,
       p_prefix: prefix,
+      p_year: year,
+      p_actor_user_id: userId,
     });
     if (!rpcErr && typeof rpcInvoice === 'string' && rpcInvoice.trim()) {
       return rpcInvoice.trim();
     }
+    if (rpcErr) {
+      if (isPgAuthorizationError(rpcErr)) {
+        throw new ForbiddenBusinessError(rpcErr.message || 'Not authorized to allocate invoice numbers for this business.');
+      }
+      if (!isPgMissingFunctionError(rpcErr)) {
+        throw new Error(rpcErr.message || 'Unable to allocate unique invoice number.');
+      }
+    }
   }
 
-  const year = new Date().getFullYear();
   const { count } = await admin
     .from('sales')
     .select('id', { count: 'exact', head: true })
@@ -1035,7 +1058,7 @@ export async function dbCreateSale(user: User, input: CreateSaleInput, requested
   let saleErr: { code?: string; message?: string } | null = null;
 
   for (let attempt = 0; attempt < 6; attempt += 1) {
-    invoiceNumber = await allocatePgInvoiceNumber(admin, biz.id, 'VV', attempt);
+    invoiceNumber = await allocatePgInvoiceNumber(admin, biz.id, user.id, 'VV', attempt);
     const res = await admin
       .from('sales')
       .insert({
@@ -3430,15 +3453,17 @@ export async function dbFetchPublicStorefrontOrderStatus(
   };
 }
 
-export async function dbUpdateOrderStatus(
-  user: User,
-  orderId: string,
-  requestedStatus: StorefrontOrderStatus,
-  requestedBusinessId?: string,
-  note?: string
-) {
-  const admin = requireAdmin();
-  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+export async function dbUpdateOrderStatusWithDeps(params: {
+  admin: SupabaseClient;
+  user: User;
+  biz: BusinessProfile;
+  orderId: string;
+  requestedStatus: StorefrontOrderStatus;
+  note?: string;
+  fetchSnapshot?: (user: User, businessId?: string) => Promise<BusinessWorkspaceSnapshot>;
+}): Promise<BusinessWorkspaceSnapshot | null> {
+  const { admin, user, biz, orderId, requestedStatus, note } = params;
+  const loadSnapshot = params.fetchSnapshot ?? fetchWorkspaceSnapshot;
   const status = (
     String(requestedStatus).trim().toLowerCase() === 'confirmed' ? 'accepted' : requestedStatus
   ) as StorefrontOrderStatus;
@@ -3450,7 +3475,7 @@ export async function dbUpdateOrderStatus(
     'Shopkeeper';
   const cleanNote = note?.trim() || '';
 
-  // Prefer single-transaction PostgreSQL RPC (migration 006) for row-locked status transition + atomic invoice allocation
+  // Prefer single-transaction PostgreSQL RPC (migration 006) for authorization, row-locked transition & atomic invoice allocation
   const { data: rpcResult, error: rpcErr } = await admin.rpc('update_storefront_order_status_atomic', {
     p_business_id: biz.id,
     p_order_id: orderId,
@@ -3461,11 +3486,14 @@ export async function dbUpdateOrderStatus(
   });
 
   if (!rpcErr && rpcResult && typeof rpcResult === 'object') {
-    const resObj = rpcResult as { notFound?: boolean };
+    const resObj = rpcResult as { notFound?: boolean; noOp?: boolean; idempotent?: boolean; saleId?: string | null };
     if (resObj.notFound) return null;
-    return fetchWorkspaceSnapshot(user, biz.id);
+    return loadSnapshot(user, biz.id);
   }
-  if (rpcErr && !/could not find the function|42883|does not exist/i.test(rpcErr.message)) {
+  if (rpcErr && !isPgMissingFunctionError(rpcErr)) {
+    if (isPgAuthorizationError(rpcErr)) {
+      throw new ForbiddenBusinessError(rpcErr.message || 'Forbidden: caller is not authorized for this business.');
+    }
     if (isPgStatusCheckViolation(rpcErr)) {
       throw new Error(
         `Database constraint storefront_orders_status_check rejected status "${status}". Apply supabase/migrations/006_fix_order_status_and_invoice_sequence.sql in Supabase SQL Editor.`
@@ -3474,7 +3502,7 @@ export async function dbUpdateOrderStatus(
     throw new Error(rpcErr.message || 'Unable to update order status.');
   }
 
-  // Resilient pre-migration-006 fallback with idempotent sale reuse, atomic invoice retry & rollback on failure
+  // Resilient pre-migration-006 fallback with idempotent terminal retry, sale reuse, atomic invoice retry & rollback on failure
   const { data: order } = await admin
     .from('storefront_orders')
     .select('*')
@@ -3485,11 +3513,30 @@ export async function dbUpdateOrderStatus(
 
   const rawCurrent = String(order.status || '').trim().toLowerCase();
   const currentStatus = (rawCurrent === 'confirmed' ? 'accepted' : rawCurrent) as StorefrontOrderStatus;
+  if (currentStatus === status) {
+    if ((status === 'completed' || status === 'delivered') && !order.sale_id) {
+      const orderSaleIdemKey = `storefront-order:${order.id}`;
+      const safeOrderCodeFilter = String(order.order_code || '').replace(/"/g, '');
+      const safeIdemFilter = orderSaleIdemKey.replace(/"/g, '');
+      const { data: existingSale } = await admin
+        .from('sales')
+        .select('id')
+        .eq('business_id', biz.id)
+        .or(`idempotency_key.eq."${safeIdemFilter}",notes.eq."Online Storefront Order ${safeOrderCodeFilter}"`)
+        .limit(1)
+        .maybeSingle();
+      if (existingSale?.id) {
+        await admin
+          .from('storefront_orders')
+          .update({ sale_id: existingSale.id, payment_status: 'paid' })
+          .eq('id', order.id)
+          .eq('business_id', biz.id);
+      }
+    }
+    return loadSnapshot(user, biz.id);
+  }
   if (isTerminalOrderStatus(currentStatus)) {
     throw new Error(`Order ${order.order_code} is already finalized (${order.status}).`);
-  }
-  if (currentStatus === status) {
-    return fetchWorkspaceSnapshot(user, biz.id);
   }
   const fulfillmentType = order.fulfillment_type === 'delivery' ? 'delivery' : 'pickup';
   if (status === 'out_for_delivery' && fulfillmentType === 'pickup') {
@@ -3556,7 +3603,7 @@ export async function dbUpdateOrderStatus(
       let saleErr: { code?: string; message?: string } | null = null;
 
       for (let attempt = 0; attempt < 6; attempt += 1) {
-        const invoiceNumber = await allocatePgInvoiceNumber(admin, biz.id, 'VV-ORD', attempt);
+        const invoiceNumber = await allocatePgInvoiceNumber(admin, biz.id, user.id, 'VV-ORD', attempt);
         const res = await admin
           .from('sales')
           .insert({
@@ -3640,6 +3687,7 @@ export async function dbUpdateOrderStatus(
           reference_number: order.order_code,
           note: `Settlement for Online Order ${order.order_code}`,
           source: 'manual',
+          idempotency_key: orderSaleIdemKey,
           created_by: user.id,
         });
       }
@@ -3723,7 +3771,26 @@ export async function dbUpdateOrderStatus(
     note: cleanNote || undefined,
     ...(status === 'delivered' ? { deliveredAt: nowIso, deliveredBy: user.id } : {}),
   });
-  return fetchWorkspaceSnapshot(user, biz.id);
+  return loadSnapshot(user, biz.id);
+}
+
+export async function dbUpdateOrderStatus(
+  user: User,
+  orderId: string,
+  requestedStatus: StorefrontOrderStatus,
+  requestedBusinessId?: string,
+  note?: string
+) {
+  const admin = requireAdmin();
+  const { business: biz } = await ensureUserBusiness(user, requestedBusinessId);
+  return dbUpdateOrderStatusWithDeps({
+    admin,
+    user,
+    biz,
+    orderId,
+    requestedStatus,
+    note,
+  });
 }
 
 // Web Push Subscriptions (Supabase)
