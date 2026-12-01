@@ -35,6 +35,7 @@ import { InMemoryMongoHarness } from './helpers/inMemoryMongo.ts';
 import { resolvePublicStorefrontOrigin } from '../server/supabase.ts';
 import { canTransitionOrderStatus, getNextAllowedStatuses } from '../shared/orders.ts';
 import { ApiRequestError, apiFetchJson, isServerStartingHtml } from '../src/lib/api.ts';
+import { createPrintPortalClone, printTargetOnly } from '../src/utils/pdfPrint.ts';
 
 function makeSupabaseUser(id: string, email: string, fullName = 'Shop Owner'): User {
   return {
@@ -2474,5 +2475,678 @@ test('isPgMissingFunctionError triggers fallback only for missing functions and 
   assert.equal(fallbackSaleSnap, fakeSnapshot);
   assert.equal(fallbackSaleCalled, true, 'Genuine PGRST202 missing RPC must use fallback');
 });
+
+test('Delivery dispatch from accepted/preparing -> out_for_delivery -> delivered syncs public tracker & preserves delivered_at when optional columns are missing', async () => {
+  // 1. Live Express route test for accepted -> out_for_delivery -> delivered & public tracker sync
+  const harness = new InMemoryMongoHarness();
+  await ensureMongoCollectionsAndIndexes(harness.getDb());
+  const mongoRepo = createMongoRepository({
+    getDb: async () => harness.getDb(),
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+  const owner = makeSupabaseUser(randomUUID(), 'dispatch@kirana.in', 'Rohan Mehta');
+
+  const app = createApp({
+    db: mongoRepo,
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+      return token === 'tok-dispatch' ? { user: owner, provider: 'supabase' } : null;
+    },
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    const setupRes = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dispatch' },
+      body: JSON.stringify({
+        ownerName: 'Rohan Mehta',
+        mobileNumber: '9820011223',
+        businessName: 'Mehta Store',
+        businessType: 'Grocery',
+        businessLocation: 'Pune',
+        preferredLanguage: 'en',
+      }),
+    });
+    assert.equal(setupRes.status, 201);
+    const bizId = ((await setupRes.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    const slug = 'mehta-store-track';
+    await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dispatch', 'X-Business-Id': bizId },
+      body: JSON.stringify({
+        publicSlug: slug,
+        storeTitle: 'Mehta Store',
+        isPublished: true,
+        allowPickup: true,
+        allowDelivery: true,
+        deliveryFee: 20,
+      }),
+    });
+
+    const prodRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dispatch', 'X-Business-Id': bizId },
+      body: JSON.stringify({ name: 'Basmati Rice 5kg', sellingPrice: 450, purchasePrice: 380, availableStock: 20, unit: 'bag' }),
+    });
+    const productId = ((await prodRes.json()) as { snapshot: { products: Array<{ id: string }> } }).snapshot.products[0].id;
+
+    const createOrderRes = await fetch(`${baseUrl}/api/public/store/${slug}/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: 'Neha Sharma',
+        customerPhone: '9890011223',
+        customerAddress: '14 Baner Road, Pune',
+        fulfillmentType: 'delivery',
+        paymentMethod: 'cash_on_delivery',
+        items: [{ productId, quantity: 1 }],
+      }),
+    });
+    assert.equal(createOrderRes.status, 201);
+    const createdOrder = ((await createOrderRes.json()) as {
+      order: { id: string; orderCode: string; trackingToken: string };
+    }).order;
+
+    // Confirm order then immediately dispatch Out for Delivery (without intermediate preparing/ready)
+    const confirmRes = await fetch(`${baseUrl}/api/orders/${createdOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dispatch', 'X-Business-Id': bizId },
+      body: JSON.stringify({ status: 'accepted' }),
+    });
+    assert.equal(confirmRes.status, 200);
+
+    const outRes = await fetch(`${baseUrl}/api/orders/${createdOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dispatch', 'X-Business-Id': bizId },
+      body: JSON.stringify({ status: 'out_for_delivery', note: 'Rider dispatched' }),
+    });
+    assert.equal(outRes.status, 200);
+
+    const trackOutRes = await fetch(
+      `${baseUrl}/api/public/store/${slug}/orders/${createdOrder.orderCode}?token=${createdOrder.trackingToken}`
+    );
+    assert.equal(trackOutRes.status, 200);
+    const trackOut = ((await trackOutRes.json()) as {
+      order: { status: string; deliveredAt?: string | null; items: Array<{ productName: string; quantity: number }>; statusHistory: Array<{ status: string }> };
+    }).order;
+    assert.equal(trackOut.status, 'out_for_delivery');
+    assert.equal(trackOut.deliveredAt || null, null);
+    assert.equal(trackOut.items[0]?.productName, 'Basmati Rice 5kg');
+    assert.ok(trackOut.statusHistory.some((h) => h.status === 'out_for_delivery'));
+
+    // Mark as Delivered -> persists deliveredAt and syncs public tracking view
+    const deliveredRes = await fetch(`${baseUrl}/api/orders/${createdOrder.id}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-dispatch', 'X-Business-Id': bizId },
+      body: JSON.stringify({ status: 'delivered', note: 'Delivered at gate' }),
+    });
+    assert.equal(deliveredRes.status, 200);
+
+    const trackDelRes = await fetch(
+      `${baseUrl}/api/public/store/${slug}/orders/${createdOrder.orderCode}?token=${createdOrder.trackingToken}`
+    );
+    assert.equal(trackDelRes.status, 200);
+    const trackDel = ((await trackDelRes.json()) as {
+      order: { status: string; deliveredAt?: string | null; totalAmount: number; statusHistory: Array<{ status: string }> };
+    }).order;
+    assert.equal(trackDel.status, 'delivered');
+    assert.ok(trackDel.deliveredAt, 'Public tracker must expose deliveredAt timestamp');
+    assert.equal(trackDel.totalAmount, 470);
+    assert.ok(trackDel.statusHistory.some((h) => h.status === 'delivered'));
+  });
+
+  // 2. Verify updateOrderRowSafe only strips the missing column (delivered_by_name), keeping delivered_at intact
+  const biz: BusinessProfile = {
+    id: 'biz-col-preserve',
+    name: 'Col Preserve Mart',
+    ownerName: 'Owner',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'col-preserve',
+  };
+  const fakeSnapshot = { business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot;
+  const capturedUpdates: Array<Record<string, unknown>> = [];
+
+  const selectiveMissingColAdmin = {
+    rpc: async (fn: string) => {
+      if (fn === 'update_storefront_order_status_atomic') {
+        return { data: null, error: { code: '42883', message: 'function does not exist' } };
+      }
+      if (fn === 'allocate_business_invoice_number') {
+        return { data: 'VV-ORD-2026-0999', error: null };
+      }
+      return { data: null, error: null };
+    },
+    from: (table: string) => ({
+      select: () => ({
+        eq: () => {
+          if (table === 'customers' || table === 'products') {
+            return Promise.resolve({
+              data: table === 'customers' ? [{ id: 'cust-sel-1', name: 'Kiran', phone: '9800001111' }] : [],
+              error: null,
+            });
+          }
+          return {
+            eq: () => ({
+              maybeSingle: async () =>
+                table === 'storefront_orders'
+                  ? {
+                      data: {
+                        id: 'ord-sel-1',
+                        business_id: biz.id,
+                        order_code: 'ORD-555111',
+                        status: 'out_for_delivery',
+                        fulfillment_type: 'delivery',
+                        sale_id: null,
+                        total_amount: 100,
+                        customer_name: 'Kiran',
+                        customer_phone: '9800001111',
+                      },
+                      error: null,
+                    }
+                  : { data: null, error: null },
+              or: () => ({ limit: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+            }),
+            or: () => ({ limit: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+            then: (resolve: (v: { data: unknown[]; error: null }) => void) =>
+              Promise.resolve({ data: [], error: null }).then(resolve),
+          };
+        },
+      }),
+      insert: () => {
+        if (table === 'sales') {
+          return { select: () => ({ single: async () => ({ data: { id: 'sale-sel-1' }, error: null }) }) };
+        }
+        return Promise.resolve({ error: null });
+      },
+      update: (patch: Record<string, unknown>) => ({
+        eq: () => ({
+          eq: async () => {
+            if (table === 'storefront_orders') {
+              capturedUpdates.push({ ...patch });
+              if ('delivered_by_name' in patch) {
+                return { error: { code: '42703', message: 'column "delivered_by_name" of relation "storefront_orders" does not exist' } };
+              }
+            }
+            return { error: null };
+          },
+        }),
+      }),
+    }),
+  } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+  await dbUpdateOrderStatusWithDeps({
+    admin: selectiveMissingColAdmin,
+    user: owner,
+    biz,
+    orderId: 'ord-sel-1',
+    requestedStatus: 'delivered',
+    fetchSnapshot: async () => fakeSnapshot,
+  });
+
+  const finalUpdate = capturedUpdates[capturedUpdates.length - 1] || {};
+  assert.equal(finalUpdate.status, 'delivered');
+  assert.ok(typeof finalUpdate.delivered_at === 'string' && finalUpdate.delivered_at.length > 0, 'delivered_at must be preserved');
+  assert.ok(typeof finalUpdate.updated_at === 'string' && finalUpdate.updated_at.length > 0, 'updated_at must be set');
+  assert.equal('delivered_by_name' in finalUpdate, false, 'Only missing delivered_by_name column should be stripped');
+});
+
+test('printTargetOnly isolates target element via #vv-print-portal, strips .no-print, prevents blank/fallback print, and handles errors', () => {
+  type Listener = (...args: unknown[]) => void;
+
+  class MockElement {
+    id = '';
+    className = '';
+    attributes = new Map<string, string>();
+    children: MockElement[] = [];
+    parentNode: MockElement | null = null;
+    tagName: string;
+    private _text = '';
+
+    constructor(tagName: string, text = '') {
+      this.tagName = tagName;
+      this._text = text;
+    }
+
+    get classList() {
+      return {
+        add: (...cls: string[]) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          cls.forEach((c) => set.add(c));
+          this.className = Array.from(set).join(' ');
+        },
+        remove: (...cls: string[]) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          cls.forEach((c) => set.delete(c));
+          this.className = Array.from(set).join(' ');
+        },
+        contains: (c: string) => this.className.split(/\s+/).filter(Boolean).includes(c),
+      };
+    }
+
+    get textContent(): string {
+      return [this._text, ...this.children.map((c) => c.textContent)].join(' ').trim();
+    }
+    set textContent(val: string) {
+      this._text = val;
+    }
+
+    setAttribute(k: string, v: string) {
+      if (k === 'id') this.id = v;
+      this.attributes.set(k, v);
+    }
+    getAttribute(k: string): string | null {
+      if (k === 'id') return this.id || null;
+      return this.attributes.get(k) ?? null;
+    }
+    removeAttribute(k: string) {
+      if (k === 'id') this.id = '';
+      this.attributes.delete(k);
+    }
+
+    appendChild(child: MockElement): MockElement {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    removeChild(child: MockElement): MockElement {
+      this.children = this.children.filter((c) => c !== child);
+      child.parentNode = null;
+      return child;
+    }
+    remove() {
+      this.parentNode?.removeChild(this);
+    }
+
+    cloneNode(deep = false): MockElement {
+      const copy = new MockElement(this.tagName, this._text);
+      copy.id = this.id;
+      copy.className = this.className;
+      for (const [k, v] of this.attributes.entries()) copy.attributes.set(k, v);
+      if (deep) {
+        for (const ch of this.children) copy.appendChild(ch.cloneNode(true));
+      }
+      return copy;
+    }
+
+    querySelectorAll(selector: string): MockElement[] {
+      const results: MockElement[] = [];
+      const walk = (node: MockElement) => {
+        for (const ch of node.children) {
+          if (selector === '.no-print' && ch.classList.contains('no-print')) {
+            results.push(ch);
+          } else if (selector.includes(ch.tagName.toLowerCase())) {
+            results.push(ch);
+          }
+          walk(ch);
+        }
+      };
+      walk(this);
+      return results;
+    }
+  }
+
+  const body = new MockElement('body');
+  const sidebar = new MockElement('aside', 'Sidebar Nav');
+  body.appendChild(sidebar);
+
+  const invoiceCard = new MockElement('div', 'Invoice #INV-101');
+  invoiceCard.setAttribute('id', 'vv-invoice-print');
+  const printBtn = new MockElement('button', 'Print Button');
+  printBtn.classList.add('no-print');
+  invoiceCard.appendChild(printBtn);
+  body.appendChild(invoiceCard);
+
+  const emptyDiv = new MockElement('div', '   ');
+  emptyDiv.setAttribute('id', 'vv-empty-print');
+  body.appendChild(emptyDiv);
+
+  const listeners = new Map<string, Set<Listener>>();
+  let printCalls = 0;
+  let shouldThrowOnPrint = false;
+
+  const prevDoc = (globalThis as Record<string, unknown>).document;
+  const prevWin = (globalThis as Record<string, unknown>).window;
+
+  const findById = (node: MockElement, id: string): MockElement | null => {
+    if (node.id === id) return node;
+    for (const ch of node.children) {
+      const found = findById(ch, id);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  (globalThis as Record<string, unknown>).document = {
+    body,
+    getElementById: (id: string) => findById(body, id),
+    createElement: (tag: string) => new MockElement(tag),
+  };
+  (globalThis as Record<string, unknown>).window = {
+    print: () => {
+      printCalls += 1;
+      if (shouldThrowOnPrint) throw new Error('Print dialog blocked');
+    },
+    addEventListener: (ev: string, fn: Listener) => {
+      if (!listeners.has(ev)) listeners.set(ev, new Set());
+      listeners.get(ev)?.add(fn);
+    },
+    removeEventListener: (ev: string, fn: Listener) => {
+      listeners.get(ev)?.delete(fn);
+    },
+    matchMedia: () => ({
+      matches: false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
+  };
+
+  try {
+    // 1. Missing target returns explicit error and NEVER calls window.print()
+    const missingRes = printTargetOnly('vv-nonexistent-print');
+    assert.equal(missingRes.ok, false);
+    assert.ok(missingRes.error);
+    assert.equal(printCalls, 0);
+
+    // 2. Empty target returns explicit error and NEVER calls window.print()
+    const emptyRes = printTargetOnly('vv-empty-print');
+    assert.equal(emptyRes.ok, false);
+    assert.ok(emptyRes.error);
+    assert.equal(printCalls, 0);
+
+    // 3. Clone helper strips .no-print & replaces duplicate id with data-vv-print-source-id
+    const cloned = createPrintPortalClone(invoiceCard as unknown as HTMLElement) as unknown as MockElement;
+    assert.equal(cloned.getAttribute('id'), null);
+    assert.equal(cloned.getAttribute('data-vv-print-source-id'), 'vv-invoice-print');
+    assert.equal(cloned.querySelectorAll('.no-print').length, 0);
+    assert.match(cloned.textContent, /Invoice #INV-101/);
+    assert.doesNotMatch(cloned.textContent, /Print Button/);
+
+    // 4. printTargetOnly mounts #vv-print-portal directly on document.body and cleans up on afterprint
+    const okRes = printTargetOnly('vv-invoice-print');
+    assert.equal(okRes.ok, true);
+    assert.equal(printCalls, 1);
+    assert.equal(body.classList.contains('vv-printing-target'), true);
+    const portal = findById(body, 'vv-print-portal');
+    assert.ok(portal, '#vv-print-portal must be mounted directly inside body');
+    assert.equal(portal?.children.length, 1);
+
+    // Simulate closing Print Preview -> afterprint fires
+    for (const fn of listeners.get('afterprint') || []) fn();
+    assert.equal(body.classList.contains('vv-printing-target'), false);
+    assert.equal(findById(body, 'vv-print-portal'), null);
+
+    // 5. Failing window.print cleans up portal and returns explicit error
+    shouldThrowOnPrint = true;
+    const errRes = printTargetOnly('vv-invoice-print');
+    assert.equal(errRes.ok, false);
+    assert.match(errRes.error || '', /Print dialog blocked/);
+    assert.equal(body.classList.contains('vv-printing-target'), false);
+    assert.equal(findById(body, 'vv-print-portal'), null);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+    else (globalThis as Record<string, unknown>).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = prevWin;
+  }
+});
+
+test('Out for Delivery & Mark as Delivered: repeated clicks are idempotent, ₹0 orders skip invalid payments, tenant isolation & fallback deduplication hold', async () => {
+  const harness = new InMemoryMongoHarness();
+  await ensureMongoCollectionsAndIndexes(harness.getDb());
+  const mongoRepo = createMongoRepository({
+    getDb: async () => harness.getDb(),
+    withTransaction: (fn) => harness.withTransaction(fn),
+  });
+  const ownerA = makeSupabaseUser(randomUUID(), 'owner-a-del@kirana.in', 'Asha Store');
+  const ownerB = makeSupabaseUser(randomUUID(), 'owner-b-del@kirana.in', 'Other Store');
+
+  const app = createApp({
+    db: mongoRepo,
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+      if (token === 'tok-a') return { user: ownerA, provider: 'supabase' };
+      if (token === 'tok-b') return { user: ownerB, provider: 'supabase' };
+      return null;
+    },
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    const setupA = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a' },
+      body: JSON.stringify({
+        ownerName: 'Asha Store',
+        mobileNumber: '9820011223',
+        businessName: 'Asha Mart',
+        businessType: 'Grocery',
+        businessLocation: 'Pune',
+        preferredLanguage: 'en',
+      }),
+    });
+    const bizA = ((await setupA.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    const setupB = await fetch(`${baseUrl}/api/business/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-b' },
+      body: JSON.stringify({
+        ownerName: 'Other Store',
+        mobileNumber: '9820099887',
+        businessName: 'Other Mart',
+        businessType: 'Grocery',
+        businessLocation: 'Mumbai',
+        preferredLanguage: 'en',
+      }),
+    });
+    const bizB = ((await setupB.json()) as { snapshot: { business: { id: string } } }).snapshot.business.id;
+
+    const slug = 'asha-mart-delivery';
+    await fetch(`${baseUrl}/api/business-card`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({
+        publicSlug: slug,
+        storeTitle: 'Asha Mart',
+        isPublished: true,
+        allowPickup: true,
+        allowDelivery: true,
+        deliveryFee: 0,
+      }),
+    });
+
+    const prodRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ name: 'Sugar 1kg', sellingPrice: 50, purchasePrice: 40, availableStock: 10, unit: 'kg' }),
+    });
+    const prodId = ((await prodRes.json()) as { snapshot: { products: Array<{ id: string }> } }).snapshot.products[0].id;
+
+    const freeProdRes = await fetch(`${baseUrl}/api/products`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ name: 'Free Sample Pack', sellingPrice: 0, purchasePrice: 0, availableStock: 5, unit: 'pcs' }),
+    });
+    const freeProdId = ((await freeProdRes.json()) as { snapshot: { products: Array<{ id: string }> } }).snapshot.products[0].id;
+
+    const ordRes = await fetch(`${baseUrl}/api/public/store/${slug}/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: 'Meera',
+        customerPhone: '9812345678',
+        customerAddress: '10 MG Road',
+        fulfillmentType: 'delivery',
+        paymentMethod: 'cash_on_delivery',
+        items: [{ productId: prodId, quantity: 2 }],
+      }),
+    });
+    const orderId = ((await ordRes.json()) as { order: { id: string } }).order.id;
+
+    // Cross-tenant attempt must fail cleanly
+    const crossTenant = await fetch(`${baseUrl}/api/orders/${orderId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-b', 'X-Business-Id': bizB },
+      body: JSON.stringify({ status: 'out_for_delivery' }),
+    });
+    assert.equal(crossTenant.status, 404);
+
+    // Accept -> Out for Delivery twice (idempotent repeat)
+    await fetch(`${baseUrl}/api/orders/${orderId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'accepted' }),
+    });
+    const out1 = await fetch(`${baseUrl}/api/orders/${orderId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'out_for_delivery' }),
+    });
+    assert.equal(out1.status, 200);
+    const out2 = await fetch(`${baseUrl}/api/orders/${orderId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'out_for_delivery' }),
+    });
+    assert.equal(out2.status, 200);
+
+    // Mark as Delivered twice (must create only 1 sale & 1 payment)
+    const del1 = await fetch(`${baseUrl}/api/orders/${orderId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'delivered' }),
+    });
+    assert.equal(del1.status, 200);
+    const del2 = await fetch(`${baseUrl}/api/orders/${orderId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'delivered' }),
+    });
+    assert.equal(del2.status, 200);
+    const del2Snap = ((await del2.json()) as { snapshot: BusinessWorkspaceSnapshot }).snapshot;
+    assert.equal(del2Snap.sales.length, 1);
+    assert.equal(del2Snap.payments.length, 1);
+    assert.equal(del2Snap.orders.find((o) => o.id === orderId)?.status, 'delivered');
+
+    // Zero-amount delivery order marked delivered must create sale but skip ₹0 payment
+    const freeOrdRes = await fetch(`${baseUrl}/api/public/store/${slug}/orders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: 'Raju',
+        customerPhone: '9812345679',
+        customerAddress: '11 MG Road',
+        fulfillmentType: 'delivery',
+        paymentMethod: 'cash_on_delivery',
+        items: [{ productId: freeProdId, quantity: 1 }],
+      }),
+    });
+    const freeOrderId = ((await freeOrdRes.json()) as { order: { id: string } }).order.id;
+    await fetch(`${baseUrl}/api/orders/${freeOrderId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'out_for_delivery' }),
+    });
+    const freeDel = await fetch(`${baseUrl}/api/orders/${freeOrderId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-a', 'X-Business-Id': bizA },
+      body: JSON.stringify({ status: 'delivered' }),
+    });
+    assert.equal(freeDel.status, 200);
+    const freeSnap = ((await freeDel.json()) as { snapshot: BusinessWorkspaceSnapshot }).snapshot;
+    assert.equal(freeSnap.sales.length, 2);
+    assert.equal(freeSnap.payments.length, 1, 'Zero-amount delivery order must not create ₹0 payment');
+  });
+
+  // PG fallback deduplication with suffixed legacy notes + PGRST204 handling
+  const biz: BusinessProfile = {
+    id: 'biz-fallback-dedup',
+    name: 'Fallback Mart',
+    ownerName: 'Owner',
+    businessType: 'Grocery',
+    location: 'Pune',
+    phone: '9820011223',
+    currency: 'INR',
+    preferredLanguage: 'en',
+    gstRegistered: false,
+    slug: 'fallback-mart',
+  };
+  let insertedSales = 0;
+  let orFilterSeen = '';
+  const fallbackAdmin = {
+    rpc: async () => ({ data: null, error: { code: 'PGRST202', message: 'missing fn' } }),
+    from: (table: string) => ({
+      select: () => ({
+        eq: () => ({
+          eq: () => ({
+            maybeSingle: async () =>
+              table === 'storefront_orders'
+                ? {
+                    data: {
+                      id: 'ord-suf-1',
+                      business_id: biz.id,
+                      order_code: 'ORD-777888',
+                      status: 'out_for_delivery',
+                      fulfillment_type: 'delivery',
+                      sale_id: null,
+                      total_amount: 150,
+                      customer_name: 'Lata',
+                      customer_phone: '9800002222',
+                    },
+                    error: null,
+                  }
+                : { data: null, error: null },
+          }),
+          or: (expr: string) => {
+            orFilterSeen = expr;
+            return {
+              limit: () => ({
+                maybeSingle: async () => ({
+                  data: { id: 'existing-suffixed-sale', paid_amount: 150, net_amount: 150, status: 'completed' },
+                  error: null,
+                }),
+              }),
+            };
+          },
+          then: (resolve: (v: { data: unknown[]; error: null }) => void) =>
+            Promise.resolve({ data: [], error: null }).then(resolve),
+        }),
+      }),
+      insert: () => {
+        if (table === 'sales') insertedSales += 1;
+        return Promise.resolve({ error: null });
+      },
+      update: (patch: Record<string, unknown>) => ({
+        eq: () => ({
+          eq: async () => {
+            if (table === 'storefront_orders' && 'delivered_by_name' in patch) {
+              return { error: { code: 'PGRST204', message: "Could not find the 'delivered_by_name' column" } };
+            }
+            return { error: null };
+          },
+        }),
+      }),
+    }),
+  } as unknown as Parameters<typeof dbUpdateOrderStatusWithDeps>[0]['admin'];
+
+  await dbUpdateOrderStatusWithDeps({
+    admin: fallbackAdmin,
+    user: ownerA,
+    biz,
+    orderId: 'ord-suf-1',
+    requestedStatus: 'delivered',
+    fetchSnapshot: async () => ({ business: biz, orders: [], sales: [] } as unknown as BusinessWorkspaceSnapshot),
+  });
+  assert.equal(insertedSales, 0, 'Pre-existing suffixed-note sale must prevent duplicate sale creation');
+  assert.match(orFilterSeen, /notes\.like\."Online Storefront Order ORD-777888 \(%"/);
+});
+
+
 
 

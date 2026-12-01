@@ -4279,25 +4279,27 @@ export function createMongoRepository(customDeps?: Partial<MongoRepositoryDeps>)
               );
             }
 
-            await col(db, MONGO_COLLECTIONS.payments).insertOne(
-              {
-                id: newId(),
-                businessId: biz.id,
-                customerId,
-                saleId: linkedSaleId,
-                paymentDirection: 'incoming',
-                amount: total,
-                paymentMode: 'Cash',
-                paymentDate: now.slice(0, 10),
-                referenceNumber: String(order.orderCode),
-                note: `Settlement for Online Order ${String(order.orderCode)}`,
-                source: 'manual',
-                idempotencyKey: null,
-                createdBy: supabaseUserId,
-                createdAt: now,
-              },
-              sessionOpts(session)
-            );
+            if (total > 0) {
+              await col(db, MONGO_COLLECTIONS.payments).insertOne(
+                {
+                  id: newId(),
+                  businessId: biz.id,
+                  customerId,
+                  saleId: linkedSaleId,
+                  paymentDirection: 'incoming',
+                  amount: total,
+                  paymentMode: 'Cash',
+                  paymentDate: now.slice(0, 10),
+                  referenceNumber: String(order.orderCode),
+                  note: `Settlement for Online Order ${String(order.orderCode)}`,
+                  source: 'manual',
+                  idempotencyKey: null,
+                  createdBy: supabaseUserId,
+                  createdAt: now,
+                },
+                sessionOpts(session)
+              );
+            }
           }
         }
 

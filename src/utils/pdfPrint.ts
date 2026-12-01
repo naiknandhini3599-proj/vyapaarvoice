@@ -7,34 +7,132 @@ import type {
   StorefrontOrderRecord,
 } from '../../shared/types.ts';
 
+export interface PrintResult {
+  ok: boolean;
+  error?: string;
+}
+
 /**
- * Print ONLY the target DOM element by temporarily marking body with `vv-printing-target`
- * and the container with `vv-print-active`. Restores automatically after print.
+ * Clones a target printable section for `#vv-print-portal`, stripping `.no-print`
+ * controls and duplicate IDs while preserving rendered canvas bitmaps.
  */
-export function printTargetOnly(elementId: string): void {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return;
-  const target = document.getElementById(elementId);
-  if (!target) {
-    window.print();
-    return;
+export function createPrintPortalClone(target: HTMLElement): HTMLElement {
+  const clone = target.cloneNode(true) as HTMLElement;
+  const sourceId = target.getAttribute('id') || '';
+  if (sourceId) {
+    clone.setAttribute('data-vv-print-source-id', sourceId);
+    clone.removeAttribute('id');
+  }
+  clone.classList.add('vv-print-portal-content');
+
+  if (typeof clone.querySelectorAll === 'function') {
+    clone.querySelectorAll('.no-print').forEach((node) => {
+      node.remove();
+    });
+
+    const sourceCanvases = typeof target.querySelectorAll === 'function' ? target.querySelectorAll('canvas') : [];
+    const clonedCanvases = clone.querySelectorAll('canvas');
+    sourceCanvases.forEach((srcCanvas, idx) => {
+      const dstCanvas = clonedCanvases[idx] as HTMLCanvasElement | undefined;
+      if (!dstCanvas || typeof dstCanvas.getContext !== 'function') return;
+      try {
+        dstCanvas.width = (srcCanvas as HTMLCanvasElement).width;
+        dstCanvas.height = (srcCanvas as HTMLCanvasElement).height;
+        const ctx = dstCanvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(srcCanvas as HTMLCanvasElement, 0, 0);
+        }
+      } catch {
+        // Ignore tainted canvas copy errors during clone
+      }
+    });
   }
 
-  document.querySelectorAll('.vv-print-active').forEach((el) => el.classList.remove('vv-print-active'));
+  return clone;
+}
+
+/**
+ * Print ONLY the target DOM element via an isolated `#vv-print-portal` mounted directly
+ * on `document.body`. Never falls back to printing the full dashboard shell on missing targets.
+ */
+export function printTargetOnly(elementId: string): PrintResult {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return { ok: false, error: 'Printing is unavailable in this environment.' };
+  }
+  if (typeof window.print !== 'function') {
+    return { ok: false, error: 'Your browser does not support direct printing. Please use Save PDF instead.' };
+  }
+
+  const target = document.getElementById(elementId);
+  if (!target) {
+    return {
+      ok: false,
+      error: 'Unable to find the document to print. Please select a record or refresh the page.',
+    };
+  }
+
+  const textContent = (target.textContent || '').trim();
+  const hasMedia =
+    typeof target.querySelectorAll === 'function' &&
+    target.querySelectorAll('img, canvas, svg').length > 0;
+  if (!textContent && !hasMedia) {
+    return { ok: false, error: 'There is no data to print right now.' };
+  }
+
+  const existingPortal = document.getElementById('vv-print-portal');
+  if (existingPortal) {
+    existingPortal.remove();
+  }
+
+  const portal = document.createElement('div');
+  portal.id = 'vv-print-portal';
+  portal.appendChild(createPrintPortalClone(target));
+
+  document.body.appendChild(portal);
   document.body.classList.add('vv-printing-target');
-  target.classList.add('vv-print-active');
 
   let cleaned = false;
+  let printMediaQuery: MediaQueryList | null = null;
+  let onMediaChange: ((event: MediaQueryListEvent) => void) | null = null;
+
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     document.body.classList.remove('vv-printing-target');
-    target.classList.remove('vv-print-active');
+    if (portal.parentNode) {
+      portal.parentNode.removeChild(portal);
+    }
     window.removeEventListener('afterprint', cleanup);
+    if (printMediaQuery && onMediaChange && typeof printMediaQuery.removeEventListener === 'function') {
+      printMediaQuery.removeEventListener('change', onMediaChange);
+    }
   };
 
   window.addEventListener('afterprint', cleanup);
-  window.setTimeout(cleanup, 4000);
-  window.print();
+  if (typeof window.matchMedia === 'function') {
+    try {
+      printMediaQuery = window.matchMedia('print');
+      if (printMediaQuery && typeof printMediaQuery.addEventListener === 'function') {
+        onMediaChange = (event: MediaQueryListEvent) => {
+          if (!event.matches) cleanup();
+        };
+        printMediaQuery.addEventListener('change', onMediaChange);
+      }
+    } catch {
+      // Ignore matchMedia listener errors in restricted WebViews
+    }
+  }
+
+  try {
+    window.print();
+    return { ok: true };
+  } catch (err) {
+    cleanup();
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to open the print dialog. Please try Save PDF instead.',
+    };
+  }
 }
 
 function formatInr(amount: number): string {

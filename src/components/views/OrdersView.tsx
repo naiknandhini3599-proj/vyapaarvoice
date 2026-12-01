@@ -168,7 +168,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         delete copy[order.id];
         return copy;
       });
-      if (nextStatus === 'delivered') {
+      if (nextStatus === 'out_for_delivery') {
+        setStatusMsg(
+          `Order ${order.orderCode} is now Out for Delivery! Customer tracking status has been updated.`
+        );
+      } else if (nextStatus === 'delivered') {
         setStatusMsg(
           `Order ${order.orderCode} marked as Delivered! Sale invoice and payment recorded automatically without double-deducting inventory.`
         );
@@ -308,6 +312,23 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   id={`vv-order-slip-${order.id}`}
                   className="vv-print-white p-5 bg-[#FFFDF5] border border-amber-300/85 rounded-2xl space-y-4"
                 >
+                  <div className="hidden print:flex items-start justify-between gap-4 border-b border-stone-300 pb-3 mb-2">
+                    <div>
+                      <div className="text-base font-bold text-stone-900">{snapshot.business.name}</div>
+                      {(snapshot.business.address || snapshot.business.location) && (
+                        <div className="text-xs text-stone-600">
+                          {snapshot.business.address || snapshot.business.location}
+                        </div>
+                      )}
+                      {snapshot.business.phone && (
+                        <div className="text-xs text-stone-600">Phone: {snapshot.business.phone}</div>
+                      )}
+                    </div>
+                    <div className="text-right">
+                      <div className="text-xs font-bold uppercase text-orange-700">Online Order Slip</div>
+                      <div className="text-xs text-stone-500">Printed: {new Date().toLocaleDateString('en-IN')}</div>
+                    </div>
+                  </div>
                   <div className="flex flex-wrap items-start justify-between gap-3 border-b border-amber-200/70 pb-3">
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-3">
@@ -543,7 +564,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           <span>{order.fulfillmentType === 'pickup' ? 'Mark Ready for Pickup' : 'Mark Ready'}</span>
                         </button>
                       )}
-                      {order.status === 'ready' && order.fulfillmentType === 'delivery' && (
+                      {['accepted', 'preparing', 'ready'].includes(order.status) && order.fulfillmentType === 'delivery' && (
                         <button
                           type="button"
                           disabled={isBusy}
@@ -596,7 +617,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => printTargetOnly(`vv-order-slip-${order.id}`)}
+                        onClick={() => {
+                          setError(null);
+                          const res = printTargetOnly(`vv-order-slip-${order.id}`);
+                          if (!res.ok) setError(res.error || 'Unable to print order slip.');
+                        }}
                         className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold bg-amber-100 text-amber-950 rounded-xl hover:bg-amber-200 whitespace-nowrap"
                       >
                         <Printer className="w-3.5 h-3.5" />

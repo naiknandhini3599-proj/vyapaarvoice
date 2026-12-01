@@ -1306,10 +1306,10 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
     return (
       <div className="space-y-6">
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+          <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
         )}
         {statusMsg && (
-          <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+          <div className="no-print p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
         )}
 
         {/* Smart Inventory Import Launcher & Workspace */}
@@ -2255,12 +2255,22 @@ export const InventoryReturnsView: React.FC<InventoryReturnsViewProps> = ({
               </h3>
               <p className="text-[11px] text-stone-500">
                 {snapshot.business.name} · Single Source of Truth synced directly to your Mini Store
+                <span className="hidden print:inline">
+                  {' '}
+                  · Filter: {inventoryFilter === 'low' ? 'Low Stock' : inventoryFilter === 'archived' ? 'Archived' : 'Active'}
+                  {' '}
+                  · Printed: {new Date().toLocaleDateString('en-IN')}
+                </span>
               </p>
             </div>
             <div className="no-print flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => printTargetOnly('vv-inventory-print')}
+                onClick={() => {
+                  setError(null);
+                  const res = printTargetOnly('vv-inventory-print');
+                  if (!res.ok) setError(res.error || 'Unable to print inventory report.');
+                }}
                 disabled={visibleProducts.length === 0}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50 whitespace-nowrap shrink-0"
               >

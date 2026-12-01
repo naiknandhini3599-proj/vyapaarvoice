@@ -2696,9 +2696,13 @@ export function demoFetchPublicStorefrontOrderStatus(
   });
   if (!order) return null;
 
+  const normalizedStatus = (
+    String(order.status || '').trim().toLowerCase() === 'confirmed' ? 'accepted' : order.status
+  ) as StorefrontOrderStatus;
+
   return {
     orderCode: order.orderCode,
-    status: order.status,
+    status: normalizedStatus,
     fulfillmentType: order.fulfillmentType,
     paymentMethod: order.paymentMethod,
     paymentStatus: order.paymentStatus || 'unpaid',

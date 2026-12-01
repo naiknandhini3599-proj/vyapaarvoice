@@ -1059,9 +1059,9 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
 
     return (
       <div className="space-y-6">
-        {error && <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>}
+        {error && <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>}
         {statusMsg && (
-          <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+          <div className="no-print p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -1384,7 +1384,7 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
           <div className="lg:col-span-5 space-y-4">
             <div
               id="vv-card-print"
-              className={`rounded-3xl p-6 border shadow-xl space-y-5 ${cardBg}`}
+              className={`vv-print-keep-colors rounded-3xl p-6 border shadow-xl space-y-5 ${cardBg}`}
             >
               {coverImageUrl && (
                 <div className="-mx-2 -mt-2 mb-1 overflow-hidden rounded-2xl border border-current/15 max-h-36">
@@ -1599,7 +1599,11 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => printTargetOnly('vv-card-print')}
+                  onClick={() => {
+                    setError(null);
+                    const res = printTargetOnly('vv-card-print');
+                    if (!res.ok) setError(res.error || 'Unable to print business card.');
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] font-semibold rounded-xl hover:bg-amber-100/70 whitespace-nowrap shrink-0"
                 >
                   <Printer className="w-3.5 h-3.5 text-orange-600" />

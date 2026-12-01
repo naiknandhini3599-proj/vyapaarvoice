@@ -361,6 +361,9 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
 
     return (
       <div className="space-y-6">
+        {error && (
+          <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+        )}
         <div className="no-print vv-surface-3d rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <Receipt className="w-5 h-5 text-orange-600" />
@@ -375,7 +378,11 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => printTargetOnly('vv-invoice-print')}
+                onClick={() => {
+                  setError(null);
+                  const res = printTargetOnly('vv-invoice-print');
+                  if (!res.ok) setError(res.error || 'Unable to print invoice.');
+                }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-white vv-amber-glow rounded-xl"
               >
                 <Printer className="w-3.5 h-3.5" />
@@ -714,7 +721,11 @@ export const AuditErrorsInvoicesPaymentsView: React.FC<AuditErrorsInvoicesPaymen
               <div className="no-print flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => printTargetOnly('vv-receipt-print')}
+                  onClick={() => {
+                    setError(null);
+                    const res = printTargetOnly('vv-receipt-print');
+                    if (!res.ok) setError(res.error || 'Unable to print payment receipt.');
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold text-white vv-amber-glow rounded-lg"
                 >
                   <Printer className="w-3.5 h-3.5" />

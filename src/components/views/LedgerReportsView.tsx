@@ -52,6 +52,7 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [printError, setPrintError] = useState<string | null>(null);
   const exportTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -252,6 +253,11 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
   if (mode === 'ledger') {
     return (
       <div className="space-y-6">
+        {printError && (
+          <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">
+            {printError}
+          </div>
+        )}
         <div id="vv-ledger-print" className="vv-surface-3d vv-print-white rounded-2xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-4">
             <div className="flex items-center gap-2">
@@ -266,7 +272,11 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
             <div className="no-print flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => printTargetOnly('vv-ledger-print')}
+                onClick={() => {
+                  setPrintError(null);
+                  const res = printTargetOnly('vv-ledger-print');
+                  if (!res.ok) setPrintError(res.error || 'Unable to print ledger.');
+                }}
                 disabled={filteredLedger.length === 0}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
               >
@@ -345,6 +355,28 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
             />
           </div>
 
+          {/* Active Filter Summary visible on Print */}
+          <div className="hidden print:flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-700 bg-stone-50 border border-stone-200 rounded-lg px-3 py-2">
+            <span>
+              Filter: <strong>{typeFilter === 'ALL' ? 'All Types' : typeFilter}</strong>
+              {(fromDate || toDate) && (
+                <span>
+                  {' '}
+                  · Period: <strong>{fromDate || 'Start'}</strong> to <strong>{toDate || 'Today'}</strong>
+                </span>
+              )}
+              {searchTerm.trim() && (
+                <span>
+                  {' '}
+                  · Search: <strong>&ldquo;{searchTerm.trim()}&rdquo;</strong>
+                </span>
+              )}
+            </span>
+            <span>
+              Entries: <strong>{filteredLedger.length}</strong> · Printed: {new Date().toLocaleDateString('en-IN')}
+            </span>
+          </div>
+
           {exportNotice && (
             <div className="no-print px-3.5 py-2 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 font-medium flex items-center gap-2">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -411,7 +443,7 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
                       <td className="py-2.5 pr-3 font-mono text-stone-800">{r.reference}</td>
                       <td className="py-2.5 pr-3 font-medium text-stone-900">{r.party}</td>
                       <td className="py-2.5 pr-3 text-stone-600">{r.mode}</td>
-                      <td className="py-2.5 pr-3 text-stone-500 max-w-xs truncate">{r.note}</td>
+                      <td className="py-2.5 pr-3 text-stone-500 max-w-xs truncate vv-print-expand">{r.note}</td>
                       <td
                         className={`py-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap ${
                           r.direction === 'Out' ? 'text-red-700' : 'text-stone-900'
@@ -436,6 +468,11 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
 
     return (
       <div className="space-y-6">
+        {printError && (
+          <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">
+            {printError}
+          </div>
+        )}
         <div id="vv-pnl-print" className="vv-surface-3d vv-print-white rounded-2xl p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/60 pb-4">
             <div className="flex items-center gap-2">
@@ -458,7 +495,11 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
                 <div className="no-print flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => printTargetOnly('vv-pnl-print')}
+                    onClick={() => {
+                      setPrintError(null);
+                      const res = printTargetOnly('vv-pnl-print');
+                      if (!res.ok) setPrintError(res.error || 'Unable to print Profit & Loss statement.');
+                    }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70"
                   >
                     <Printer className="w-3.5 h-3.5 text-orange-600" />
@@ -607,6 +648,11 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
 
   return (
     <div id="vv-reports-print" className="space-y-6 vv-print-white">
+      {printError && (
+        <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">
+          {printError}
+        </div>
+      )}
       <div className="vv-surface-3d rounded-2xl p-6 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <BarChart3 className="w-5 h-5 text-orange-600" />
@@ -620,7 +666,11 @@ export const LedgerReportsView: React.FC<LedgerReportsViewProps> = ({
         <div className="no-print flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => printTargetOnly('vv-reports-print')}
+            onClick={() => {
+              setPrintError(null);
+              const res = printTargetOnly('vv-reports-print');
+              if (!res.ok) setPrintError(res.error || 'Unable to print financial report.');
+            }}
             disabled={activeSales.length === 0 && activeExpenses.length === 0}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
           >

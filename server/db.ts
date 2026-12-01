@@ -918,7 +918,9 @@ export async function fetchWorkspaceSnapshot(
         paymentMethod: o.payment_method,
         paymentStatus: (o.payment_status || 'unpaid') as StorefrontOrderRecord['paymentStatus'],
         notes: o.notes || '',
-        status: o.status,
+        status: (String(o.status || '').trim().toLowerCase() === 'confirmed'
+          ? 'accepted'
+          : o.status) as StorefrontOrderStatus,
         subtotalAmount: o.subtotal_amount !== undefined && o.subtotal_amount !== null ? num(o.subtotal_amount) : num(o.total_amount),
         deliveryFee: num(o.delivery_fee, 0),
         totalAmount: num(o.total_amount),
@@ -3370,7 +3372,9 @@ function mapPgOrder(orderRow: Record<string, any>, itemRows: Array<Record<string
     paymentMethod: orderRow.payment_method,
     paymentStatus: (orderRow.payment_status || 'unpaid') as StorefrontOrderRecord['paymentStatus'],
     notes: orderRow.notes || '',
-    status: orderRow.status,
+    status: (String(orderRow.status || '').trim().toLowerCase() === 'confirmed'
+      ? 'accepted'
+      : orderRow.status) as StorefrontOrderStatus,
     subtotalAmount:
       orderRow.subtotal_amount !== undefined && orderRow.subtotal_amount !== null
         ? num(orderRow.subtotal_amount)
@@ -3804,12 +3808,24 @@ export async function dbFetchPublicStorefrontOrderStatus(
   const cleanToken = String(token || '').trim();
   if (!cleanCode || (!cleanToken && phoneDigits.length < 4)) return null;
 
-  const { data: card } = await admin
+  let { data: card } = await admin
     .from('business_cards')
     .select('*')
     .eq('public_slug', slug)
     .eq('is_published', true)
     .maybeSingle();
+  if (!card) {
+    const { data: bizBySlug } = await admin.from('businesses').select('id').eq('slug', slug).maybeSingle();
+    if (bizBySlug?.id) {
+      const res = await admin
+        .from('business_cards')
+        .select('*')
+        .eq('business_id', bizBySlug.id)
+        .eq('is_published', true)
+        .maybeSingle();
+      card = res.data || null;
+    }
+  }
   if (!card) return null;
 
   const { data: order } = await admin
@@ -3836,9 +3852,12 @@ export async function dbFetchPublicStorefrontOrderStatus(
     admin.from('storefront_order_items').select('*').eq('order_id', order.id),
   ]);
 
+  const normalizedStatus =
+    String(order.status || '').trim().toLowerCase() === 'confirmed' ? 'accepted' : order.status;
+
   return {
     orderCode: order.order_code,
-    status: order.status,
+    status: normalizedStatus,
     fulfillmentType: order.fulfillment_type,
     paymentMethod: order.payment_method,
     paymentStatus: order.payment_status || 'unpaid',
@@ -3931,26 +3950,52 @@ export async function dbUpdateOrderStatusWithDeps(params: {
     const attemptUpdate = async (candidate: Record<string, unknown>) =>
       admin.from('storefront_orders').update(candidate).eq('id', order.id).eq('business_id', biz.id);
 
-    let nextPatch: Record<string, unknown> = { ...patch };
+    const nextPatch: Record<string, unknown> = { ...patch };
+    const optionalCols = [
+      'delivered_by_name',
+      'delivered_by',
+      'delivered_at',
+      'status_history',
+      'payment_status',
+      'updated_at',
+    ] as const;
+
     let { error } = await attemptUpdate(nextPatch);
-    if (error && /column .* does not exist|schema cache/i.test(error.message)) {
-      const strippedPatch: Record<string, unknown> = { ...nextPatch };
-      delete strippedPatch.payment_status;
-      delete strippedPatch.status_history;
-      delete strippedPatch.delivered_at;
-      delete strippedPatch.delivered_by;
-      delete strippedPatch.delivered_by_name;
-      if ('sale_id' in strippedPatch && /\bsale_id\b/i.test(error.message)) {
-        strippedPatch.sales_id = strippedPatch.sale_id;
-        delete strippedPatch.sale_id;
+    for (let attempt = 0; attempt < 8 && error; attempt += 1) {
+      if (
+        error.code !== '42703' &&
+        error.code !== 'PGRST204' &&
+        !/column .* does not exist|schema cache/i.test(error.message || '')
+      ) {
+        break;
       }
-      nextPatch = strippedPatch;
+      const msg = error.message || '';
+      if ('sale_id' in nextPatch && /sale_id/i.test(msg)) {
+        nextPatch.sales_id = nextPatch.sale_id;
+        delete nextPatch.sale_id;
+        ({ error } = await attemptUpdate(nextPatch));
+        continue;
+      }
+      let strippedAny = false;
+      for (const col of optionalCols) {
+        if (col in nextPatch && new RegExp(`\\b${col}\\b`, 'i').test(msg)) {
+          delete nextPatch[col];
+          strippedAny = true;
+          break;
+        }
+      }
+      if (!strippedAny && 'sales_id' in nextPatch && /sales_id/i.test(msg)) {
+        delete nextPatch.sales_id;
+        strippedAny = true;
+      }
+      if (!strippedAny) {
+        // Unknown missing optional metadata column: strip lowest-priority metadata first without dropping delivered_at
+        const fallbackOrder = ['delivered_by_name', 'delivered_by', 'status_history', 'payment_status', 'updated_at', 'delivered_at'];
+        const toStrip = fallbackOrder.find((col) => col in nextPatch);
+        if (!toStrip) break;
+        delete nextPatch[toStrip];
+      }
       ({ error } = await attemptUpdate(nextPatch));
-      if (error && 'sale_id' in nextPatch && /column .* does not exist|schema cache/i.test(error.message)) {
-        const legacySalePatch: Record<string, unknown> = { ...nextPatch, sales_id: nextPatch.sale_id };
-        delete legacySalePatch.sale_id;
-        ({ error } = await attemptUpdate(legacySalePatch));
-      }
     }
     return error || null;
   };
@@ -3964,7 +4009,9 @@ export async function dbUpdateOrderStatusWithDeps(params: {
         .from('sales')
         .select('id, paid_amount, net_amount, status')
         .eq('business_id', biz.id)
-        .or(`idempotency_key.eq."${safeIdemFilter}",notes.eq."Online Storefront Order ${safeOrderCodeFilter}"`)
+        .or(
+          `idempotency_key.eq."${safeIdemFilter}",notes.eq."Online Storefront Order ${safeOrderCodeFilter}",notes.like."Online Storefront Order ${safeOrderCodeFilter} (%"`
+        )
         .limit(1)
         .maybeSingle();
       if (existingSale?.id) {
@@ -4046,7 +4093,9 @@ export async function dbUpdateOrderStatusWithDeps(params: {
       .from('sales')
       .select('id, paid_amount, net_amount, status')
       .eq('business_id', biz.id)
-      .or(`idempotency_key.eq."${safeIdemFilter}",notes.eq."Online Storefront Order ${safeOrderCodeFilter}"`)
+      .or(
+        `idempotency_key.eq."${safeIdemFilter}",notes.eq."Online Storefront Order ${safeOrderCodeFilter}",notes.like."Online Storefront Order ${safeOrderCodeFilter} (%"`
+      )
       .limit(1)
       .maybeSingle();
 
@@ -4219,6 +4268,7 @@ export async function dbUpdateOrderStatusWithDeps(params: {
     sale_id: linkedSaleId,
     payment_status: paymentStatus,
     status_history: nextHistory,
+    updated_at: nowIso,
     ...(status === 'delivered'
       ? {
           delivered_at: nowIso,

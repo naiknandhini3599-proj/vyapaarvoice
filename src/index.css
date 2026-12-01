@@ -241,56 +241,107 @@
   border-right: 1px solid rgba(217, 119, 6, 0.25);
 }
 
-/* Custom Print Layout for Invoices, Receipts & Digital Business Cards */
+/* Custom Print Layout for Invoices, Receipts, Reports & Digital Business Cards */
 @page {
+  size: A4 auto;
   margin: 10mm;
 }
 
+#vv-print-portal {
+  display: none;
+}
+
 @media print {
+  html,
   body {
     background: #ffffff !important;
     background-image: none !important;
     color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
   }
   .no-print {
     display: none !important;
   }
-  .print-only-area {
-    display: block !important;
-    background: #ffffff !important;
-    width: 100% !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    box-shadow: none !important;
-    border: none !important;
-  }
 
-  /* Strict target isolation when printing a specific document */
-  body.vv-printing-target * {
-    visibility: hidden !important;
+  /* Strict portal isolation when printing a specific document */
+  body.vv-printing-target > *:not(#vv-print-portal) {
+    display: none !important;
   }
-  body.vv-printing-target .vv-print-active,
-  body.vv-printing-target .vv-print-active * {
-    visibility: visible !important;
-  }
-  body.vv-printing-target .vv-print-active {
-    position: absolute !important;
-    left: 0 !important;
-    top: 0 !important;
+  body.vv-printing-target > #vv-print-portal {
+    display: block !important;
+    position: static !important;
     width: 100% !important;
     max-width: none !important;
     margin: 0 !important;
-    padding: 16px !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  #vv-print-portal .no-print {
+    display: none !important;
+  }
+
+  #vv-print-portal .vv-print-portal-content {
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
     box-shadow: none !important;
     border-radius: 0 !important;
   }
-  body.vv-printing-target .vv-print-active.vv-print-white {
+
+  #vv-print-portal .vv-print-white,
+  #vv-print-portal .vv-print-portal-content.vv-print-white {
     background: #ffffff !important;
+    background-image: none !important;
     border: none !important;
     color: #000000 !important;
+    padding: 0 !important;
   }
-  body.vv-printing-target .vv-print-active .no-print {
-    display: none !important;
-    visibility: hidden !important;
+
+  /* Preserve visual styling when printing the Digital Business Card */
+  #vv-print-portal [data-vv-print-source-id='vv-card-print'],
+  #vv-print-portal .vv-print-keep-colors {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    max-width: 170mm !important;
+    margin: 0 auto !important;
+    border-radius: 16px !important;
+  }
+
+  /* Expand scrollable/truncated sections and prevent clipped/split rows across A4 pages */
+  #vv-print-portal .overflow-y-auto,
+  #vv-print-portal .overflow-x-auto,
+  #vv-print-portal .vv-print-expand {
+    max-height: none !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  #vv-print-portal .vv-print-expand,
+  #vv-print-portal td.truncate {
+    max-width: none !important;
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+  }
+
+  #vv-print-portal table {
+    width: 100% !important;
+    border-collapse: collapse;
+    page-break-inside: auto;
+  }
+  #vv-print-portal thead {
+    display: table-header-group;
+  }
+  #vv-print-portal tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }

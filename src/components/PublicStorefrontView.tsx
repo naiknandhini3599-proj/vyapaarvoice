@@ -50,6 +50,7 @@ import {
   type StorefrontPayloadWithPreview,
 } from '../../shared/storefront.ts';
 import {
+  isTerminalOrderStatus,
   ORDER_PROGRESS_STEPS_DELIVERY,
   ORDER_PROGRESS_STEPS_PICKUP,
 } from '../../shared/orders.ts';
@@ -154,10 +155,11 @@ function getShopOpeningState(openingHours?: string): {
 }
 
 const CUSTOMER_STORAGE_KEY = 'vv_store_customer';
+const getLastTrackStorageKey = (slug: string) => `vv_store_last_track_${slug}`;
 
 const STATUS_LABELS: Record<StorefrontOrderStatus, string> = {
   pending: 'Order Placed',
-  accepted: 'Accepted',
+  accepted: 'Order Confirmed',
   preparing: 'Preparing',
   ready: 'Ready',
   out_for_delivery: 'Out for Delivery',
@@ -488,6 +490,83 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
     void loadStorefront(false);
   }, [loadStorefront]);
 
+  const persistLastTrackedRef = useCallback(
+    (orderCodeVal: string, tokenVal?: string, phoneVal?: string) => {
+      if (typeof window === 'undefined' || !orderCodeVal.trim()) return;
+      try {
+        window.localStorage.setItem(
+          getLastTrackStorageKey(slug),
+          JSON.stringify({
+            orderCode: orderCodeVal.trim(),
+            token: (tokenVal || '').trim(),
+            phone: (phoneVal || '').trim(),
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    },
+    [slug]
+  );
+
+  const fetchTrackedOrderStatus = useCallback(
+    async (
+      codeArg: string,
+      tokenArg?: string,
+      phoneArg?: string,
+      options: { silent?: boolean } = {}
+    ) => {
+      const cleanCode = codeArg.trim();
+      const cleanToken = (tokenArg || '').trim();
+      const cleanPhone = (phoneArg || '').trim();
+      if (!cleanCode || (!cleanToken && cleanPhone.replace(/\D/g, '').length < 4)) return;
+      if (trackLockRef.current) return;
+
+      trackLockRef.current = true;
+      if (!options.silent) {
+        setTrackBusy(true);
+        setTrackError(null);
+      }
+      try {
+        const query = cleanToken
+          ? `token=${encodeURIComponent(cleanToken)}`
+          : `phone=${encodeURIComponent(cleanPhone)}`;
+        const res = await fetch(
+          `/api/public/store/${encodeURIComponent(slug)}/orders/${encodeURIComponent(cleanCode)}?${query}`,
+          { cache: 'no-store' }
+        );
+        const json = (await res.json().catch(() => ({}))) as {
+          order?: StorefrontOrderRecord;
+          error?: string;
+        };
+        if (!res.ok || !json.order) {
+          if (!options.silent) {
+            throw new Error(json.error || 'Unable to load tracked order.');
+          }
+          return;
+        }
+        setTrackedOrder(json.order);
+        setTrackError(null);
+        persistLastTrackedRef(cleanCode, cleanToken, cleanPhone);
+      } catch (err) {
+        if (!options.silent) {
+          setTrackError(err instanceof Error ? err.message : 'Order not found.');
+        }
+      } finally {
+        trackLockRef.current = false;
+        if (!options.silent) {
+          setTrackBusy(false);
+        }
+      }
+    },
+    [slug, persistLastTrackedRef]
+  );
+
+  const isOwnerPreviewMode = Boolean(previewMode || data?.isPreview);
+  const isDraftTestCheckout = Boolean(
+    isOwnerPreviewMode && (!data?.card?.isPublished || data?.card?.isTemporarilyUnavailable)
+  );
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const sp = new URLSearchParams(window.location.search);
@@ -497,21 +576,56 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
       setShowTracker(true);
       setTrackCode(qTrack);
       setTrackToken(qToken);
-      setTrackBusy(true);
-      fetch(
-        `/api/public/store/${encodeURIComponent(slug)}/orders/${encodeURIComponent(qTrack)}?token=${encodeURIComponent(qToken)}`
-      )
-        .then(async (r) => {
-          const j = (await r.json().catch(() => ({}))) as { order?: StorefrontOrderRecord; error?: string };
-          if (!r.ok || !j.order) throw new Error(j.error || 'Unable to load tracked order.');
-          setTrackedOrder(j.order);
-        })
-        .catch((err) => {
-          setTrackError(err instanceof Error ? err.message : 'Order not found.');
-        })
-        .finally(() => setTrackBusy(false));
+      void fetchTrackedOrderStatus(qTrack, qToken, '', { silent: false });
+      return;
     }
-  }, [slug]);
+
+    if (isDraftTestCheckout) return;
+    try {
+      const savedRaw = window.localStorage.getItem(getLastTrackStorageKey(slug));
+      if (!savedRaw) return;
+      const saved = JSON.parse(savedRaw) as { orderCode?: string; token?: string; phone?: string };
+      const sCode = (saved.orderCode || '').trim();
+      const sToken = (saved.token || '').trim();
+      const sPhone = (saved.phone || '').trim();
+      if (sCode && (sToken || sPhone.replace(/\D/g, '').length >= 4)) {
+        setTrackCode(sCode);
+        setTrackToken(sToken);
+        setTrackPhone(sPhone);
+        setShowTracker(true);
+        void fetchTrackedOrderStatus(sCode, sToken, sPhone, { silent: false });
+      }
+    } catch {
+      // Ignore invalid localStorage payload
+    }
+  }, [slug, isDraftTestCheckout, fetchTrackedOrderStatus]);
+
+  // Live background sync while tracking a non-terminal real order
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !trackedOrder ||
+      isPreviewTestOrder(trackedOrder) ||
+      isTerminalOrderStatus(trackedOrder.status)
+    ) {
+      return;
+    }
+    const activeCode = trackedOrder.orderCode || trackCode;
+    const activeToken = trackedOrder.trackingToken || trackToken;
+    const activePhone = trackPhone;
+    const syncNow = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void fetchTrackedOrderStatus(activeCode, activeToken, activePhone, { silent: true });
+    };
+    const timer = window.setInterval(syncNow, 8000);
+    window.addEventListener('focus', syncNow);
+    document.addEventListener('visibilitychange', syncNow);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncNow);
+      document.removeEventListener('visibilitychange', syncNow);
+    };
+  }, [trackedOrder, trackCode, trackToken, trackPhone, fetchTrackedOrderStatus]);
 
   const selectFulfillmentType = (next: 'pickup' | 'delivery') => {
     setFulfillmentType(next);
@@ -589,11 +703,6 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
   const deliveryFee =
     fulfillmentType === 'delivery' ? Math.max(0, Number(data?.card.deliveryFee || 0)) : 0;
   const payableTotal = Math.round((cartSubtotal + deliveryFee) * 100) / 100;
-
-  const isOwnerPreviewMode = Boolean(previewMode || data?.isPreview);
-  const isDraftTestCheckout = Boolean(
-    isOwnerPreviewMode && (!data?.card?.isPublished || data?.card?.isTemporarilyUnavailable)
-  );
 
   const setProductCartQty = (
     productId: string,
@@ -745,6 +854,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
       setTrackPhone(custPhone.trim());
       setTrackToken(json.order.trackingToken || '');
       setTrackedOrder(json.order);
+      persistLastTrackedRef(json.order.orderCode, json.order.trackingToken || '', custPhone.trim());
       setShowTracker(true);
       setCart({});
       setShowCheckout(false);
@@ -789,7 +899,8 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
         ? `token=${encodeURIComponent(trackToken.trim())}`
         : `phone=${encodeURIComponent(trackPhone.trim())}`;
       const res = await fetch(
-        `/api/public/store/${encodeURIComponent(slug)}/orders/${encodeURIComponent(trackCode.trim())}?${query}`
+        `/api/public/store/${encodeURIComponent(slug)}/orders/${encodeURIComponent(trackCode.trim())}?${query}`,
+        { cache: 'no-store' }
       );
       const json = (await res.json().catch(() => ({}))) as {
         order?: StorefrontOrderRecord;
@@ -797,6 +908,7 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
       };
       if (!res.ok || !json.order) throw new Error(json.error || 'Order not found.');
       setTrackedOrder(json.order);
+      persistLastTrackedRef(json.order.orderCode, trackToken.trim(), trackPhone.trim());
     } catch (err) {
       setTrackError(err instanceof Error ? err.message : 'Order not found.');
     } finally {
@@ -1328,24 +1440,60 @@ export const PublicStorefrontView: React.FC<PublicStorefrontViewProps> = ({
                       · {new Date(trackedOrder.createdAt).toLocaleString('en-IN')}
                     </span>
                   </div>
-                  <span
-                    className={`font-bold uppercase ${
-                      trackedOrder.status === 'delivered' || trackedOrder.status === 'completed'
-                        ? 'text-emerald-700'
-                        : 'text-orange-700'
-                    }`}
-                  >
-                    {getOrderStepLabel(trackedOrder.status, trackedOrder.fulfillmentType)}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`font-bold uppercase ${
+                        trackedOrder.status === 'delivered' || trackedOrder.status === 'completed'
+                          ? 'text-emerald-700'
+                          : 'text-orange-700'
+                      }`}
+                    >
+                      {getOrderStepLabel(trackedOrder.status, trackedOrder.fulfillmentType)}
+                    </span>
+                    {!isPreviewTestOrder(trackedOrder) && (
+                      <button
+                        type="button"
+                        disabled={trackBusy}
+                        onClick={() =>
+                          void fetchTrackedOrderStatus(
+                            trackedOrder.orderCode || trackCode,
+                            trackedOrder.trackingToken || trackToken,
+                            trackPhone,
+                            { silent: false }
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-100/80 hover:bg-amber-200 text-[#7C2D12] font-semibold text-[11px] disabled:opacity-60"
+                        title="Refresh live order status"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${trackBusy ? 'animate-spin' : ''}`} />
+                        <span>Refresh</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {(trackedOrder.status === 'delivered' || trackedOrder.deliveredAt) && (
-                  <div className="p-2.5 bg-emerald-50 border border-emerald-300 rounded-xl text-emerald-900 font-semibold flex items-center gap-2">
+                {trackedOrder.status === 'out_for_delivery' && (
+                  <div className="p-3 bg-amber-50 border border-orange-300 rounded-xl text-[#7C2D12] font-semibold flex items-center gap-2">
+                    <Truck className="w-4 h-4 text-orange-600 shrink-0" />
+                    <div>
+                      <div>Your order is out for delivery!</div>
+                      <div className="text-[11px] font-normal text-[#6E4E37]">
+                        Last updated {new Date(trackedOrder.updatedAt).toLocaleString('en-IN')}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {(trackedOrder.status === 'delivered' || Boolean(trackedOrder.deliveredAt)) && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-300 rounded-xl text-emerald-900 font-semibold flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                    <span>
-                      Delivered ✓ on{' '}
-                      {new Date(trackedOrder.deliveredAt || trackedOrder.updatedAt).toLocaleString('en-IN')}
-                    </span>
+                    <div>
+                      <div>Your order has been successfully delivered!</div>
+                      <div className="text-[11px] font-normal text-emerald-800">
+                        Status: Delivered ·{' '}
+                        {new Date(trackedOrder.deliveredAt || trackedOrder.updatedAt).toLocaleString('en-IN')}
+                      </div>
+                    </div>
                   </div>
                 )}
 

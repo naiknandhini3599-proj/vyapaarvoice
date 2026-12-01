@@ -264,10 +264,10 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
   return (
     <div className="space-y-6">
       {error && (
-        <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+        <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
       )}
       {statusMsg && (
-        <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+        <div className="no-print p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
       )}
 
       {/* Top Forms: Customer Directory vs Udhaar/Payment */}
@@ -551,7 +551,11 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
                   <div className="no-print flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => printTargetOnly('vv-customer-ledger-print')}
+                      onClick={() => {
+                        setError(null);
+                        const res = printTargetOnly('vv-customer-ledger-print');
+                        if (!res.ok) setError(res.error || 'Unable to print customer ledger.');
+                      }}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70"
                     >
                       <Printer className="w-3.5 h-3.5 text-orange-600" />
@@ -631,7 +635,7 @@ export const CustomersUdhaarView: React.FC<CustomersUdhaarViewProps> = ({
                   <UserCheck className="w-4 h-4 text-orange-600" />
                   <span>Credit &amp; Payment History ({selectedCustomerHistory.length})</span>
                 </h4>
-                <div className="space-y-2 max-h-64 overflow-y-auto">
+                <div className="space-y-2 max-h-64 overflow-y-auto vv-print-expand">
                   {selectedCustomerHistory.length === 0 ? (
                     <p className="text-xs text-stone-500 py-4">No credit or payment history for this customer yet.</p>
                   ) : (

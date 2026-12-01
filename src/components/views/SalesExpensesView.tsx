@@ -350,10 +350,10 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
     return (
       <div className="space-y-6">
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+          <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
         )}
         {statusMsg && (
-          <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+          <div className="no-print p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
         )}
 
         {/* Multi-Product Sales Form */}
@@ -585,7 +585,11 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
             <div className="no-print flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => printTargetOnly('vv-sales-print')}
+                onClick={() => {
+                  setError(null);
+                  const res = printTargetOnly('vv-sales-print');
+                  if (!res.ok) setError(res.error || 'Unable to print sales report.');
+                }}
                 disabled={snapshot.sales.length === 0}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
               >
@@ -676,10 +680,10 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
   return (
     <div className="space-y-6">
       {error && (
-        <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+        <div className="no-print p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
       )}
       {statusMsg && (
-        <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
+        <div className="no-print p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">{statusMsg}</div>
       )}
 
       <form onSubmit={handleCreateExpense} className="no-print vv-surface-3d rounded-2xl p-6 space-y-4">
@@ -779,7 +783,11 @@ export const SalesExpensesView: React.FC<SalesExpensesViewProps> = ({
           <div className="no-print flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => printTargetOnly('vv-expenses-print')}
+              onClick={() => {
+                setError(null);
+                const res = printTargetOnly('vv-expenses-print');
+                if (!res.ok) setError(res.error || 'Unable to print expense report.');
+              }}
               disabled={activeExpenses.length === 0}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#FFFDF5] border border-amber-300/90 text-[#291D14] rounded-xl hover:bg-amber-100/70 disabled:opacity-50"
             >
