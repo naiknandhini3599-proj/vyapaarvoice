@@ -228,6 +228,41 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
     Record<string, { status: string; priority: string; adminResponse: string; internalNote: string }>
   >({});
 
+  // TEMPORARY NETWORK DIAGNOSTIC STATE — REMOVE AFTER VERIFICATION
+  const [netDiagLoading, setNetDiagLoading] = useState(false);
+  const [netDiagError, setNetDiagError] = useState<string | null>(null);
+  const [netDiagResult, setNetDiagResult] = useState<Record<string, unknown> | null>(null);
+  const [netDiagCopied, setNetDiagCopied] = useState(false);
+
+  const activeBusinessRole = snapshot.authorizedBusinesses
+    ?.find((b) => b.id === snapshot.business.id)
+    ?.role?.toLowerCase();
+  const isOwnerOrAdminAuthorized =
+    Boolean(adminToken) ||
+    (snapshot.mode === 'supabase' &&
+      Boolean(apiHeaders.Authorization) &&
+      (activeBusinessRole === 'owner' || activeBusinessRole === 'admin'));
+
+  const handleRunTemporaryNetworkCheck = async () => {
+    setNetDiagLoading(true);
+    setNetDiagError(null);
+    setNetDiagCopied(false);
+    try {
+      const headers: Record<string, string> = { ...apiHeaders };
+      if (adminToken) {
+        headers['x-admin-token'] = adminToken;
+      }
+      const res = await apiFetchJson<Record<string, unknown>>('/api/debug/network-egress', {
+        headers,
+      });
+      setNetDiagResult(res);
+    } catch (err) {
+      setNetDiagError(err instanceof Error ? err.message : 'Unable to run network egress diagnostic.');
+    } finally {
+      setNetDiagLoading(false);
+    }
+  };
+
   // Business Profile states
   const [profName, setProfName] = useState(snapshot.business.name);
   const [profOwner, setProfOwner] = useState(snapshot.business.ownerName);
@@ -2828,16 +2863,56 @@ export const CardStorefrontOpsView: React.FC<CardStorefrontOpsViewProps> = ({
         <div className="pt-4 border-t border-amber-200/60 space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="font-bold text-[#291D14]">Environment &amp; Database Diagnostics</div>
-            {onRetryDiagnostics && (
-              <button
-                type="button"
-                onClick={onRetryDiagnostics}
-                className="text-[11px] font-semibold text-[#9A3412] underline hover:text-[#291D14]"
-              >
-                Recheck Services
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-3">
+              {isOwnerOrAdminAuthorized && (
+                <button
+                  type="button"
+                  disabled={netDiagLoading}
+                  onClick={() => void handleRunTemporaryNetworkCheck()}
+                  className="text-[11px] font-semibold text-[#9A3412] underline hover:text-[#291D14] disabled:opacity-50"
+                >
+                  {netDiagLoading ? 'Checking Network Egress...' : 'Check Server Network Egress (Temporary)'}
+                </button>
+              )}
+              {onRetryDiagnostics && (
+                <button
+                  type="button"
+                  onClick={onRetryDiagnostics}
+                  className="text-[11px] font-semibold text-[#9A3412] underline hover:text-[#291D14]"
+                >
+                  Recheck Services
+                </button>
+              )}
+            </div>
           </div>
+          {isOwnerOrAdminAuthorized && (netDiagError || netDiagResult) && (
+            <div className="p-3 bg-[#FFFDF5] border border-amber-300/80 rounded-xl space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-[#291D14]">
+                  Temporary Server Network Egress Output (Read-Only, Zero Keys)
+                </span>
+                {netDiagResult && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard
+                        ?.writeText(JSON.stringify(netDiagResult, null, 2))
+                        .then(() => setNetDiagCopied(true));
+                    }}
+                    className="text-[11px] font-semibold text-[#9A3412] underline hover:text-[#291D14]"
+                  >
+                    {netDiagCopied ? 'Copied Output' : 'Copy Output'}
+                  </button>
+                )}
+              </div>
+              {netDiagError && <div className="text-red-700">{netDiagError}</div>}
+              {netDiagResult && (
+                <pre className="p-2.5 bg-amber-50/70 border border-amber-200 rounded-lg overflow-x-auto text-[11px] text-[#291D14] leading-relaxed">
+                  {JSON.stringify(netDiagResult, null, 2)}
+                </pre>
+              )}
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="p-3 bg-[#FFFDF5] border border-amber-200/80 rounded-xl flex items-center justify-between gap-2">
               <span>Supabase Auth</span>

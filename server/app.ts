@@ -1,6 +1,8 @@
 import express, { type Request, type Response } from 'express';
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -250,6 +252,41 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
   dbListProductsForBusiness: (...args) => dbListProductsForBusiness(...args),
 };
 
+export interface NetworkEgressProbePayload {
+  temporaryDiagnostic: true;
+  checkedAt: string;
+  authorizedAs: 'admin' | 'owner';
+  nodeVersion: string;
+  dnsDefaultResultOrder: string;
+  geminiHostDns:
+    | Array<{ address: string; family: number }>
+    | { errorCode?: string; error: string };
+  outboundIpv4: {
+    reachable: boolean;
+    ip?: string;
+    city?: string;
+    region?: string;
+    country?: string;
+    loc?: string;
+    org?: string;
+    timezone?: string;
+    errorCode?: string;
+    error?: string;
+  };
+  outboundIpv6: {
+    reachable: boolean;
+    ip?: string;
+    city?: string;
+    region?: string;
+    country?: string;
+    loc?: string;
+    org?: string;
+    timezone?: string;
+    errorCode?: string;
+    error?: string;
+  };
+}
+
 export interface CreateAppOptions {
   db?: Partial<DbRepository>;
   resolveAuth?: typeof resolveAuthenticatedUser;
@@ -258,6 +295,7 @@ export interface CreateAppOptions {
   isDbConfigured?: () => boolean;
   probePublicUrl?: typeof verifyPublicStorefrontReachability;
   parseVoiceCommand?: typeof parseVoiceCommandWithGemini;
+  probeNetworkEgress?: () => Promise<Omit<NetworkEgressProbePayload, 'temporaryDiagnostic' | 'checkedAt' | 'authorizedAs'>>;
   mountApi404?: boolean;
   rootDir?: string;
 }
@@ -668,6 +706,187 @@ export function createApp(options: CreateAppOptions = {}) {
     const ensured = await db.ensureUserBusiness(ctx.user, ctx.businessId);
     return db.dbListProductsForBusiness(ensured.business.id);
   }
+
+  // TEMPORARY NETWORK DIAGNOSTIC — REMOVE AFTER VERIFICATION
+  function probeIpInfo(url: string, family: 4 | 6): Promise<NetworkEgressProbePayload['outboundIpv4']> {
+    return new Promise((resolve) => {
+      const req = https.request(
+        url,
+        {
+          method: 'GET',
+          family,
+          timeout: 4500,
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'vyapaarvoice-network-check/1.0',
+          },
+        },
+        (resp) => {
+          let raw = '';
+          resp.setEncoding('utf8');
+          resp.on('data', (chunk) => {
+            if (raw.length < 8192) raw += chunk;
+          });
+          resp.on('end', () => {
+            if (!resp.statusCode || resp.statusCode < 200 || resp.statusCode >= 300) {
+              resolve({ reachable: false, error: `HTTP ${resp.statusCode || 'unknown'}` });
+              return;
+            }
+            try {
+              const p = JSON.parse(raw) as Record<string, unknown>;
+              resolve({
+                reachable: true,
+                ip: typeof p.ip === 'string' ? p.ip : undefined,
+                city: typeof p.city === 'string' ? p.city : undefined,
+                region: typeof p.region === 'string' ? p.region : undefined,
+                country: typeof p.country === 'string' ? p.country : undefined,
+                loc: typeof p.loc === 'string' ? p.loc : undefined,
+                org: typeof p.org === 'string' ? p.org : undefined,
+                timezone: typeof p.timezone === 'string' ? p.timezone : undefined,
+              });
+            } catch {
+              resolve({ reachable: false, error: 'Invalid GeoIP JSON response' });
+            }
+          });
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error(`IPv${family} probe timed out`));
+      });
+      req.on('error', (err: NodeJS.ErrnoException) => {
+        resolve({
+          reachable: false,
+          errorCode: err.code || undefined,
+          error: err.message || `IPv${family} probe failed`,
+        });
+      });
+      req.end();
+    });
+  }
+
+  async function runDefaultNetworkEgressProbe(): Promise<
+    Omit<NetworkEgressProbePayload, 'temporaryDiagnostic' | 'checkedAt' | 'authorizedAs'>
+  > {
+    const [dnsAll, ipv4, ipv6] = await Promise.all([
+      dns.promises
+        .lookup('generativelanguage.googleapis.com', { all: true })
+        .catch((err: NodeJS.ErrnoException) => ({
+          errorCode: err.code || undefined,
+          error: err.message || 'DNS lookup failed',
+        })),
+      probeIpInfo('https://ipinfo.io/json', 4),
+      probeIpInfo('https://v6.ipinfo.io/json', 6),
+    ]);
+
+    return {
+      nodeVersion: process.version,
+      dnsDefaultResultOrder: dns.getDefaultResultOrder(),
+      geminiHostDns: Array.isArray(dnsAll)
+        ? dnsAll.map((entry) => ({ address: entry.address, family: entry.family }))
+        : dnsAll,
+      outboundIpv4: ipv4,
+      outboundIpv6: ipv6,
+    };
+  }
+
+  app.get('/api/debug/network-egress', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const tokenHeader = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'].trim() : '';
+    const authHeader = req.headers.authorization || '';
+    const isDemoHeader = req.headers['x-demo-mode'] === 'true';
+
+    let authorizedAs: 'admin' | 'owner' | null = null;
+
+    if (tokenHeader) {
+      const verifiedAdmin = verifySignedAdminToken(tokenHeader);
+      if (verifiedAdmin) {
+        authorizedAs = 'admin';
+      } else if (!authHeader.startsWith('Bearer ')) {
+        res.status(401).json({
+          code: 'ADMIN_AUTH_REQUIRED',
+          error: 'Invalid or expired admin token.',
+        });
+        return;
+      }
+    }
+
+    if (!authorizedAs && !authHeader.startsWith('Bearer ')) {
+      if (isDemoHeader) {
+        res.status(401).json({
+          code: 'DEMO_MODE_REJECTED',
+          error: 'Demo Mode cannot access server network diagnostics. Sign in as the business owner or administrator.',
+        });
+        return;
+      }
+      res.status(401).json({
+        code: 'AUTH_REQUIRED',
+        error: 'Authentication required. Sign in as the business owner or administrator.',
+      });
+      return;
+    }
+
+    if (!authorizedAs) {
+      try {
+        const authRes = await resolveAuthFn(req);
+        if (!authRes.user) {
+          res.status(401).json({
+            code: authRes.errorCode || 'INVALID_SESSION',
+            error: authRes.errorMessage || 'Invalid or expired authentication session. Please sign in again.',
+          });
+          return;
+        }
+
+        const adminEmails = getConfiguredAdminEmails();
+        if (authRes.user.email && adminEmails.has(authRes.user.email.toLowerCase())) {
+          authorizedAs = 'admin';
+        } else {
+          const requestedBizHeader =
+            typeof req.headers['x-business-id'] === 'string'
+              ? req.headers['x-business-id'].trim() || undefined
+              : undefined;
+          const ensured = await db.ensureUserBusiness(authRes.user, requestedBizHeader);
+          const activeRole = ensured.authorizedBusinesses
+            ?.find((b) => b.id === ensured.business.id)
+            ?.role?.toLowerCase();
+          const isOwner =
+            ensured.business.ownerId === authRes.user.id ||
+            activeRole === 'owner' ||
+            activeRole === 'admin';
+          if (!isOwner) {
+            res.status(403).json({
+              code: 'OWNER_OR_ADMIN_REQUIRED',
+              error: 'Only the authenticated business owner or administrator can run network diagnostics.',
+            });
+            return;
+          }
+          authorizedAs = activeRole === 'admin' ? 'admin' : 'owner';
+        }
+      } catch (err) {
+        if (isBusinessOnboardingRequiredError(err)) {
+          res.status(403).json({
+            code: 'OWNER_OR_ADMIN_REQUIRED',
+            error: 'Complete business owner setup or sign in as administrator before running network diagnostics.',
+          });
+          return;
+        }
+        sendRouteError(res, err, 500, 'Network egress authorization failed.');
+        return;
+      }
+    }
+
+    try {
+      const probeResult = await (options.probeNetworkEgress ?? runDefaultNetworkEgressProbe)();
+      const payload: NetworkEgressProbePayload = {
+        temporaryDiagnostic: true,
+        checkedAt: new Date().toISOString(),
+        authorizedAs,
+        ...probeResult,
+      };
+      res.status(200).json(payload);
+    } catch (err) {
+      sendRouteError(res, err, 500, 'Network egress diagnostic failed.');
+    }
+  });
 
   // Health, readiness & system diagnostics (exposes booleans only, never secrets)
   app.get('/api/health', async (req, res) => {
