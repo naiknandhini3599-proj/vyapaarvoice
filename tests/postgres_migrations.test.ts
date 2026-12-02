@@ -593,3 +593,81 @@ test('PGlite runtime: invoice allocation, sales creation, idempotency, ₹0 vs p
     await db.close();
   }
 });
+
+test('PGlite runtime: pre-005/006 database allows out_for_delivery, rejects delivered (23514), and 006 fixes Mark as Delivered cleanly', async () => {
+  const db = await createSupabaseHarness();
+  try {
+    // Apply 001..004 only (simulating production DB before 005/006)
+    for (const file of [
+      '001_initial_schema.sql',
+      '002_storefront_orders_storage.sql',
+      '003_card_cover_socials_image_source.sql',
+      '004_smart_notifications_system.sql',
+    ]) {
+      await db.exec(readMigration(file));
+    }
+
+    const { ownerA, bizA } = await seedTwoTenants(db);
+    const ordId = randomUUID();
+
+    // Order placed and marked out_for_delivery works on 002 schema
+    await db.query(
+      `INSERT INTO public.storefront_orders (
+         id, business_id, order_code, customer_name, customer_phone, customer_address,
+         fulfillment_type, payment_method, status, subtotal_amount, delivery_fee, total_amount
+       ) VALUES ($1, $2, 'ORD-DEL999', 'Sita Devi', '9811100022', 'Pune', 'delivery', 'cash_on_delivery', 'out_for_delivery', 240, 20, 260)`,
+      [ordId, bizA]
+    );
+
+    // Pre-006: direct update to 'delivered' is rejected by 23514 check constraint
+    await assert.rejects(
+      () => db.query(`UPDATE public.storefront_orders SET status = 'delivered' WHERE id = $1`, [ordId]),
+      (err: unknown) => (err as { code?: string }).code === '23514'
+    );
+
+    // Apply migration 006 (idempotently even when 005 was skipped)
+    await db.exec(readMigration('006_fix_order_status_and_invoice_sequence.sql'));
+
+    // Also verify singular storefront_order_status_check is cleaned up if a DB ever had it
+    await db.exec(`
+      ALTER TABLE public.storefront_orders DROP CONSTRAINT IF EXISTS storefront_orders_status_check;
+      ALTER TABLE public.storefront_orders ADD CONSTRAINT storefront_order_status_check
+        CHECK (status IN ('pending', 'accepted', 'preparing', 'ready', 'out_for_delivery', 'completed', 'rejected', 'cancelled'));
+    `);
+    await db.exec(readMigration('006_fix_order_status_and_invoice_sequence.sql'));
+
+    // Now Mark as Delivered succeeds atomically on the existing out_for_delivery order
+    const delRes = await execAsServiceRole(db, (tx) =>
+      tx.query<{ res: { status: string; saleId: string; notFound: boolean } }>(
+        `SELECT public.update_storefront_order_status_atomic($1, $2, 'delivered', $3, 'Owner A', 'Handed over') AS res`,
+        [bizA, ordId, ownerA]
+      )
+    );
+    assert.equal(delRes.rows[0].res.notFound, false);
+    assert.equal(delRes.rows[0].res.status, 'delivered');
+    assert.ok(delRes.rows[0].res.saleId);
+
+    const checkRow = await db.query<{
+      status: string;
+      payment_status: string;
+      delivered_at: string | null;
+      sale_id: string | null;
+    }>(
+      `SELECT status, payment_status, delivered_at, sale_id FROM public.storefront_orders WHERE id = $1`,
+      [ordId]
+    );
+    assert.equal(checkRow.rows[0].status, 'delivered');
+    assert.equal(checkRow.rows[0].payment_status, 'paid');
+    assert.ok(checkRow.rows[0].delivered_at);
+    assert.equal(checkRow.rows[0].sale_id, delRes.rows[0].res.saleId);
+
+    const histRow = await db.query<{ status: string }>(
+      `SELECT status FROM public.order_status_history WHERE order_id = $1`,
+      [ordId]
+    );
+    assert.deepEqual(histRow.rows.map((r) => r.status), ['delivered']);
+  } finally {
+    await db.close();
+  }
+});
+

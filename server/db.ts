@@ -114,11 +114,12 @@ export function isPgStatusCheckViolation(err: PgErrorLike): boolean {
   if (constraintName) {
     return (
       constraintName === 'storefront_orders_status_check' ||
+      constraintName === 'storefront_order_status_check' ||
       constraintName === 'order_status_history_status_check'
     );
   }
   const combined = `${String(err.message || '')} ${String(err.details || '')}`;
-  return /\bstorefront_orders_status_check\b|\border_status_history_status_check\b/i.test(combined);
+  return /\bstorefront_orders?_status_check\b|\border_status_history_status_check\b/i.test(combined);
 }
 
 export function mapPgCheckConstraintError(

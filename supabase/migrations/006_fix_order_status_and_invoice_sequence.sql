@@ -153,7 +153,7 @@ BEGIN
     WHERE conrelid = 'public.storefront_orders'::regclass
       AND contype = 'c'
       AND (
-        conname = 'storefront_orders_status_check'
+        conname IN ('storefront_orders_status_check', 'storefront_order_status_check')
         OR (v_status_attnum IS NOT NULL AND conkey = ARRAY[v_status_attnum])
       )
   LOOP
