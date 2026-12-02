@@ -257,6 +257,7 @@ export interface CreateAppOptions {
   getDiagnostics?: () => Promise<SystemDiagnostics>;
   isDbConfigured?: () => boolean;
   probePublicUrl?: typeof verifyPublicStorefrontReachability;
+  parseVoiceCommand?: typeof parseVoiceCommandWithGemini;
   mountApi404?: boolean;
   rootDir?: string;
 }
@@ -287,6 +288,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const hasCustomFetchSnapshotOnly = Boolean(options.db?.fetchWorkspaceSnapshot && !options.db?.dbListProductsForBusiness);
   const isDbConfiguredFn = options.isDbConfigured ?? (() => isActiveDatabaseConfigured());
   const probePublicUrlFn = options.probePublicUrl ?? verifyPublicStorefrontReachability;
+  const parseVoiceCommandFn = options.parseVoiceCommand ?? parseVoiceCommandWithGemini;
   const rootDir = options.rootDir ?? DEFAULT_ROOT_DIR;
   const notifHub = createNotificationHub(db);
 
@@ -1884,7 +1886,11 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ parsed });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Bill scanning failed.' });
+      const code = err instanceof GeminiApiError ? err.code : undefined;
+      res.status(status).json({
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : 'Bill scanning failed.',
+      });
     }
   });
 
@@ -1902,7 +1908,11 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ items });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Voice inventory parser failed.' });
+      const code = err instanceof GeminiApiError ? err.code : undefined;
+      res.status(status).json({
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : 'Voice inventory parser failed.',
+      });
     }
   });
 
@@ -2749,7 +2759,11 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ draft });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'AI card designer failed.' });
+      const code = err instanceof GeminiApiError ? err.code : undefined;
+      res.status(status).json({
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : 'AI card designer failed.',
+      });
     }
   });
 
@@ -2961,7 +2975,11 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ transcript });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to transcribe audio.' });
+      const code = err instanceof GeminiApiError ? err.code : undefined;
+      res.status(status).json({
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : 'Failed to transcribe audio.',
+      });
     }
   });
 
@@ -2996,7 +3014,7 @@ export function createApp(options: CreateAppOptions = {}) {
                 confirmedCommand.replyText ||
                 `Confirmed ${confirmedCommand.intent} entry.`,
             }
-          : await parseVoiceCommandWithGemini(transcript.trim(), prefLang, currentSnap);
+          : await parseVoiceCommandFn(transcript.trim(), prefLang, currentSnap);
 
       if (parsed.needsClarification || previewOnly) {
         res.json({
@@ -3232,7 +3250,10 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ result, snapshot: updatedSnap });
     } catch (err) {
       if (err instanceof GeminiApiError) {
-        res.status(err.statusCode).json({ error: err.message });
+        res.status(err.statusCode).json({
+          ...(err.code ? { code: err.code } : {}),
+          error: err.message,
+        });
         return;
       }
       sendRouteError(res, err, 500, 'Failed to process voice command.');
@@ -3266,7 +3287,11 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ audioBase64, mimeType });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to synthesize speech.' });
+      const code = err instanceof GeminiApiError ? err.code : undefined;
+      res.status(status).json({
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : 'Failed to synthesize speech.',
+      });
     }
   });
 
@@ -3418,7 +3443,11 @@ export function createApp(options: CreateAppOptions = {}) {
       });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'AI Co-Pilot error.' });
+      const code = err instanceof GeminiApiError ? err.code : undefined;
+      res.status(status).json({
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : 'AI Co-Pilot error.',
+      });
     }
   });
 
@@ -3442,7 +3471,11 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ insights });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to generate AI advice.' });
+      const code = err instanceof GeminiApiError ? err.code : undefined;
+      res.status(status).json({
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : 'Failed to generate AI advice.',
+      });
     }
   });
 
@@ -3466,7 +3499,11 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ briefing });
     } catch (err) {
       const status = err instanceof GeminiApiError ? err.statusCode : 500;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to generate daily briefing.' });
+      const code = err instanceof GeminiApiError ? err.code : undefined;
+      res.status(status).json({
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : 'Failed to generate daily briefing.',
+      });
     }
   });
 

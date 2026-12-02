@@ -23,24 +23,54 @@ const FALLBACK_TEXT_MODEL = 'gemini-3.1-flash-lite';
 
 export class GeminiApiError extends Error {
   statusCode: number;
-  constructor(message: string, statusCode = 500) {
+  code?: string;
+  constructor(message: string, statusCode = 500, code?: string) {
     super(message);
     this.name = 'GeminiApiError';
     this.statusCode = statusCode;
+    if (code) {
+      this.code = code;
+    }
+  }
+}
+
+type AiClientFactory = (apiVersion?: 'v1beta') => GoogleGenAI;
+let testAiClientFactory: AiClientFactory | null = null;
+
+export function setGeminiClientFactoryForTests(factory: AiClientFactory | null) {
+  testAiClientFactory = factory;
+}
+
+function getConfiguredGeminiBaseUrl(): string | undefined {
+  const raw = process.env.GEMINI_API_BASE_URL?.trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return undefined;
+    }
+    return raw.replace(/\/+$/, '');
+  } catch {
+    return undefined;
   }
 }
 
 function getAiClient(apiVersion?: 'v1beta'): GoogleGenAI {
+  if (testAiClientFactory) {
+    return testAiClientFactory(apiVersion);
+  }
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(
       'GEMINI_API_KEY is not configured. Add GEMINI_API_KEY in Settings > Secrets and restart the server. Manual ledger and accounting features remain available.'
     );
   }
+  const baseUrl = getConfiguredGeminiBaseUrl();
   return new GoogleGenAI({
     apiKey,
     ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
+      ...(baseUrl ? { baseUrl } : {}),
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -48,7 +78,13 @@ function getAiClient(apiVersion?: 'v1beta'): GoogleGenAI {
   });
 }
 
-function formatGeminiError(err: unknown): { status: number; message: string; retryable: boolean; modelUnavailable: boolean } {
+export function formatGeminiError(err: unknown): {
+  status: number;
+  code?: string;
+  message: string;
+  retryable: boolean;
+  modelUnavailable: boolean;
+} {
   const raw = err instanceof Error ? err.message : String(err || 'Gemini request failed');
   let parsedCode: number | undefined;
   let parsedStatus: string | undefined;
@@ -76,14 +112,31 @@ function formatGeminiError(err: unknown): { status: number; message: string; ret
   if (parsedCode === 400 && lower.includes('api_key')) {
     return {
       status: 400,
+      code: 'GEMINI_INVALID_API_KEY',
       message: 'Invalid Gemini API key. Check GEMINI_API_KEY in Settings > Secrets.',
       retryable: false,
       modelUnavailable: false,
     };
   }
+  if (
+    (parsedCode === 400 || lower.includes('failed_precondition')) &&
+    (lower.includes('location is not supported') ||
+      lower.includes('unsupported location') ||
+      lower.includes('region is not supported'))
+  ) {
+    return {
+      status: 503,
+      code: 'GEMINI_LOCATION_UNSUPPORTED',
+      message:
+        'AI voice service is unavailable from the backend server hosting region (Gemini API rejected the server location). Move the backend server to a supported region (e.g., US or Singapore), enable Gemini API billing, or configure GEMINI_API_BASE_URL. Manual entry remains available.',
+      retryable: false,
+      modelUnavailable: true,
+    };
+  }
   if (parsedCode === 403 || lower.includes('permission_denied')) {
     return {
       status: 403,
+      code: 'GEMINI_PERMISSION_DENIED',
       message: 'Gemini API permission denied. Verify GEMINI_API_KEY in Settings > Secrets.',
       retryable: false,
       modelUnavailable: false,
@@ -92,6 +145,7 @@ function formatGeminiError(err: unknown): { status: number; message: string; ret
   if (parsedCode === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
     return {
       status: 429,
+      code: 'GEMINI_RATE_LIMITED',
       message: 'Gemini API rate limit reached temporarily. Please wait a moment and try again.',
       retryable: true,
       modelUnavailable: true,
@@ -109,6 +163,7 @@ function formatGeminiError(err: unknown): { status: number; message: string; ret
   ) {
     return {
       status: 503,
+      code: 'GEMINI_UNAVAILABLE',
       message: parsedMessage || 'AI service is temporarily busy due to high demand. Please try again in a few seconds.',
       retryable: true,
       modelUnavailable: true,
@@ -118,6 +173,7 @@ function formatGeminiError(err: unknown): { status: number; message: string; ret
   if (parsedCode === 404 || lower.includes('not_found') || lower.includes('is not found')) {
     return {
       status: 404,
+      code: 'GEMINI_MODEL_NOT_FOUND',
       message: parsedMessage || raw,
       retryable: true,
       modelUnavailable: true,
@@ -147,7 +203,11 @@ async function generateTextWithResilience(
   ];
 
   let lastError: unknown;
+  const skippedModels = new Set<string>();
   for (const attempt of attempts) {
+    if (skippedModels.has(attempt.model)) {
+      continue;
+    }
     if (attempt.delayMs > 0) {
       await sleep(attempt.delayMs);
     }
@@ -164,13 +224,17 @@ async function generateTextWithResilience(
       lastError = err;
       const info = formatGeminiError(err);
       if (!info.retryable) {
-        throw new GeminiApiError(info.message, info.status);
+        if (info.modelUnavailable) {
+          skippedModels.add(attempt.model);
+          continue;
+        }
+        throw new GeminiApiError(info.message, info.status, info.code);
       }
     }
   }
 
   const finalInfo = formatGeminiError(lastError);
-  throw new GeminiApiError(finalInfo.message, finalInfo.status);
+  throw new GeminiApiError(finalInfo.message, finalInfo.status, finalInfo.code);
 }
 
 function summarizeSnapshotForPrompt(snap: BusinessWorkspaceSnapshot): string {
@@ -282,8 +346,8 @@ CRITICAL RULES:
       const isModelNotFound =
         info.status === 404 ||
         /not found|not supported for generatecontent/i.test(info.message);
-      if (!info.retryable && !isModelNotFound) {
-        throw new GeminiApiError(info.message, info.status);
+      if (!info.retryable && !isModelNotFound && !info.modelUnavailable) {
+        throw new GeminiApiError(info.message, info.status, info.code);
       }
     }
   }
@@ -292,7 +356,7 @@ CRITICAL RULES:
     return '';
   }
   const finalInfo = formatGeminiError(lastErr);
-  throw new GeminiApiError(finalInfo.message, finalInfo.status);
+  throw new GeminiApiError(finalInfo.message, finalInfo.status, finalInfo.code);
 }
 
 function parseModelJson<T>(rawText: string, contextLabel: string): T {
@@ -620,12 +684,12 @@ export async function synthesizeSpeechWithGemini(
       lastErr = err;
       const info = formatGeminiError(err);
       if (!info.retryable) {
-        throw new GeminiApiError(info.message, info.status);
+        throw new GeminiApiError(info.message, info.status, info.code);
       }
     }
   }
   const finalInfo = formatGeminiError(lastErr);
-  throw new GeminiApiError(finalInfo.message, finalInfo.status);
+  throw new GeminiApiError(finalInfo.message, finalInfo.status, finalInfo.code);
 }
 
 export async function parsePurchaseBillWithGemini(
@@ -689,11 +753,13 @@ Rules:
     } catch (err) {
       lastErr = err;
       const info = formatGeminiError(err);
-      if (!info.retryable) throw new GeminiApiError(info.message, info.status);
+      if (!info.retryable && !info.modelUnavailable) {
+        throw new GeminiApiError(info.message, info.status, info.code);
+      }
     }
   }
   const finalInfo = formatGeminiError(lastErr);
-  throw new GeminiApiError(finalInfo.message, finalInfo.status);
+  throw new GeminiApiError(finalInfo.message, finalInfo.status, finalInfo.code);
 }
 
 export async function parseBulkInventoryVoiceWithGemini(

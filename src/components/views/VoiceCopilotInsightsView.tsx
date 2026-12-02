@@ -1093,6 +1093,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
                   onClick={() => {
                     setTranscript(ex);
                     setPreviewCmd(null);
+                    setError(null);
                   }}
                   className="text-left px-3 py-1.5 text-xs bg-[#FFFDF5] border border-amber-300/80 hover:bg-amber-100/80 rounded-xl text-[#4A2511]"
                 >
