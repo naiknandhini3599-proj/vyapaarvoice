@@ -9,34 +9,50 @@ Dashboard Preview
 Explore the VyapaarVoice platform through the following dashboard screenshots. These previews highlight its key features, including voice-based interactions, digital business cards, sales, inventory, customer management, storefront orders, and delivery tracking. The platform provides a centralized experience for managing business operations and accessing essential tools.
 
 Main Dashboard
-![Uploading image.png…]()
+
+<img width="1880" height="839" alt="image" src="https://github.com/user-attachments/assets/6a35b47a-2c39-4be4-8c8d-ba8050ee60eb" />
+
 The main dashboard provides a centralized overview of business operations, analytics, and quick access to essential management features.
 
 Voice Features
+
+<img width="1874" height="951" alt="image" src="https://github.com/user-attachments/assets/0e8ed12f-e268-4f80-a9dc-4d777a841f05" />
 
 VyapaarVoice includes voice-based functionality that enables users to interact with the platform through voice, making business operations more accessible and convenient.
 
 Digital Business Card
 
+<img width="1878" height="955" alt="image" src="https://github.com/user-attachments/assets/29fd01ce-dea9-4f67-9117-2d99e23d90f9" />
+
 The Digital Business Card feature allows users to create and share their digital business identity, making it easier to connect with customers and share business information.
 
 Sales Management
+
+<img width="1889" height="948" alt="image" src="https://github.com/user-attachments/assets/90ba9a6b-07aa-41fd-9cbc-74850514c50a" />
 
 The sales management interface helps users monitor business transactions, track sales records, and manage sales activities efficiently.
 
 Inventory Management
 
+<img width="1887" height="951" alt="image" src="https://github.com/user-attachments/assets/023b64c7-ab5c-49ca-8bd7-b5fa2fdc43db" />
+
 The inventory management interface provides an overview of products, stock availability, and inventory-related activities.
 
 Customer Management
+
+<img width="1901" height="890" alt="image" src="https://github.com/user-attachments/assets/bf8856ad-cf05-4f7d-b03f-6035419091de" />
 
 The customer management interface helps organize customer information and access customer records.
 
 Storefront Orders
 
+<img width="1869" height="941" alt="image" src="https://github.com/user-attachments/assets/be19f10a-ea98-4ce8-930a-2f2c64fa9a81" />
+
 The storefront orders interface displays incoming customer orders and provides tools to manage order details and updates.
 
 Order Delivery Tracking
+
+<img width="1869" height="941" alt="image" src="https://github.com/user-attachments/assets/a36bfd35-8b45-4f16-b0c2-77c57c45430d" />
 
 The order delivery tracking interface helps monitor delivery progress, including Out for Delivery and Delivered statuses.
 
