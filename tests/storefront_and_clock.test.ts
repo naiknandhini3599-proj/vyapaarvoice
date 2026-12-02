@@ -411,7 +411,7 @@ test('Vercel + Render dual deployment: API URL resolution, CORS preflight header
     else process.env.PUBLIC_APP_URL = prevPublicUrl;
   }
 
-  // 5. Verify vercel.json exists, outputs dist/, and does not rewrite /api/* to index.html
+  // 5. Verify vercel.json exists, outputs dist/, proxies/excludes /api/* cleanly, and routes SPA pages to /index.html
   const vercelRaw = fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8');
   const vercelCfg = JSON.parse(vercelRaw) as {
     outputDirectory?: string;
@@ -419,7 +419,12 @@ test('Vercel + Render dual deployment: API URL resolution, CORS preflight header
   };
   assert.equal(vercelCfg.outputDirectory, 'dist');
   assert.ok(Array.isArray(vercelCfg.rewrites) && vercelCfg.rewrites.length > 0);
-  const spaRewrite = vercelCfg.rewrites![0];
+  const apiRewrite = vercelCfg.rewrites!.find((r) => r.source.startsWith('/api/'));
+  if (apiRewrite) {
+    assert.ok(apiRewrite.destination.startsWith('https://') && apiRewrite.destination.includes('/api/'));
+  }
+  const spaRewrite = vercelCfg.rewrites!.find((r) => r.destination === '/index.html');
+  assert.ok(spaRewrite, 'Expected SPA rewrite to /index.html in vercel.json');
   assert.equal(spaRewrite.destination, '/index.html');
   assert.ok(spaRewrite.source.includes('(?!api/'));
 });
