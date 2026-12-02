@@ -27,7 +27,11 @@ export function getConfiguredApiBaseUrl(apiBaseOverride?: string): string {
           ? metaEnv.VITE_API_BASE_URL.trim()
           : '';
     if (!raw) return '';
-    const parsed = new URL(raw);
+    const candidate =
+      !/^[a-z][a-z0-9+.-]*:/i.test(raw) && /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(raw)
+        ? `https://${raw}`
+        : raw;
+    const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return '';
     }

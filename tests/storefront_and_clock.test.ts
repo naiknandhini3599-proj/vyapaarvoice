@@ -310,15 +310,19 @@ test('Production CORS, security headers, and health endpoint behave safely behin
 test('Vercel + Render dual deployment: API URL resolution, CORS preflight headers, scoped origin patterns, split storefront reachability, PKCE redirects & vercel.json', async () => {
   // 1. Frontend API & uploaded asset URL resolution
   assert.equal(
-    resolveApiRequestUrl('/api/public-config', 'https://vyapaarvoice-api.onrender.com/'),
-    'https://vyapaarvoice-api.onrender.com/api/public-config'
+    resolveApiRequestUrl('/api/public-config', 'https://vyapaarvoice.onrender.com/'),
+    'https://vyapaarvoice.onrender.com/api/public-config'
   );
   assert.equal(
-    resolveApiAssetUrl('/api/storage/file/biz1/logo.png', 'https://vyapaarvoice-api.onrender.com'),
-    'https://vyapaarvoice-api.onrender.com/api/storage/file/biz1/logo.png'
+    resolveApiRequestUrl('/api/diagnostics', 'vyapaarvoice.onrender.com'),
+    'https://vyapaarvoice.onrender.com/api/diagnostics'
   );
   assert.equal(
-    resolveApiAssetUrl('/product-library/rice.svg', 'https://vyapaarvoice-api.onrender.com'),
+    resolveApiAssetUrl('/api/storage/file/biz1/logo.png', 'https://vyapaarvoice.onrender.com'),
+    'https://vyapaarvoice.onrender.com/api/storage/file/biz1/logo.png'
+  );
+  assert.equal(
+    resolveApiAssetUrl('/product-library/rice.svg', 'https://vyapaarvoice.onrender.com'),
     '/product-library/rice.svg'
   );
   assert.equal(
@@ -327,7 +331,7 @@ test('Vercel + Render dual deployment: API URL resolution, CORS preflight header
   );
 
   // 2. PKCE redirects stay on the active Vercel HTTPS origin even when Render runtimeAppUrl differs
-  setRuntimeAppUrl('https://vyapaarvoice-api.onrender.com');
+  setRuntimeAppUrl('https://vyapaarvoice.onrender.com');
   assert.equal(
     getPasswordResetRedirectUrl('https://vyapaarvoice.vercel.app'),
     'https://vyapaarvoice.vercel.app/reset-password'
@@ -342,7 +346,7 @@ test('Vercel + Render dual deployment: API URL resolution, CORS preflight header
   const prevPatterns = process.env.ALLOWED_ORIGIN_PATTERNS;
   const prevPublicUrl = process.env.PUBLIC_APP_URL;
   process.env.PUBLIC_APP_URL = 'https://vyapaarvoice.vercel.app';
-  process.env.ALLOWED_ORIGINS = 'https://vyapaarvoice.vercel.app';
+  process.env.ALLOWED_ORIGINS = 'vyapaarvoice.vercel.app';
   process.env.ALLOWED_ORIGIN_PATTERNS = 'https://vyapaarvoice-*.vercel.app,https://*.vercel.app,*';
 
   const app = createApp({ isDbConfigured: () => false });

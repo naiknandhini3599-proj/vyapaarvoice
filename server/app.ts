@@ -364,10 +364,19 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   }
 
+  function normalizeAllowedOriginEntry(raw: string): string {
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (!trimmed || trimmed === '*') return trimmed;
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && /^[a-z0-9*.-]+\.[a-z]{2,}(?::\d+)?$/i.test(trimmed)) {
+      return `https://${trimmed}`;
+    }
+    return trimmed;
+  }
+
   function getAllowedOrigins(): { exact: string[]; patterns: RegExp[] } {
     const exact = (process.env.ALLOWED_ORIGINS || '')
       .split(',')
-      .map((o) => o.trim().replace(/\/+$/, ''))
+      .map((o) => normalizeAllowedOriginEntry(o))
       .filter((o) => Boolean(o) && !o.includes('*'));
     const configuredUrls = [
       process.env.PUBLIC_APP_URL,
@@ -384,7 +393,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const patternSources = [
       ...(process.env.ALLOWED_ORIGIN_PATTERNS || '').split(','),
       ...(process.env.ALLOWED_ORIGINS || '').split(',').filter((o) => o.includes('*')),
-    ];
+    ].map((o) => normalizeAllowedOriginEntry(o));
     const patterns = patternSources
       .map((p) => compileAllowedOriginPattern(p))
       .filter((re): re is RegExp => Boolean(re));
