@@ -4,6 +4,42 @@ VyapaarVoice empowers Indian small businesses (Kirana stores, pharmacies, retail
 
 ---
 
+Dashboard Preview
+
+Explore the VyapaarVoice platform through the following dashboard screenshots. These previews highlight its key features, including voice-based interactions, digital business cards, sales, inventory, customer management, storefront orders, and delivery tracking. The platform provides a centralized experience for managing business operations and accessing essential tools.
+
+Main Dashboard
+![Uploading image.png…]()
+The main dashboard provides a centralized overview of business operations, analytics, and quick access to essential management features.
+
+Voice Features
+
+VyapaarVoice includes voice-based functionality that enables users to interact with the platform through voice, making business operations more accessible and convenient.
+
+Digital Business Card
+
+The Digital Business Card feature allows users to create and share their digital business identity, making it easier to connect with customers and share business information.
+
+Sales Management
+
+The sales management interface helps users monitor business transactions, track sales records, and manage sales activities efficiently.
+
+Inventory Management
+
+The inventory management interface provides an overview of products, stock availability, and inventory-related activities.
+
+Customer Management
+
+The customer management interface helps organize customer information and access customer records.
+
+Storefront Orders
+
+The storefront orders interface displays incoming customer orders and provides tools to manage order details and updates.
+
+Order Delivery Tracking
+
+The order delivery tracking interface helps monitor delivery progress, including Out for Delivery and Delivered statuses.
+
 ## Quick Start with Docker (`docker compose up`)
 
 No local Node.js installation, manual database commands, or mandatory `.env` secrets are required to evaluate VyapaarVoice locally:
