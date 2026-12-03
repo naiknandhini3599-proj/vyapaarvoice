@@ -678,3 +678,86 @@ test('parseVoiceCommandWithGemini skips 429 rate-limited primary model immediate
     setGeminiClientFactoryForTests(null);
   }
 });
+
+test('parseVoiceCommandWithGemini handles 503 UNAVAILABLE without duplicate primary retry, recovers via fallback, and returns clear user-friendly message when both fail', async () => {
+  const snap = getDemoWorkspaceSnapshot();
+  const seenModels: string[] = [];
+
+  const unavailableErr = Object.assign(
+    new Error(
+      JSON.stringify({
+        error: {
+          code: 503,
+          message: 'This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.',
+          status: 'UNAVAILABLE',
+        },
+      })
+    ),
+    { status: 503 }
+  );
+
+  const mapped503 = formatGeminiError(unavailableErr);
+  assert.equal(mapped503.status, 503);
+  assert.equal(mapped503.code, 'GEMINI_UNAVAILABLE');
+  assert.equal(mapped503.modelUnavailable, true);
+  assert.ok(mapped503.message.includes('high demand'));
+  assert.ok(mapped503.message.includes('Manual entry remains available'));
+  assert.equal(mapped503.message.includes('This model is currently'), false);
+
+  try {
+    // 1. Primary returns 503 -> skips duplicate primary retry and recovers immediately via fallback
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContent: async (params: { model: string }) => {
+          seenModels.push(params.model);
+          if (params.model === 'gemini-4-hydrogen') {
+            throw unavailableErr;
+          }
+          return {
+            text: JSON.stringify({
+              intent: 'RECORD_SALE',
+              itemName: 'Toor Dal',
+              quantity: 1,
+              unit: 'kg',
+              amount: 145,
+              paymentMode: 'UPI',
+              detectedLanguage: 'en',
+              replyText: 'Preview ready: 1 kg Toor Dal sale of ₹145 via UPI.',
+            }),
+          };
+        },
+      },
+    } as unknown as GoogleGenAI));
+
+    const recovered = await parseVoiceCommandWithGemini('Sold 1 kg Toor Dal for 145 UPI', 'en', snap);
+    assert.deepEqual(seenModels, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    assert.equal(recovered.intent, 'RECORD_SALE');
+    assert.equal(recovered.amount, 145);
+
+    // 2. Both primary and fallback return 503 -> tries each model once (no repeated loop) and surfaces friendly 503 message
+    seenModels.length = 0;
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContent: async (params: { model: string }) => {
+          seenModels.push(params.model);
+          throw unavailableErr;
+        },
+      },
+    } as unknown as GoogleGenAI));
+
+    await assert.rejects(
+      () => parseVoiceCommandWithGemini('Sold 1 kg Toor Dal for 145 UPI', 'en', snap),
+      (err: unknown) => {
+        assert.ok(err instanceof GeminiApiError);
+        assert.equal(err.statusCode, 503);
+        assert.equal(err.code, 'GEMINI_UNAVAILABLE');
+        assert.ok(err.message.includes('temporarily unavailable due to high demand'));
+        assert.ok(err.message.includes('Manual entry remains available'));
+        return true;
+      }
+    );
+    assert.deepEqual(seenModels, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+  } finally {
+    setGeminiClientFactoryForTests(null);
+  }
+});

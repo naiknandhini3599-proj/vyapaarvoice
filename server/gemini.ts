@@ -268,7 +268,8 @@ export function formatGeminiError(err: unknown): {
     return {
       status: 503,
       code: 'GEMINI_UNAVAILABLE',
-      message: parsedMessage || 'AI service is temporarily busy due to high demand. Please try again in a few seconds.',
+      message:
+        'AI service is temporarily unavailable due to high demand. Please wait a moment and try again. Manual entry remains available.',
       retryable: true,
       modelUnavailable: true,
     };
@@ -334,6 +335,10 @@ async function generateTextWithResilience(
         if (attempt.model === PRIMARY_TEXT_MODEL && !primaryRateLimitInfo) {
           primaryRateLimitInfo = info;
         }
+        skippedModels.add(attempt.model);
+        continue;
+      }
+      if (info.code === 'GEMINI_UNAVAILABLE') {
         skippedModels.add(attempt.model);
         continue;
       }
