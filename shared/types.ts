@@ -521,6 +521,8 @@ export interface ParsedVoiceCommand {
   unitPrice?: number;
   amount?: number;
   discountAmount?: number;
+  paidAmount?: number;
+  creditAmount?: number;
   paymentMode?: PaymentMode;
   customerName?: string;
   title?: string;

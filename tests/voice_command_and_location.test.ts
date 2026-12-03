@@ -235,198 +235,289 @@ test('POST /api/voice/command Analyze & Preview works for sample commands withou
   });
 });
 
-// TEMPORARY NETWORK DIAGNOSTIC TESTS — REMOVE WITH ENDPOINT AFTER VERIFICATION
-test('GET /api/debug/network-egress enforces owner/admin auth, rejects unauthenticated & Demo Mode, and exposes zero secrets', async () => {
-  const prevAdminEmails = process.env.ADMIN_EMAILS;
-  const prevPasscode = process.env.ADMIN_SUPPORT_PASSCODE;
-  process.env.ADMIN_EMAILS = 'admin@vyapaar.test';
-  process.env.ADMIN_SUPPORT_PASSCODE = 'test-passcode-123';
+test('Temporary network egress endpoint and UI trigger are completely removed', async () => {
+  const opsViewSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/views/CardStorefrontOpsView.tsx'),
+    'utf8'
+  );
+  assert.equal(/network-egress|handleRunTemporaryNetworkCheck|Check Server Network Egress/i.test(opsViewSrc), false);
+  assert.ok(opsViewSrc.includes('Recheck Services'));
 
-  try {
-    let probeCalls = 0;
-    const ownerUser = { id: 'owner-user-1', email: 'owner@vyapaar.test' };
-    const staffUser = { id: 'staff-user-2', email: 'staff@vyapaar.test' };
-    const adminUser = { id: 'admin-user-3', email: 'admin@vyapaar.test' };
+  const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  assert.ok(serverSrc.includes("dns.setDefaultResultOrder?.('ipv4first')"));
 
-    const app = createApp({
-      isDbConfigured: () => false,
-      resolveAuth: async (req) => {
-        const auth = req.headers.authorization || '';
-        if (auth === 'Bearer owner-token') return { user: ownerUser as never, provider: 'supabase' };
-        if (auth === 'Bearer staff-token') return { user: staffUser as never, provider: 'supabase' };
-        if (auth === 'Bearer admin-token') return { user: adminUser as never, provider: 'supabase' };
-        return {
-          user: null,
-          provider: 'supabase',
-          errorCode: 'INVALID_SESSION',
-          errorMessage: 'Invalid or expired authentication session.',
-        };
-      },
-      db: {
-        ensureUserBusiness: async (user) => {
-          if (user.id === ownerUser.id) {
-            return {
-              business: {
-                id: 'biz-1',
-                ownerId: ownerUser.id,
-                name: 'Owner Store',
-                ownerName: 'Owner',
-                businessType: 'Kirana',
-                location: 'Mumbai',
-                address: 'Addr',
-                phone: '9999999999',
-                gstRegistered: false,
-                slug: 'owner-store',
-                preferredLanguage: 'en',
-                createdAt: new Date().toISOString(),
-              },
-              authorizedBusinesses: [
-                { id: 'biz-1', name: 'Owner Store', businessType: 'Kirana', role: 'owner' },
-              ],
-            };
-          }
-          return {
-            business: {
-              id: 'biz-1',
-              ownerId: ownerUser.id,
-              name: 'Owner Store',
-              ownerName: 'Owner',
-              businessType: 'Kirana',
-              location: 'Mumbai',
-              address: 'Addr',
-              phone: '9999999999',
-              gstRegistered: false,
-              slug: 'owner-store',
-              preferredLanguage: 'en',
-              createdAt: new Date().toISOString(),
-            },
-            authorizedBusinesses: [
-              { id: 'biz-1', name: 'Owner Store', businessType: 'Kirana', role: 'staff' },
-            ],
-          };
-        },
-      },
-      probeNetworkEgress: async () => {
-        probeCalls += 1;
-        return {
-          nodeVersion: 'v22.23.5',
-          dnsDefaultResultOrder: 'verbatim',
-          geminiHostDns: [
-            { address: '2001:4860:4844:400::', family: 6 },
-            { address: '172.217.119.4', family: 4 },
-          ],
-          outboundIpv4: {
-            reachable: true,
-            ip: '203.0.113.10',
-            city: 'Singapore',
-            region: 'Singapore',
-            country: 'SG',
-            org: 'AS0000 Test',
-          },
-          outboundIpv6: {
-            reachable: false,
-            errorCode: 'ENETUNREACH',
-            error: 'No IPv6 egress',
-          },
-        };
-      },
+  const app = createApp({ isDbConfigured: () => false, mountApi404: true });
+  await withServer(app, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/debug/network-egress`);
+    assert.equal(res.status, 404);
+    const body = (await res.json()) as { code?: string };
+    assert.equal(body.code, 'API_NOT_FOUND');
+  });
+});
+
+test('formatGeminiError handles timeout (504) and 404 model fallback cleanly alongside validation', async () => {
+  const { validateAndNormalizeParsedVoiceCommand } = await import('../server/gemini.ts');
+
+  const timeoutErr = Object.assign(new Error('Request timed out after 25000ms'), {
+    name: 'APIConnectionTimeoutError',
+  });
+  const mappedTimeout = formatGeminiError(timeoutErr);
+  assert.equal(mappedTimeout.status, 504);
+  assert.equal(mappedTimeout.code, 'GEMINI_TIMEOUT');
+  assert.equal(mappedTimeout.retryable, true);
+  assert.equal(mappedTimeout.modelUnavailable, true);
+
+  const notFoundErr = new Error(
+    JSON.stringify({ error: { code: 404, message: 'models/old-model is not found', status: 'NOT_FOUND' } })
+  );
+  const mapped404 = formatGeminiError(notFoundErr);
+  assert.equal(mapped404.status, 404);
+  assert.equal(mapped404.code, 'GEMINI_MODEL_NOT_FOUND');
+  assert.equal(mapped404.retryable, true);
+
+  // Mixed split normalization: ₹2,500 groceries with ₹500 Ramesh udhaar => ₹2,000 paidNow
+  const normalized = validateAndNormalizeParsedVoiceCommand(
+    {
+      intent: 'RECORD_SALE',
+      itemName: 'Groceries',
+      amount: 2500,
+      creditAmount: 500,
+      paymentMode: 'Mixed',
+      customerName: 'Ramesh',
+      detectedLanguage: 'en',
+      replyText: 'Sold groceries for ₹2,500 (₹2,000 paid, ₹500 Udhaar for Ramesh).',
+    },
+    'en'
+  );
+  assert.equal(normalized.intent, 'RECORD_SALE');
+  assert.equal(normalized.amount, 2500);
+  assert.equal(normalized.creditAmount, 500);
+  assert.equal(normalized.paidAmount, 2000);
+  assert.equal(normalized.paymentMode, 'Mixed');
+
+  // Invalid intent / negative amount rejected cleanly
+  assert.throws(
+    () =>
+      validateAndNormalizeParsedVoiceCommand(
+        { intent: 'DELETE_DATABASE', detectedLanguage: 'en', replyText: 'bad' },
+        'en'
+      ),
+    (err: unknown) => err instanceof GeminiApiError && err.code === 'GEMINI_INVALID_RESPONSE'
+  );
+  assert.throws(
+    () =>
+      validateAndNormalizeParsedVoiceCommand(
+        { intent: 'RECORD_SALE', amount: -100, detectedLanguage: 'en', replyText: 'bad' },
+        'en'
+      ),
+    (err: unknown) => err instanceof GeminiApiError && err.code === 'GEMINI_INVALID_RESPONSE'
+  );
+});
+
+test('POST /api/voice/command handles Mixed split sale preview -> confirm without double-save and surfaces timeout/DB errors', async () => {
+  const sampleMixedCommand = 'Today I sold groceries worth ₹2,500, and Ramesh owes me ₹500.';
+
+  // 1. Real preview -> confirm flow in Demo Mode with undo cleanup
+  const appDemo = createApp({
+    isDbConfigured: () => false,
+    parseVoiceCommand: async (transcript, prefLang) => ({
+      intent: 'RECORD_SALE',
+      itemName: 'Groceries',
+      amount: 2500,
+      paidAmount: 2000,
+      creditAmount: 500,
+      paymentMode: 'Mixed',
+      customerName: 'Ramesh Patil',
+      detectedLanguage: prefLang,
+      replyText: `Preview: ${transcript}`,
+    }),
+  });
+
+  await withServer(appDemo, async (baseUrl) => {
+    const beforeSnap = getDemoWorkspaceSnapshot();
+    const initialSalesCount = beforeSnap.sales.length;
+    const rameshBefore = beforeSnap.customers.find((c) => c.name === 'Ramesh Patil')?.outstandingBalance ?? 0;
+
+    // Preview must NOT save any transaction
+    const previewRes = await fetch(`${baseUrl}/api/voice/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Demo-Mode': 'true' },
+      body: JSON.stringify({ transcript: sampleMixedCommand, language: 'en', previewOnly: true }),
     });
-
-    await withServer(app, async (baseUrl) => {
-      // 1. Unauthenticated request rejected (401)
-      const unauth = await fetch(`${baseUrl}/api/debug/network-egress`);
-      assert.equal(unauth.status, 401);
-      assert.equal(((await unauth.json()) as { code?: string }).code, 'AUTH_REQUIRED');
-
-      // 2. Demo Mode request rejected (401)
-      const demoRes = await fetch(`${baseUrl}/api/debug/network-egress`, {
-        headers: { 'X-Demo-Mode': 'true' },
-      });
-      assert.equal(demoRes.status, 401);
-      assert.equal(((await demoRes.json()) as { code?: string }).code, 'DEMO_MODE_REJECTED');
-
-      // 2b. Demo Mode combined with forged/invalid admin or Bearer headers still rejected (401)
-      const demoForged = await fetch(`${baseUrl}/api/debug/network-egress`, {
-        headers: { 'X-Demo-Mode': 'true', Authorization: 'Bearer bad-token' },
-      });
-      assert.equal(demoForged.status, 401);
-      const demoBadAdmin = await fetch(`${baseUrl}/api/debug/network-egress`, {
-        headers: { 'X-Demo-Mode': 'true', 'x-admin-token': 'forged.token' },
-      });
-      assert.equal(demoBadAdmin.status, 401);
-
-      // UI trigger strictly requires owner/admin role (hidden in Demo Mode & non-owner staff)
-      const opsViewSrc = fs.readFileSync(
-        path.resolve(process.cwd(), 'src/components/views/CardStorefrontOpsView.tsx'),
-        'utf8'
-      );
-      assert.ok(opsViewSrc.includes('isOwnerOrAdminAuthorized'));
-      assert.ok(opsViewSrc.includes("activeBusinessRole === 'owner' || activeBusinessRole === 'admin'"));
-
-      // 3. Invalid Bearer token rejected (401)
-      const badToken = await fetch(`${baseUrl}/api/debug/network-egress`, {
-        headers: { Authorization: 'Bearer bad-token' },
-      });
-      assert.equal(badToken.status, 401);
-      assert.equal(((await badToken.json()) as { code?: string }).code, 'INVALID_SESSION');
-
-      // 4. Non-owner / non-admin authenticated user rejected (403)
-      const staffRes = await fetch(`${baseUrl}/api/debug/network-egress`, {
-        headers: { Authorization: 'Bearer staff-token' },
-      });
-      assert.equal(staffRes.status, 403);
-      assert.equal(((await staffRes.json()) as { code?: string }).code, 'OWNER_OR_ADMIN_REQUIRED');
-      assert.equal(probeCalls, 0);
-
-      // 5. Authenticated business owner succeeds (200)
-      const ownerRes = await fetch(`${baseUrl}/api/debug/network-egress`, {
-        headers: { Authorization: 'Bearer owner-token' },
-      });
-      assert.equal(ownerRes.status, 200);
-      assert.equal(ownerRes.headers.get('cache-control'), 'no-store');
-      const ownerBodyText = await ownerRes.text();
-      const ownerBody = JSON.parse(ownerBodyText) as {
-        temporaryDiagnostic?: boolean;
-        authorizedAs?: string;
-        dnsDefaultResultOrder?: string;
-        geminiHostDns?: Array<{ address: string; family: number }>;
-        outboundIpv4?: { reachable: boolean; country?: string };
-        outboundIpv6?: { reachable: boolean; errorCode?: string };
+    assert.equal(previewRes.status, 200);
+    const previewJson = (await previewRes.json()) as {
+      requiresConfirmation?: boolean;
+      preview?: {
+        intent?: string;
+        amount?: number;
+        paidAmount?: number;
+        creditAmount?: number;
+        paymentMode?: string;
+        customerName?: string;
       };
-      assert.equal(ownerBody.temporaryDiagnostic, true);
-      assert.equal(ownerBody.authorizedAs, 'owner');
-      assert.equal(ownerBody.dnsDefaultResultOrder, 'verbatim');
-      assert.equal(ownerBody.geminiHostDns?.length, 2);
-      assert.equal(ownerBody.outboundIpv4?.country, 'SG');
-      assert.equal(ownerBody.outboundIpv6?.reachable, false);
-      assert.equal(/GEMINI_API_KEY|SUPABASE_|SERVICE_ROLE|PASSCODE/i.test(ownerBodyText), false);
+    };
+    assert.equal(previewJson.requiresConfirmation, true);
+    assert.equal(previewJson.preview?.amount, 2500);
+    assert.equal(previewJson.preview?.paidAmount, 2000);
+    assert.equal(previewJson.preview?.creditAmount, 500);
+    assert.equal(previewJson.preview?.paymentMode, 'Mixed');
+    assert.equal(getDemoWorkspaceSnapshot().sales.length, initialSalesCount);
 
-      // 6a. Authenticated administrator via ADMIN_EMAILS Bearer succeeds (200)
-      const adminEmailRes = await fetch(`${baseUrl}/api/debug/network-egress`, {
-        headers: { Authorization: 'Bearer admin-token' },
-      });
-      assert.equal(adminEmailRes.status, 200);
-      assert.equal(((await adminEmailRes.json()) as { authorizedAs?: string }).authorizedAs, 'admin');
-
-      // 6b. Authenticated administrator via /api/admin/login x-admin-token succeeds (200)
-      const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: 'test-passcode-123' }),
-      });
-      assert.equal(loginRes.status, 200);
-      const { adminToken } = (await loginRes.json()) as { adminToken: string };
-      const adminTokenRes = await fetch(`${baseUrl}/api/debug/network-egress`, {
-        headers: { 'x-admin-token': adminToken },
-      });
-      assert.equal(adminTokenRes.status, 200);
-      assert.equal(((await adminTokenRes.json()) as { authorizedAs?: string }).authorizedAs, 'admin');
-      assert.equal(probeCalls, 3);
+    // Confirm with idempotencyKey saves ONCE with paidAmount=2000 & +500 Ramesh balance
+    const idemKey = `voice-mixed-test-${Date.now()}`;
+    const confirmRes1 = await fetch(`${baseUrl}/api/voice/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Demo-Mode': 'true' },
+      body: JSON.stringify({
+        transcript: sampleMixedCommand,
+        language: 'en',
+        previewOnly: false,
+        idempotencyKey: idemKey,
+        confirmedCommand: previewJson.preview,
+      }),
     });
+    assert.equal(confirmRes1.status, 200);
+    const confirmJson1 = (await confirmRes1.json()) as {
+      result?: { actionSummary?: string; undoToken?: string };
+      snapshot?: { sales: Array<{ netAmount: number; paidAmount: number; paymentMode: string }>; customers: Array<{ name: string; outstandingBalance: number }> };
+    };
+    assert.ok(confirmJson1.result?.actionSummary?.includes('Paid ₹2,000'));
+    assert.ok(confirmJson1.result?.actionSummary?.includes('Udhaar ₹500'));
+    assert.equal(confirmJson1.snapshot?.sales.length, initialSalesCount + 1);
+    assert.equal(confirmJson1.snapshot?.sales[0]?.netAmount, 2500);
+    assert.equal(confirmJson1.snapshot?.sales[0]?.paidAmount, 2000);
+    assert.equal(confirmJson1.snapshot?.sales[0]?.paymentMode, 'Mixed');
+    const rameshAfter = confirmJson1.snapshot?.customers.find((c) => c.name === 'Ramesh Patil')?.outstandingBalance ?? 0;
+    assert.equal(rameshAfter, rameshBefore + 500);
+
+    // Retry with SAME idempotencyKey must NOT create a duplicate sale or credit entry
+    const confirmRes2 = await fetch(`${baseUrl}/api/voice/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Demo-Mode': 'true' },
+      body: JSON.stringify({
+        transcript: sampleMixedCommand,
+        language: 'en',
+        previewOnly: false,
+        idempotencyKey: idemKey,
+        confirmedCommand: previewJson.preview,
+      }),
+    });
+    assert.equal(confirmRes2.status, 200);
+    assert.equal(getDemoWorkspaceSnapshot().sales.length, initialSalesCount + 1);
+    const rameshAfterRetry =
+      getDemoWorkspaceSnapshot().customers.find((c) => c.name === 'Ramesh Patil')?.outstandingBalance ?? 0;
+    assert.equal(rameshAfterRetry, rameshBefore + 500);
+
+    // Restore demo store cleanly via undo endpoint
+    if (confirmJson1.result?.undoToken) {
+      const undoRes = await fetch(`${baseUrl}/api/voice/undo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Demo-Mode': 'true' },
+        body: JSON.stringify({ undoToken: confirmJson1.result.undoToken }),
+      });
+      assert.equal(undoRes.status, 200);
+    }
+  });
+
+  // 2. Timeout, DB failure, and invalid session errors surface cleanly
+  const appFailure = createApp({
+    isDbConfigured: () => true,
+    resolveAuth: async (req) => {
+      if (req.headers.authorization === 'Bearer valid-owner') {
+        return { user: { id: 'owner-1', email: 'owner@test.local' } as never, provider: 'supabase' };
+      }
+      return { user: null, provider: 'supabase', errorCode: 'INVALID_SESSION', errorMessage: 'Session expired.' };
+    },
+    db: {
+      fetchWorkspaceSnapshot: async () => getDemoWorkspaceSnapshot(),
+      dbCreateSale: async () => {
+        throw new Error('Database insert failed: connection reset');
+      },
+    },
+    parseVoiceCommand: async () => {
+      throw new GeminiApiError(
+        'AI service timed out while processing your request. Please try again.',
+        504,
+        'GEMINI_TIMEOUT'
+      );
+    },
+  });
+
+  await withServer(appFailure, async (baseUrl) => {
+    const badAuthRes = await fetch(`${baseUrl}/api/voice/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer expired' },
+      body: JSON.stringify({ transcript: sampleMixedCommand, previewOnly: true }),
+    });
+    assert.equal(badAuthRes.status, 401);
+
+    const timeoutRes = await fetch(`${baseUrl}/api/voice/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid-owner' },
+      body: JSON.stringify({ transcript: sampleMixedCommand, previewOnly: true }),
+    });
+    assert.equal(timeoutRes.status, 504);
+    assert.equal(((await timeoutRes.json()) as { code?: string }).code, 'GEMINI_TIMEOUT');
+
+    const dbErrRes = await fetch(`${baseUrl}/api/voice/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer valid-owner' },
+      body: JSON.stringify({
+        transcript: sampleMixedCommand,
+        previewOnly: false,
+        confirmedCommand: {
+          intent: 'RECORD_SALE',
+          itemName: 'Groceries',
+          amount: 2500,
+          paidAmount: 2000,
+          creditAmount: 500,
+          paymentMode: 'Mixed',
+          customerName: 'Ramesh',
+          detectedLanguage: 'en',
+          replyText: 'Confirmed',
+        },
+      }),
+    });
+    assert.equal(dbErrRes.status, 500);
+    const dbErrJson = (await dbErrRes.json()) as { error?: string };
+    assert.ok(dbErrJson.error?.includes('Database insert failed'));
+  });
+});
+
+test('apiFetchJson enforces request timeouts cleanly without retrying non-idempotent POST', async () => {
+  const { apiFetchJson, ApiRequestError } = await import('../src/lib/api.ts');
+  let postHits = 0;
+
+  const hangingServer = http.createServer((req, res) => {
+    if (req.method === 'POST') {
+      postHits += 1;
+      // Intentionally delay response past client timeoutMs
+      setTimeout(() => {
+        if (!res.headersSent) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"ok":true}');
+        }
+      }, 400);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+
+  await new Promise<void>((resolve) => hangingServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = hangingServer.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        apiFetchJson(`http://127.0.0.1:${addr.port}/api/voice/command`, {
+          method: 'POST',
+          timeoutMs: 60,
+          body: JSON.stringify({ previewOnly: true }),
+        }),
+      (err: unknown) => err instanceof ApiRequestError && err.status === 504 && err.code === 'REQUEST_TIMEOUT'
+    );
+    assert.equal(postHits, 1);
   } finally {
-    if (prevAdminEmails === undefined) delete process.env.ADMIN_EMAILS;
-    else process.env.ADMIN_EMAILS = prevAdminEmails;
-    if (prevPasscode === undefined) delete process.env.ADMIN_SUPPORT_PASSCODE;
-    else process.env.ADMIN_SUPPORT_PASSCODE = prevPasscode;
+    await new Promise<void>((resolve) => hangingServer.close(() => resolve()));
   }
 });

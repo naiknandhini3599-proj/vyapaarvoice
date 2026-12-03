@@ -1,8 +1,15 @@
+import dns from 'node:dns';
 import express, { type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+
+try {
+  dns.setDefaultResultOrder?.('ipv4first');
+} catch {
+  // Ignore on runtimes where DNS result order cannot be configured
+}
 import { createApp, isViteHmrDisabled } from './server/app.ts';
 import { getDemoWorkspaceSnapshot } from './server/demoStore.ts';
 import { getDatabaseBackendSafe } from './server/db/backend.ts';
@@ -60,7 +67,7 @@ function logStartupDiagnostics(params: { isProd: boolean; port: number; appBase:
   const geminiConfigured = Boolean((process.env.GEMINI_API_KEY || '').trim());
 
   console.log(
-    `[startup] mode=${params.isProd ? 'production' : 'development'} port=${params.port} base=${params.appBase} dbBackend=${backendCheck.backend} dbConfigured=${dbReady} supabaseAuth=${Boolean(supa.url && supa.anonKey)} gemini=${geminiConfigured} push=${pushDiag.status} publicUrl=${publicOrigin.isPublicHost ? publicOrigin.source : 'unset'}`
+    `[startup] mode=${params.isProd ? 'production' : 'development'} port=${params.port} base=${params.appBase} dbBackend=${backendCheck.backend} dbConfigured=${dbReady} supabaseAuth=${Boolean(supa.url && supa.anonKey)} gemini=${geminiConfigured} dnsOrder=${dns.getDefaultResultOrder()} push=${pushDiag.status} publicUrl=${publicOrigin.isPublicHost ? publicOrigin.source : 'unset'}`
   );
 
   if (backendCheck.error) {

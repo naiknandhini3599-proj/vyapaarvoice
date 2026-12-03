@@ -102,6 +102,7 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
   const activeConvIdRef = useRef<string | null>(activeConvId);
   const commandLockRef = useRef(false);
+  const confirmIdempotencyKeyRef = useRef<string | null>(null);
   const undoLockRef = useRef(false);
   const copilotLockRef = useRef(false);
   const convLockRef = useRef(false);
@@ -393,9 +394,17 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     }
   };
 
+  const createVoiceIdempotencyKey = () => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `voice-${crypto.randomUUID()}`;
+    }
+    return `voice-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+  };
+
   const handleClearVoiceDraft = () => {
     setTranscript('');
     setPreviewCmd(null);
+    confirmIdempotencyKeyRef.current = null;
     setError(null);
   };
 
@@ -406,6 +415,46 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     }
   };
 
+  const validateConfirmedCommand = (cmd: ParsedVoiceCommand): string | null => {
+    if (cmd.intent === 'RECORD_SALE') {
+      const amt = Number(cmd.amount ?? 0);
+      if (!Number.isFinite(amt) || amt <= 0) {
+        return 'Enter a positive sale amount before saving.';
+      }
+      if ((cmd.paymentMode === 'Udhaar' || cmd.paymentMode === 'Mixed') && !cmd.customerName?.trim()) {
+        return 'Customer name is required for Udhaar or Mixed credit sales.';
+      }
+      if (cmd.paymentMode === 'Mixed') {
+        const paid = cmd.paidAmount ?? (cmd.creditAmount !== undefined ? amt - cmd.creditAmount : undefined);
+        if (paid === undefined || !Number.isFinite(paid) || paid < 0 || paid > amt) {
+          return 'Enter a valid Paid Now amount between ₹0 and total sale amount.';
+        }
+      }
+    } else if (cmd.intent === 'RECORD_EXPENSE') {
+      const amt = Number(cmd.amount ?? 0);
+      if (!Number.isFinite(amt) || amt <= 0) {
+        return 'Enter a positive expense amount before saving.';
+      }
+    } else if (cmd.intent === 'RECORD_UDHAAR_GIVE' || cmd.intent === 'RECORD_UDHAAR_PAYMENT') {
+      const amt = Number(cmd.amount ?? 0);
+      if (!cmd.customerName?.trim()) {
+        return 'Customer name is required before saving.';
+      }
+      if (!Number.isFinite(amt) || amt <= 0) {
+        return 'Enter a positive Rupee amount before saving.';
+      }
+    } else if (cmd.intent === 'UPDATE_INVENTORY') {
+      const qty = Number(cmd.quantity ?? 0);
+      if (!(cmd.itemName || cmd.title)?.trim()) {
+        return 'Product name is required to update inventory.';
+      }
+      if (!Number.isFinite(qty) || qty <= 0) {
+        return 'Enter a positive stock quantity before saving.';
+      }
+    }
+    return null;
+  };
+
   const handleAnalyzeCommand = async (previewOnly: boolean, confirmedOverride?: ParsedVoiceCommand) => {
     if (commandLockRef.current) return;
     setError(null);
@@ -413,6 +462,19 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
       setError('Speak or type a command first.');
       return;
     }
+
+    const commandToConfirm = !previewOnly ? confirmedOverride || previewCmd || undefined : undefined;
+    if (!previewOnly && commandToConfirm) {
+      const validationErr = validateConfirmedCommand(commandToConfirm);
+      if (validationErr) {
+        setError(validationErr);
+        return;
+      }
+      if (!confirmIdempotencyKeyRef.current) {
+        confirmIdempotencyKeyRef.current = createVoiceIdempotencyKey();
+      }
+    }
+
     commandLockRef.current = true;
     setBusy(true);
     try {
@@ -427,15 +489,20 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
           transcript: transcript.trim(),
           language,
           previewOnly,
-          confirmedCommand: !previewOnly ? confirmedOverride || previewCmd || undefined : undefined,
+          confirmedCommand: commandToConfirm,
+          ...(!previewOnly && confirmIdempotencyKeyRef.current
+            ? { idempotencyKey: confirmIdempotencyKeyRef.current }
+            : {}),
         }),
       });
       if (json.preview) {
         setPreviewCmd(json.preview);
+        confirmIdempotencyKeyRef.current = createVoiceIdempotencyKey();
       }
       if (json.result) {
         setLastResult(json.result);
         setPreviewCmd(null);
+        confirmIdempotencyKeyRef.current = null;
       }
       if (json.snapshot) {
         onSnapshotUpdate(json.snapshot);
@@ -926,7 +993,20 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
     return (
       <div className="space-y-6">
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">{error}</div>
+          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex flex-wrap items-center justify-between gap-2">
+            <span>{error}</span>
+            {!previewCmd && transcript.trim() && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleAnalyzeCommand(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-red-300 rounded-lg font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Retry Analyze &amp; Preview</span>
+              </button>
+            )}
+          </div>
         )}
 
         <div className="vv-golden-banner rounded-3xl p-6 sm:p-8 text-[#291D14] space-y-5">
@@ -1085,24 +1165,25 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
 
           <div className="pt-2 border-t border-amber-300/60 space-y-2">
             <div className="text-xs font-semibold text-[#7C2D12]">{t.voice.tryExamples}</div>
-            <div className="flex flex-wrap gap-2">
-              {t.voice.examples.map((ex) => (
-                <button
-                  key={ex}
-                  type="button"
-                  onClick={() => {
-                    setTranscript(ex);
-                    setPreviewCmd(null);
-                    setError(null);
-                  }}
-                  className="text-left px-3 py-1.5 text-xs bg-[#FFFDF5] border border-amber-300/80 hover:bg-amber-100/80 rounded-xl text-[#4A2511]"
-                >
-                  “{ex}”
-                </button>
-              ))}
+              <div className="flex flex-wrap items-center gap-2">
+                {t.voice.examples.map((ex) => (
+                  <button
+                    key={ex}
+                    type="button"
+                    onClick={() => {
+                      setTranscript(ex);
+                      setPreviewCmd(null);
+                      confirmIdempotencyKeyRef.current = null;
+                      setError(null);
+                    }}
+                    className="text-left px-3 py-1.5 text-xs bg-[#FFFDF5] border border-amber-300/80 hover:bg-amber-100/80 rounded-xl text-[#4A2511]"
+                  >
+                    “{ex}”
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
-        </div>
 
         {/* Structured Editable Confirmation Preview Card */}
         {previewCmd && (
@@ -1114,7 +1195,10 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
               </div>
               <button
                 type="button"
-                onClick={() => setPreviewCmd(null)}
+                onClick={() => {
+                  setPreviewCmd(null);
+                  confirmIdempotencyKeyRef.current = null;
+                }}
                 className="text-xs text-stone-500 hover:text-stone-900"
               >
                 Discard
@@ -1149,17 +1233,23 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
                   min="0"
                   step="0.01"
                   value={previewCmd.amount ?? ''}
-                  onChange={(e) =>
-                    setPreviewCmd((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            amount: e.target.value === '' ? undefined : Number(e.target.value),
-                            needsClarification: false,
-                          }
-                        : prev
-                    )
-                  }
+                  onChange={(e) => {
+                    const nextAmt = e.target.value === '' ? undefined : Number(e.target.value);
+                    setPreviewCmd((prev) => {
+                      if (!prev) return prev;
+                      if (prev.paymentMode === 'Mixed' && nextAmt !== undefined && Number.isFinite(nextAmt)) {
+                        const credit = Math.min(nextAmt, Math.max(0, prev.creditAmount ?? 0));
+                        return {
+                          ...prev,
+                          amount: nextAmt,
+                          creditAmount: credit,
+                          paidAmount: Math.round(Math.max(0, nextAmt - credit) * 100) / 100,
+                          needsClarification: false,
+                        };
+                      }
+                      return { ...prev, amount: nextAmt, needsClarification: false };
+                    });
+                  }}
                   placeholder="0"
                   className="w-full px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-mono font-bold text-stone-900"
                 />
@@ -1195,16 +1285,30 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
                   <div className="flex gap-1.5">
                     <select
                       value={previewCmd.paymentMode || 'Cash'}
-                      onChange={(e) =>
-                        setPreviewCmd((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                paymentMode: e.target.value as ParsedVoiceCommand['paymentMode'],
-                              }
-                            : prev
-                        )
-                      }
+                      onChange={(e) => {
+                        const nextMode = e.target.value as ParsedVoiceCommand['paymentMode'];
+                        setPreviewCmd((prev) => {
+                          if (!prev) return prev;
+                          const totalAmt = Number(prev.amount ?? 0);
+                          if (nextMode === 'Mixed') {
+                            const credit =
+                              prev.creditAmount !== undefined
+                                ? Math.min(totalAmt, Math.max(0, prev.creditAmount))
+                                : 0;
+                            const paid =
+                              prev.paidAmount !== undefined
+                                ? Math.min(totalAmt, Math.max(0, prev.paidAmount))
+                                : Math.max(0, totalAmt - credit);
+                            return {
+                              ...prev,
+                              paymentMode: nextMode,
+                              paidAmount: paid,
+                              creditAmount: Math.max(0, Math.round((totalAmt - paid) * 100) / 100),
+                            };
+                          }
+                          return { ...prev, paymentMode: nextMode };
+                        });
+                      }}
                       className="w-1/2 px-2 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-semibold text-stone-900"
                     >
                       <option value="Cash">Cash</option>
@@ -1228,6 +1332,69 @@ export const VoiceCopilotInsightsView: React.FC<VoiceCopilotInsightsViewProps> =
                 )}
               </div>
             </div>
+
+            {previewCmd.intent === 'RECORD_SALE' && previewCmd.paymentMode === 'Mixed' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs p-3 bg-orange-50/70 border border-orange-200 rounded-xl">
+                <div className="space-y-1">
+                  <label className="block text-stone-600 font-semibold">Paid Now (₹ Cash/UPI)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max={previewCmd.amount ?? undefined}
+                    step="0.01"
+                    value={
+                      previewCmd.paidAmount ??
+                      (previewCmd.amount !== undefined && previewCmd.creditAmount !== undefined
+                        ? Math.max(0, previewCmd.amount - previewCmd.creditAmount)
+                        : '')
+                    }
+                    onChange={(e) => {
+                      const nextPaid = e.target.value === '' ? undefined : Number(e.target.value);
+                      setPreviewCmd((prev) => {
+                        if (!prev) return prev;
+                        const totalAmt = Number(prev.amount ?? 0);
+                        const nextCredit =
+                          nextPaid !== undefined && Number.isFinite(nextPaid) && totalAmt >= nextPaid
+                            ? Math.round((totalAmt - nextPaid) * 100) / 100
+                            : prev.creditAmount;
+                        return { ...prev, paidAmount: nextPaid, creditAmount: nextCredit };
+                      });
+                    }}
+                    placeholder="0"
+                    className="w-full px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-mono font-bold text-stone-900"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-stone-600 font-semibold">Udhaar Due (₹ Credit)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max={previewCmd.amount ?? undefined}
+                    step="0.01"
+                    value={
+                      previewCmd.creditAmount ??
+                      (previewCmd.amount !== undefined && previewCmd.paidAmount !== undefined
+                        ? Math.max(0, previewCmd.amount - previewCmd.paidAmount)
+                        : '')
+                    }
+                    onChange={(e) => {
+                      const nextCredit = e.target.value === '' ? undefined : Number(e.target.value);
+                      setPreviewCmd((prev) => {
+                        if (!prev) return prev;
+                        const totalAmt = Number(prev.amount ?? 0);
+                        const nextPaid =
+                          nextCredit !== undefined && Number.isFinite(nextCredit) && totalAmt >= nextCredit
+                            ? Math.round((totalAmt - nextCredit) * 100) / 100
+                            : prev.paidAmount;
+                        return { ...prev, creditAmount: nextCredit, paidAmount: nextPaid };
+                      });
+                    }}
+                    placeholder="0"
+                    className="w-full px-2.5 py-1.5 bg-[#FFFDF5] border border-amber-300/80 rounded-lg font-mono font-bold text-stone-900"
+                  />
+                </div>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-stone-600">{previewCmd.replyText}</p>

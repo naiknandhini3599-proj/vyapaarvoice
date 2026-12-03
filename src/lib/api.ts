@@ -71,17 +71,28 @@ function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const DEFAULT_API_TIMEOUT_MS = 45_000;
+
+export interface ApiFetchInit extends RequestInit {
+  timeoutMs?: number;
+}
+
 export async function apiFetchJson<T = unknown>(
   url: string,
-  init: RequestInit = {}
+  init: ApiFetchInit = {}
 ): Promise<T> {
   const targetUrl = resolveApiRequestUrl(url);
   const method = String(init.method || 'GET').toUpperCase();
   const isIdempotentGet = method === 'GET' || method === 'HEAD';
   const maxAttempts = isIdempotentGet ? 3 : 1;
+  const timeoutMs =
+    typeof init.timeoutMs === 'number' && Number.isFinite(init.timeoutMs) && init.timeoutMs > 0
+      ? init.timeoutMs
+      : DEFAULT_API_TIMEOUT_MS;
+  const { timeoutMs: _ignoredTimeout, signal: externalSignal, ...fetchInit } = init;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const headers = new Headers(init.headers || {});
+    const headers = new Headers(fetchInit.headers || {});
     if (!headers.has('Accept')) {
       headers.set('Accept', 'application/json');
     }
@@ -89,13 +100,73 @@ export async function apiFetchJson<T = unknown>(
       headers.set('X-Requested-With', 'fetch');
     }
 
-    const response = await fetch(targetUrl, {
-      ...init,
-      headers,
-    });
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    let response: Response;
+    try {
+      response = await fetch(targetUrl, {
+        ...fetchInit,
+        headers,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timerId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      if (externalSignal?.aborted && !timedOut) {
+        throw err;
+      }
+      if (attempt < maxAttempts) {
+        await delayMs(450 * attempt);
+        continue;
+      }
+      if (timedOut) {
+        throw new ApiRequestError(
+          `Request timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${targetUrl}. Please try again.`,
+          { status: 504, code: 'REQUEST_TIMEOUT' }
+        );
+      }
+      throw new ApiRequestError(
+        err instanceof Error && err.message
+          ? `Network error contacting server: ${err.message}`
+          : `Unable to reach API endpoint ${targetUrl}`,
+        { status: 503, code: 'NETWORK_ERROR' }
+      );
+    }
+
+    let rawBody = '';
+    try {
+      rawBody = await response.text();
+    } catch (err) {
+      clearTimeout(timerId);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      if (timedOut) {
+        throw new ApiRequestError(
+          `Request timed out while reading response from ${targetUrl}. Please try again.`,
+          { status: 504, code: 'REQUEST_TIMEOUT' }
+        );
+      }
+      throw new ApiRequestError(
+        err instanceof Error ? err.message : `Failed to read response from ${targetUrl}`,
+        { status: response.status || 503, code: 'NETWORK_ERROR' }
+      );
+    }
+    clearTimeout(timerId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    const rawBody = await response.text();
     const trimmed = rawBody.trim();
 
     if (!contentType.includes('application/json')) {

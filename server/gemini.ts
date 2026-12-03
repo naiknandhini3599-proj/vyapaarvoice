@@ -5,6 +5,8 @@ import type {
   LanguageCode,
   ParsedBillResult,
   ParsedVoiceCommand,
+  PaymentMode,
+  VoiceIntent,
 } from '../shared/types.ts';
 
 const LANGUAGE_LABELS: Record<LanguageCode, string> = {
@@ -55,6 +57,39 @@ function getConfiguredGeminiBaseUrl(): string | undefined {
   }
 }
 
+const DEFAULT_GEMINI_TIMEOUT_MS = 25_000;
+
+export const VALID_VOICE_INTENTS: readonly VoiceIntent[] = [
+  'RECORD_SALE',
+  'RECORD_EXPENSE',
+  'RECORD_UDHAAR_GIVE',
+  'RECORD_UDHAAR_PAYMENT',
+  'UPDATE_INVENTORY',
+  'CREATE_REMINDER',
+  'QUERY_REPORT',
+  'UNKNOWN',
+] as const;
+
+const VALID_VOICE_LANGS: readonly LanguageCode[] = [
+  'en',
+  'hi',
+  'mr',
+  'gu',
+  'kn',
+  'te',
+  'ta',
+  'hinglish',
+] as const;
+
+const VALID_PAYMENT_MODES: readonly PaymentMode[] = ['Cash', 'UPI', 'Udhaar', 'Mixed'] as const;
+
+function sanitizeErrorSnippet(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [REDACTED]')
+    .slice(0, 400);
+}
+
 function getAiClient(apiVersion?: 'v1beta'): GoogleGenAI {
   if (testAiClientFactory) {
     return testAiClientFactory(apiVersion);
@@ -71,6 +106,7 @@ function getAiClient(apiVersion?: 'v1beta'): GoogleGenAI {
     ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       ...(baseUrl ? { baseUrl } : {}),
+      timeout: DEFAULT_GEMINI_TIMEOUT_MS,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -78,12 +114,11 @@ function getAiClient(apiVersion?: 'v1beta'): GoogleGenAI {
   });
 }
 
-export function formatGeminiError(err: unknown): {
-  status: number;
-  code?: string;
-  message: string;
-  retryable: boolean;
-  modelUnavailable: boolean;
+function parseRawGeminiErrorDetails(err: unknown): {
+  raw: string;
+  parsedCode?: number;
+  parsedStatus?: string;
+  parsedMessage?: string;
 } {
   const raw = err instanceof Error ? err.message : String(err || 'Gemini request failed');
   let parsedCode: number | undefined;
@@ -108,7 +143,42 @@ export function formatGeminiError(err: unknown): {
     // Keep raw message if not JSON
   }
 
-  const lower = `${raw} ${parsedMessage || ''} ${parsedStatus || ''}`.toLowerCase();
+  return { raw, parsedCode, parsedStatus, parsedMessage };
+}
+
+function logGeminiErrorSafe(
+  operation: string,
+  model: string,
+  err: unknown,
+  info: ReturnType<typeof formatGeminiError>
+) {
+  const details = parseRawGeminiErrorDetails(err);
+  const errName = err instanceof Error ? err.name : 'UnknownError';
+  console.error('[gemini] request failed', {
+    operation,
+    model,
+    errName,
+    mappedStatus: info.status,
+    mappedCode: info.code || null,
+    upstreamCode: details.parsedCode ?? null,
+    upstreamStatus: details.parsedStatus ?? null,
+    upstreamMessage: sanitizeErrorSnippet(details.parsedMessage || details.raw),
+  });
+}
+
+export function formatGeminiError(err: unknown): {
+  status: number;
+  code?: string;
+  message: string;
+  retryable: boolean;
+  modelUnavailable: boolean;
+} {
+  const { raw, parsedCode, parsedStatus, parsedMessage } = parseRawGeminiErrorDetails(err);
+  const errName = err instanceof Error ? err.name : '';
+  const errCodeProp =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const lower = `${errName} ${errCodeProp} ${raw} ${parsedMessage || ''} ${parsedStatus || ''}`.toLowerCase();
+
   if (parsedCode === 400 && lower.includes('api_key')) {
     return {
       status: 400,
@@ -152,14 +222,30 @@ export function formatGeminiError(err: unknown): {
     };
   }
   if (
+    parsedCode === 504 ||
+    errName === 'APIConnectionTimeoutError' ||
+    errName === 'RequestTimeoutError' ||
+    errName === 'TimeoutError' ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnaborted')
+  ) {
+    return {
+      status: 504,
+      code: 'GEMINI_TIMEOUT',
+      message: 'AI service timed out while processing your request. Please try again.',
+      retryable: true,
+      modelUnavailable: true,
+    };
+  }
+  if (
     parsedCode === 503 ||
     parsedCode === 502 ||
-    parsedCode === 504 ||
     lower.includes('unavailable') ||
     lower.includes('high demand') ||
     lower.includes('overloaded') ||
-    lower.includes('fetch failed') ||
-    lower.includes('timeout')
+    lower.includes('fetch failed')
   ) {
     return {
       status: 503,
@@ -193,7 +279,8 @@ async function sleep(ms: number) {
 }
 
 async function generateTextWithResilience(
-  buildParams: (model: string, thinkingLevel: ThinkingLevel) => GenerateContentParameters
+  buildParams: (model: string, thinkingLevel: ThinkingLevel) => GenerateContentParameters,
+  operation = 'generateText'
 ) {
   const ai = getAiClient();
   const attempts: { model: string; thinking: ThinkingLevel; delayMs: number }[] = [
@@ -223,6 +310,7 @@ async function generateTextWithResilience(
     } catch (err) {
       lastError = err;
       const info = formatGeminiError(err);
+      logGeminiErrorSafe(operation, attempt.model, err, info);
       if (!info.retryable) {
         if (info.modelUnavailable) {
           skippedModels.add(attempt.model);
@@ -343,6 +431,7 @@ CRITICAL RULES:
     } catch (err) {
       lastErr = err;
       const info = formatGeminiError(err);
+      logGeminiErrorSafe('transcribeAudio', attempt.model, err, info);
       const isModelNotFound =
         info.status === 404 ||
         /not found|not supported for generatecontent/i.test(info.message);
@@ -366,15 +455,150 @@ function parseModelJson<T>(rawText: string, contextLabel: string): T {
     .replace(/```\s*$/i, '')
     .trim();
   if (!cleaned || (!cleaned.startsWith('{') && !cleaned.startsWith('['))) {
-    throw new Error(`${contextLabel} returned a non-JSON response.`);
+    throw new GeminiApiError(`${contextLabel} returned a non-JSON response.`, 502, 'GEMINI_INVALID_RESPONSE');
   }
   try {
     return JSON.parse(cleaned) as T;
   } catch (err) {
-    throw new Error(
-      `${contextLabel} JSON parse failed: ${err instanceof Error ? err.message : 'Invalid JSON'}`
+    throw new GeminiApiError(
+      `${contextLabel} returned invalid JSON: ${err instanceof Error ? err.message : 'Parse error'}`,
+      502,
+      'GEMINI_INVALID_RESPONSE'
     );
   }
+}
+
+function parseOptionalFiniteNumber(val: unknown, fieldName: string): number | undefined {
+  if (val === undefined || val === null || val === '') return undefined;
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new GeminiApiError(
+      `AI returned an invalid ${fieldName} value. Please edit your command or enter the transaction manually.`,
+      502,
+      'GEMINI_INVALID_RESPONSE'
+    );
+  }
+  return Math.round(n * 100) / 100;
+}
+
+export function validateAndNormalizeParsedVoiceCommand(
+  rawObj: unknown,
+  fallbackLanguage: LanguageCode = 'en'
+): ParsedVoiceCommand {
+  if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) {
+    throw new GeminiApiError(
+      'AI returned an unexpected voice analysis structure.',
+      502,
+      'GEMINI_INVALID_RESPONSE'
+    );
+  }
+  const rec = rawObj as Record<string, unknown>;
+  const rawIntent = typeof rec.intent === 'string' ? rec.intent.trim() : '';
+  if (!VALID_VOICE_INTENTS.includes(rawIntent as VoiceIntent)) {
+    throw new GeminiApiError(
+      'AI returned an unrecognized command intent. Please rephrase or try again.',
+      502,
+      'GEMINI_INVALID_RESPONSE'
+    );
+  }
+  const intent = rawIntent as VoiceIntent;
+
+  const quantity = parseOptionalFiniteNumber(rec.quantity, 'quantity');
+  const unitPrice = parseOptionalFiniteNumber(rec.unitPrice, 'unitPrice');
+  const amount = parseOptionalFiniteNumber(rec.amount, 'amount');
+  const discountAmount = parseOptionalFiniteNumber(rec.discountAmount, 'discountAmount');
+  let paidAmount = parseOptionalFiniteNumber(rec.paidAmount, 'paidAmount');
+  let creditAmount = parseOptionalFiniteNumber(rec.creditAmount, 'creditAmount');
+
+  const rawPaymentMode = typeof rec.paymentMode === 'string' ? rec.paymentMode.trim() : undefined;
+  let paymentMode: PaymentMode | undefined = VALID_PAYMENT_MODES.includes(rawPaymentMode as PaymentMode)
+    ? (rawPaymentMode as PaymentMode)
+    : undefined;
+
+  if (intent === 'RECORD_SALE' && amount !== undefined && amount > 0) {
+    if (!paymentMode && creditAmount !== undefined && creditAmount > 0 && creditAmount < amount) {
+      paymentMode = 'Mixed';
+    }
+    if (paymentMode === 'Mixed') {
+      if (creditAmount !== undefined && creditAmount > amount) {
+        throw new GeminiApiError(
+          'Credit due amount cannot exceed total sale amount.',
+          400,
+          'INVALID_VOICE_COMMAND'
+        );
+      }
+      if (paidAmount !== undefined && paidAmount > amount) {
+        throw new GeminiApiError(
+          'Paid amount cannot exceed total sale amount.',
+          400,
+          'INVALID_VOICE_COMMAND'
+        );
+      }
+      if (creditAmount !== undefined && paidAmount === undefined) {
+        paidAmount = Math.round(Math.max(0, amount - creditAmount) * 100) / 100;
+      } else if (paidAmount !== undefined && creditAmount === undefined) {
+        creditAmount = Math.round(Math.max(0, amount - paidAmount) * 100) / 100;
+      }
+    }
+  }
+
+  const rawLang = typeof rec.detectedLanguage === 'string' ? rec.detectedLanguage.trim() : '';
+  const detectedLanguage: LanguageCode = VALID_VOICE_LANGS.includes(rawLang as LanguageCode)
+    ? (rawLang as LanguageCode)
+    : fallbackLanguage;
+
+  const cleanStr = (v: unknown, maxLen = 200): string | undefined => {
+    if (typeof v !== 'string') return undefined;
+    const trimmed = v.trim();
+    return trimmed ? trimmed.slice(0, maxLen) : undefined;
+  };
+
+  const stockOpRaw = typeof rec.stockOperation === 'string' ? rec.stockOperation.trim() : '';
+  const stockOperation =
+    stockOpRaw === 'add' || stockOpRaw === 'set' || stockOpRaw === 'subtract'
+      ? stockOpRaw
+      : undefined;
+
+  const remCatRaw = typeof rec.reminderCategory === 'string' ? rec.reminderCategory.trim() : '';
+  const reminderCategory =
+    remCatRaw === 'Payment' ||
+    remCatRaw === 'Supplier' ||
+    remCatRaw === 'Stock' ||
+    remCatRaw === 'General'
+      ? remCatRaw
+      : undefined;
+
+  const replyText =
+    cleanStr(rec.replyText, 1000) ||
+    `Analyzed ${intent.replace(/_/g, ' ').toLowerCase()} command.`;
+
+  return {
+    intent,
+    ...(cleanStr(rec.itemName) ? { itemName: cleanStr(rec.itemName) } : {}),
+    ...(quantity !== undefined ? { quantity } : {}),
+    ...(cleanStr(rec.unit, 32) ? { unit: cleanStr(rec.unit, 32) } : {}),
+    ...(unitPrice !== undefined ? { unitPrice } : {}),
+    ...(amount !== undefined ? { amount } : {}),
+    ...(discountAmount !== undefined ? { discountAmount } : {}),
+    ...(paidAmount !== undefined ? { paidAmount } : {}),
+    ...(creditAmount !== undefined ? { creditAmount } : {}),
+    ...(paymentMode ? { paymentMode } : {}),
+    ...(cleanStr(rec.customerName) ? { customerName: cleanStr(rec.customerName) } : {}),
+    ...(cleanStr(rec.title) ? { title: cleanStr(rec.title) } : {}),
+    ...(cleanStr(rec.category) ? { category: cleanStr(rec.category) } : {}),
+    ...(stockOperation ? { stockOperation } : {}),
+    ...(cleanStr(rec.reminderDate, 20) ? { reminderDate: cleanStr(rec.reminderDate, 20) } : {}),
+    ...(cleanStr(rec.reminderTime, 10) ? { reminderTime: cleanStr(rec.reminderTime, 10) } : {}),
+    ...(reminderCategory ? { reminderCategory } : {}),
+    ...(typeof rec.needsClarification === 'boolean'
+      ? { needsClarification: rec.needsClarification }
+      : {}),
+    ...(cleanStr(rec.clarificationQuestion, 400)
+      ? { clarificationQuestion: cleanStr(rec.clarificationQuestion, 400) }
+      : {}),
+    detectedLanguage,
+    replyText,
+  };
 }
 
 export async function parseVoiceCommandWithGemini(
@@ -386,18 +610,23 @@ export async function parseVoiceCommandWithGemini(
   const todayIso = new Date().toISOString().slice(0, 10);
 
   const systemInstruction = `You are VyapaarVoice, an expert AI accounting & store assistant for Indian small businesses.
-Understand commands spoken or typed in all 7 supported languages (native script or Romanized): English (en), Hindi (hi), Marathi (mr), Gujarati (gu), Kannada (kn), Telugu (te), and Tamil (ta).
+Understand commands spoken or typed in all supported languages (native script or Romanized): English (en), Hindi (hi), Hinglish (hinglish), Marathi (mr), Gujarati (gu), Kannada (kn), Telugu (te), and Tamil (ta).
 Today's date is ${todayIso}.
 
 Classify the user's command into exactly one intent:
 - RECORD_SALE: Shopkeeper sold items or received sale revenue.
 - RECORD_EXPENSE: Shopkeeper spent money.
-- RECORD_UDHAAR_GIVE: Shopkeeper gave credit / udhaar to a customer.
+- RECORD_UDHAAR_GIVE: Shopkeeper gave credit / udhaar to a customer without mentioning a cash/total split.
 - RECORD_UDHAAR_PAYMENT: Customer paid back udhaar / jama.
 - UPDATE_INVENTORY: Add/restock/set/subtract inventory items.
 - CREATE_REMINDER: Create a payment, supplier, stock, or general reminder (include reminderDate in YYYY-MM-DD format if mentioned or default to today/tomorrow).
 - QUERY_REPORT: Asking about today's sales, profit, expenses, udhaar total, or low stock.
 - UNKNOWN: Unrelated or unclear.
+
+Split / Partial Payment Rule (VERY IMPORTANT):
+- When a sale includes BOTH a total sale value and partial credit/udhaar (for example: "Today I sold groceries worth ₹2,500, and Ramesh owes me ₹500."), classify it as RECORD_SALE with paymentMode = "Mixed", amount = 2500, creditAmount = 500, paidAmount = 2000 (amount minus creditAmount), customerName = "Ramesh", itemName = "Groceries".
+- If full amount is Cash/UPI, set paymentMode = "Cash" or "UPI" and paidAmount = amount, creditAmount = 0.
+- If full sale is on Udhaar/credit, set paymentMode = "Udhaar", paidAmount = 0, creditAmount = amount.
 
 If a critical financial detail is missing or ambiguous (e.g., sale/expense/udhaar with no Rupee amount and no matching product price, or udhaar/payment without a customer name), set needsClarification = true and write clarificationQuestion in ${langName}. Never invent missing amounts.
 
@@ -406,46 +635,52 @@ ${summarizeSnapshotForPrompt(snapshot)}
 
 Write "replyText" in natural, warm ${langName} confirming the extracted entry or answering the report question with exact ₹ numbers.`;
 
-  const response = await generateTextWithResilience((model) => ({
-    model,
-    contents: `Command: "${transcript}"`,
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          intent: {
-            type: Type.STRING,
-            description:
-              'One of: RECORD_SALE, RECORD_EXPENSE, RECORD_UDHAAR_GIVE, RECORD_UDHAAR_PAYMENT, UPDATE_INVENTORY, CREATE_REMINDER, QUERY_REPORT, UNKNOWN',
+  const response = await generateTextWithResilience(
+    (model) => ({
+      model,
+      contents: `Command: "${transcript}"`,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            intent: {
+              type: Type.STRING,
+              description:
+                'One of: RECORD_SALE, RECORD_EXPENSE, RECORD_UDHAAR_GIVE, RECORD_UDHAAR_PAYMENT, UPDATE_INVENTORY, CREATE_REMINDER, QUERY_REPORT, UNKNOWN',
+            },
+            itemName: { type: Type.STRING },
+            quantity: { type: Type.NUMBER },
+            unit: { type: Type.STRING },
+            unitPrice: { type: Type.NUMBER },
+            amount: { type: Type.NUMBER },
+            discountAmount: { type: Type.NUMBER },
+            paidAmount: { type: Type.NUMBER, description: 'Amount paid immediately in INR (for Cash/UPI/Mixed sales)' },
+            creditAmount: { type: Type.NUMBER, description: 'Udhaar/credit amount owed by customer in INR (for Mixed/Udhaar)' },
+            paymentMode: { type: Type.STRING, description: 'One of Cash, UPI, Udhaar, Mixed' },
+            customerName: { type: Type.STRING },
+            title: { type: Type.STRING },
+            category: { type: Type.STRING },
+            stockOperation: { type: Type.STRING, description: 'add, set, or subtract' },
+            reminderDate: { type: Type.STRING, description: 'YYYY-MM-DD' },
+            reminderTime: { type: Type.STRING, description: 'HH:MM' },
+            reminderCategory: { type: Type.STRING, description: 'Payment, Supplier, Stock, or General' },
+            needsClarification: { type: Type.BOOLEAN },
+            clarificationQuestion: { type: Type.STRING },
+            detectedLanguage: { type: Type.STRING, description: 'en, hi, hinglish, mr, gu, kn, te, or ta' },
+            replyText: { type: Type.STRING },
           },
-          itemName: { type: Type.STRING },
-          quantity: { type: Type.NUMBER },
-          unit: { type: Type.STRING },
-          unitPrice: { type: Type.NUMBER },
-          amount: { type: Type.NUMBER },
-          discountAmount: { type: Type.NUMBER },
-          paymentMode: { type: Type.STRING, description: 'One of Cash, UPI, Udhaar, Mixed' },
-          customerName: { type: Type.STRING },
-          title: { type: Type.STRING },
-          category: { type: Type.STRING },
-          stockOperation: { type: Type.STRING, description: 'add, set, or subtract' },
-          reminderDate: { type: Type.STRING, description: 'YYYY-MM-DD' },
-          reminderTime: { type: Type.STRING, description: 'HH:MM' },
-          reminderCategory: { type: Type.STRING, description: 'Payment, Supplier, Stock, or General' },
-          needsClarification: { type: Type.BOOLEAN },
-          clarificationQuestion: { type: Type.STRING },
-          detectedLanguage: { type: Type.STRING, description: 'en, hi, mr, gu, kn, te, or ta' },
-          replyText: { type: Type.STRING },
+          required: ['intent', 'detectedLanguage', 'replyText'],
         },
-        required: ['intent', 'detectedLanguage', 'replyText'],
       },
-    },
-  }));
+    }),
+    'parseVoiceCommand'
+  );
 
   const raw = response.text ?? '{}';
-  return parseModelJson<ParsedVoiceCommand>(raw, 'Voice command parser');
+  const parsed = parseModelJson<unknown>(raw, 'Voice command parser');
+  return validateAndNormalizeParsedVoiceCommand(parsed, preferredLanguage);
 }
 
 export function detectQuestionLanguage(
@@ -683,6 +918,7 @@ export async function synthesizeSpeechWithGemini(
     } catch (err) {
       lastErr = err;
       const info = formatGeminiError(err);
+      logGeminiErrorSafe('synthesizeSpeech', 'gemini-3.8-flash-lite-tts', err, info);
       if (!info.retryable) {
         throw new GeminiApiError(info.message, info.status, info.code);
       }
@@ -753,6 +989,7 @@ Rules:
     } catch (err) {
       lastErr = err;
       const info = formatGeminiError(err);
+      logGeminiErrorSafe('parsePurchaseBill', model, err, info);
       if (!info.retryable && !info.modelUnavailable) {
         throw new GeminiApiError(info.message, info.status, info.code);
       }

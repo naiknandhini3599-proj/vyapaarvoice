@@ -1,8 +1,6 @@
 import express, { type Request, type Response } from 'express';
 import crypto from 'node:crypto';
-import dns from 'node:dns';
 import fs from 'node:fs';
-import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -172,6 +170,7 @@ import {
   parseVoiceCommandWithGemini,
   synthesizeSpeechWithGemini,
   transcribeAudioWithGemini,
+  validateAndNormalizeParsedVoiceCommand,
 } from './gemini.ts';
 import {
   getPushDiagnostics,
@@ -252,41 +251,6 @@ const DEFAULT_DB_REPOSITORY: DbRepository = {
   dbListProductsForBusiness: (...args) => dbListProductsForBusiness(...args),
 };
 
-export interface NetworkEgressProbePayload {
-  temporaryDiagnostic: true;
-  checkedAt: string;
-  authorizedAs: 'admin' | 'owner';
-  nodeVersion: string;
-  dnsDefaultResultOrder: string;
-  geminiHostDns:
-    | Array<{ address: string; family: number }>
-    | { errorCode?: string; error: string };
-  outboundIpv4: {
-    reachable: boolean;
-    ip?: string;
-    city?: string;
-    region?: string;
-    country?: string;
-    loc?: string;
-    org?: string;
-    timezone?: string;
-    errorCode?: string;
-    error?: string;
-  };
-  outboundIpv6: {
-    reachable: boolean;
-    ip?: string;
-    city?: string;
-    region?: string;
-    country?: string;
-    loc?: string;
-    org?: string;
-    timezone?: string;
-    errorCode?: string;
-    error?: string;
-  };
-}
-
 export interface CreateAppOptions {
   db?: Partial<DbRepository>;
   resolveAuth?: typeof resolveAuthenticatedUser;
@@ -295,7 +259,6 @@ export interface CreateAppOptions {
   isDbConfigured?: () => boolean;
   probePublicUrl?: typeof verifyPublicStorefrontReachability;
   parseVoiceCommand?: typeof parseVoiceCommandWithGemini;
-  probeNetworkEgress?: () => Promise<Omit<NetworkEgressProbePayload, 'temporaryDiagnostic' | 'checkedAt' | 'authorizedAs'>>;
   mountApi404?: boolean;
   rootDir?: string;
 }
@@ -706,187 +669,6 @@ export function createApp(options: CreateAppOptions = {}) {
     const ensured = await db.ensureUserBusiness(ctx.user, ctx.businessId);
     return db.dbListProductsForBusiness(ensured.business.id);
   }
-
-  // TEMPORARY NETWORK DIAGNOSTIC — REMOVE AFTER VERIFICATION
-  function probeIpInfo(url: string, family: 4 | 6): Promise<NetworkEgressProbePayload['outboundIpv4']> {
-    return new Promise((resolve) => {
-      const req = https.request(
-        url,
-        {
-          method: 'GET',
-          family,
-          timeout: 4500,
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': 'vyapaarvoice-network-check/1.0',
-          },
-        },
-        (resp) => {
-          let raw = '';
-          resp.setEncoding('utf8');
-          resp.on('data', (chunk) => {
-            if (raw.length < 8192) raw += chunk;
-          });
-          resp.on('end', () => {
-            if (!resp.statusCode || resp.statusCode < 200 || resp.statusCode >= 300) {
-              resolve({ reachable: false, error: `HTTP ${resp.statusCode || 'unknown'}` });
-              return;
-            }
-            try {
-              const p = JSON.parse(raw) as Record<string, unknown>;
-              resolve({
-                reachable: true,
-                ip: typeof p.ip === 'string' ? p.ip : undefined,
-                city: typeof p.city === 'string' ? p.city : undefined,
-                region: typeof p.region === 'string' ? p.region : undefined,
-                country: typeof p.country === 'string' ? p.country : undefined,
-                loc: typeof p.loc === 'string' ? p.loc : undefined,
-                org: typeof p.org === 'string' ? p.org : undefined,
-                timezone: typeof p.timezone === 'string' ? p.timezone : undefined,
-              });
-            } catch {
-              resolve({ reachable: false, error: 'Invalid GeoIP JSON response' });
-            }
-          });
-        }
-      );
-      req.on('timeout', () => {
-        req.destroy(new Error(`IPv${family} probe timed out`));
-      });
-      req.on('error', (err: NodeJS.ErrnoException) => {
-        resolve({
-          reachable: false,
-          errorCode: err.code || undefined,
-          error: err.message || `IPv${family} probe failed`,
-        });
-      });
-      req.end();
-    });
-  }
-
-  async function runDefaultNetworkEgressProbe(): Promise<
-    Omit<NetworkEgressProbePayload, 'temporaryDiagnostic' | 'checkedAt' | 'authorizedAs'>
-  > {
-    const [dnsAll, ipv4, ipv6] = await Promise.all([
-      dns.promises
-        .lookup('generativelanguage.googleapis.com', { all: true })
-        .catch((err: NodeJS.ErrnoException) => ({
-          errorCode: err.code || undefined,
-          error: err.message || 'DNS lookup failed',
-        })),
-      probeIpInfo('https://ipinfo.io/json', 4),
-      probeIpInfo('https://v6.ipinfo.io/json', 6),
-    ]);
-
-    return {
-      nodeVersion: process.version,
-      dnsDefaultResultOrder: dns.getDefaultResultOrder(),
-      geminiHostDns: Array.isArray(dnsAll)
-        ? dnsAll.map((entry) => ({ address: entry.address, family: entry.family }))
-        : dnsAll,
-      outboundIpv4: ipv4,
-      outboundIpv6: ipv6,
-    };
-  }
-
-  app.get('/api/debug/network-egress', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const tokenHeader = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'].trim() : '';
-    const authHeader = req.headers.authorization || '';
-    const isDemoHeader = req.headers['x-demo-mode'] === 'true';
-
-    let authorizedAs: 'admin' | 'owner' | null = null;
-
-    if (tokenHeader) {
-      const verifiedAdmin = verifySignedAdminToken(tokenHeader);
-      if (verifiedAdmin) {
-        authorizedAs = 'admin';
-      } else if (!authHeader.startsWith('Bearer ')) {
-        res.status(401).json({
-          code: 'ADMIN_AUTH_REQUIRED',
-          error: 'Invalid or expired admin token.',
-        });
-        return;
-      }
-    }
-
-    if (!authorizedAs && !authHeader.startsWith('Bearer ')) {
-      if (isDemoHeader) {
-        res.status(401).json({
-          code: 'DEMO_MODE_REJECTED',
-          error: 'Demo Mode cannot access server network diagnostics. Sign in as the business owner or administrator.',
-        });
-        return;
-      }
-      res.status(401).json({
-        code: 'AUTH_REQUIRED',
-        error: 'Authentication required. Sign in as the business owner or administrator.',
-      });
-      return;
-    }
-
-    if (!authorizedAs) {
-      try {
-        const authRes = await resolveAuthFn(req);
-        if (!authRes.user) {
-          res.status(401).json({
-            code: authRes.errorCode || 'INVALID_SESSION',
-            error: authRes.errorMessage || 'Invalid or expired authentication session. Please sign in again.',
-          });
-          return;
-        }
-
-        const adminEmails = getConfiguredAdminEmails();
-        if (authRes.user.email && adminEmails.has(authRes.user.email.toLowerCase())) {
-          authorizedAs = 'admin';
-        } else {
-          const requestedBizHeader =
-            typeof req.headers['x-business-id'] === 'string'
-              ? req.headers['x-business-id'].trim() || undefined
-              : undefined;
-          const ensured = await db.ensureUserBusiness(authRes.user, requestedBizHeader);
-          const activeRole = ensured.authorizedBusinesses
-            ?.find((b) => b.id === ensured.business.id)
-            ?.role?.toLowerCase();
-          const isOwner =
-            ensured.business.ownerId === authRes.user.id ||
-            activeRole === 'owner' ||
-            activeRole === 'admin';
-          if (!isOwner) {
-            res.status(403).json({
-              code: 'OWNER_OR_ADMIN_REQUIRED',
-              error: 'Only the authenticated business owner or administrator can run network diagnostics.',
-            });
-            return;
-          }
-          authorizedAs = activeRole === 'admin' ? 'admin' : 'owner';
-        }
-      } catch (err) {
-        if (isBusinessOnboardingRequiredError(err)) {
-          res.status(403).json({
-            code: 'OWNER_OR_ADMIN_REQUIRED',
-            error: 'Complete business owner setup or sign in as administrator before running network diagnostics.',
-          });
-          return;
-        }
-        sendRouteError(res, err, 500, 'Network egress authorization failed.');
-        return;
-      }
-    }
-
-    try {
-      const probeResult = await (options.probeNetworkEgress ?? runDefaultNetworkEgressProbe)();
-      const payload: NetworkEgressProbePayload = {
-        temporaryDiagnostic: true,
-        checkedAt: new Date().toISOString(),
-        authorizedAs,
-        ...probeResult,
-      };
-      res.status(200).json(payload);
-    } catch (err) {
-      sendRouteError(res, err, 500, 'Network egress diagnostic failed.');
-    }
-  });
 
   // Health, readiness & system diagnostics (exposes booleans only, never secrets)
   app.get('/api/health', async (req, res) => {
@@ -3215,7 +2997,8 @@ export function createApp(options: CreateAppOptions = {}) {
         idempotencyKey?: string;
       };
       const { transcript, language, previewOnly, confirmedCommand } = body;
-      if (!transcript?.trim() && !confirmedCommand) {
+      const cleanTranscript = typeof transcript === 'string' ? transcript.trim() : '';
+      if (!cleanTranscript && !confirmedCommand) {
         res.status(400).json({ error: 'Voice or text command cannot be empty.' });
         return;
       }
@@ -3223,17 +3006,15 @@ export function createApp(options: CreateAppOptions = {}) {
       const idempotencyKey = extractIdempotencyKey(req, body);
       const prefLang: LanguageCode = language && VALID_LANGS.includes(language) ? language : 'en';
       const currentSnap = await getSnapshotForContext(ctx);
-      const parsed: ParsedVoiceCommand =
-        !previewOnly && confirmedCommand && confirmedCommand.intent
+      const rawParsed: ParsedVoiceCommand =
+        !previewOnly && confirmedCommand
           ? {
-              ...confirmedCommand,
+              ...validateAndNormalizeParsedVoiceCommand(confirmedCommand, prefLang),
               needsClarification: false,
-              detectedLanguage: confirmedCommand.detectedLanguage || prefLang,
-              replyText:
-                confirmedCommand.replyText ||
-                `Confirmed ${confirmedCommand.intent} entry.`,
             }
-          : await parseVoiceCommandFn(transcript.trim(), prefLang, currentSnap);
+          : await parseVoiceCommandFn(cleanTranscript, prefLang, currentSnap);
+
+      const parsed = validateAndNormalizeParsedVoiceCommand(rawParsed, prefLang);
 
       if (parsed.needsClarification || previewOnly) {
         res.json({
@@ -3260,7 +3041,7 @@ export function createApp(options: CreateAppOptions = {}) {
             : currentSnap.products.find(
                 (p) =>
                   p.name.toLowerCase() === (parsed.itemName || '').toLowerCase() ||
-                  p.name.toLowerCase().includes((parsed.itemName || '').toLowerCase())
+                  (parsed.itemName && p.name.toLowerCase().includes(parsed.itemName.toLowerCase()))
               );
         const qty = parsed.quantity && parsed.quantity > 0 ? parsed.quantity : 1;
         const computedAmount =
@@ -3281,13 +3062,35 @@ export function createApp(options: CreateAppOptions = {}) {
             });
             return;
           }
+          let paidAmount: number | undefined;
+          if (paymentMode === 'Mixed') {
+            if (parsed.paidAmount !== undefined && parsed.paidAmount > computedAmount) {
+              res.status(400).json({ error: 'Paid amount cannot exceed total sale amount.' });
+              return;
+            }
+            if (parsed.creditAmount !== undefined && parsed.creditAmount > computedAmount) {
+              res.status(400).json({ error: 'Udhaar credit amount cannot exceed total sale amount.' });
+              return;
+            }
+            if (parsed.paidAmount !== undefined) {
+              paidAmount = Math.max(0, Math.round(parsed.paidAmount * 100) / 100);
+            } else if (parsed.creditAmount !== undefined) {
+              paidAmount = Math.max(0, Math.round((computedAmount - parsed.creditAmount) * 100) / 100);
+            } else {
+              res.status(400).json({
+                error: 'Specify the Paid Now amount or Udhaar due amount for a Mixed credit sale.',
+              });
+              return;
+            }
+          }
           const unitPrice = parsed.unitPrice && parsed.unitPrice > 0 ? parsed.unitPrice : computedAmount / qty;
           const saleInput: CreateSaleInput = {
             customerName: parsed.customerName?.trim() || undefined,
             paymentMode,
+            ...(paidAmount !== undefined ? { paidAmount } : {}),
             discountAmount: parsed.discountAmount || 0,
             source: 'voice',
-            voiceTranscript: transcript.trim(),
+            voiceTranscript: cleanTranscript || parsed.replyText,
             notes: parsed.title || 'Voice recorded sale',
             ...(idempotencyKey ? { idempotencyKey } : {}),
             items: [
@@ -3312,7 +3115,16 @@ export function createApp(options: CreateAppOptions = {}) {
               fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
             })
             .catch(() => {});
-          actionSummary = `Recorded Sale: ${saleInput.items[0].productName} · ₹${computedAmount.toLocaleString('en-IN')} (${paymentMode})`;
+          const creditDue =
+            paymentMode === 'Mixed' && paidAmount !== undefined
+              ? Math.max(0, Math.round((computedAmount - paidAmount) * 100) / 100)
+              : paymentMode === 'Udhaar'
+                ? computedAmount
+                : 0;
+          actionSummary =
+            paymentMode === 'Mixed'
+              ? `Recorded Sale: ${saleInput.items[0].productName} · ₹${computedAmount.toLocaleString('en-IN')} (Paid ₹${(paidAmount ?? 0).toLocaleString('en-IN')}, Udhaar ₹${creditDue.toLocaleString('en-IN')})`
+              : `Recorded Sale: ${saleInput.items[0].productName} · ₹${computedAmount.toLocaleString('en-IN')} (${paymentMode})`;
         } else {
           res.status(400).json({ error: 'A positive Rupee amount is needed before saving this sale.' });
           return;
@@ -3340,12 +3152,13 @@ export function createApp(options: CreateAppOptions = {}) {
             .catch(() => {});
           actionSummary = `Recorded Expense: ${expInput.title} · ₹${expInput.amount.toLocaleString('en-IN')}`;
         } else {
-          actionSummary = 'Amount is needed before saving this expense.';
+          res.status(400).json({ error: 'A positive Rupee amount is needed before saving this expense.' });
+          return;
         }
       } else if (parsed.intent === 'RECORD_UDHAAR_GIVE') {
-        if (parsed.customerName && parsed.amount && parsed.amount > 0) {
+        if (parsed.customerName?.trim() && parsed.amount && parsed.amount > 0) {
           const crInput = {
-            customerName: parsed.customerName,
+            customerName: parsed.customerName.trim(),
             entryType: 'credit_given' as const,
             amount: parsed.amount,
             note: parsed.title || parsed.itemName || 'Credit purchase (Voice)',
@@ -3361,18 +3174,19 @@ export function createApp(options: CreateAppOptions = {}) {
             .notifyCreditRecorded({
               mode: ctx.mode,
               snapshot: updatedSnap,
-              customerName: parsed.customerName,
+              customerName: crInput.customerName,
               fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
             })
             .catch(() => {});
-          actionSummary = `Recorded Udhaar: ${parsed.customerName} · +₹${parsed.amount.toLocaleString('en-IN')}`;
+          actionSummary = `Recorded Udhaar: ${crInput.customerName} · +₹${parsed.amount.toLocaleString('en-IN')}`;
         } else {
-          actionSummary = 'Customer name and amount are needed for Udhaar.';
+          res.status(400).json({ error: 'Customer name and a positive Rupee amount are needed for Udhaar.' });
+          return;
         }
       } else if (parsed.intent === 'RECORD_UDHAAR_PAYMENT') {
-        if (parsed.customerName && parsed.amount && parsed.amount > 0) {
+        if (parsed.customerName?.trim() && parsed.amount && parsed.amount > 0) {
           const payInput = {
-            customerName: parsed.customerName,
+            customerName: parsed.customerName.trim(),
             amount: parsed.amount,
             paymentMode: (parsed.paymentMode === 'UPI' ? 'UPI' : 'Cash') as 'Cash' | 'UPI',
             note: parsed.title || 'Udhaar payment received (Voice)',
@@ -3387,20 +3201,21 @@ export function createApp(options: CreateAppOptions = {}) {
             .notifyPaymentRecorded({
               mode: ctx.mode,
               snapshot: updatedSnap,
-              customerName: parsed.customerName,
+              customerName: payInput.customerName,
               fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
             })
             .catch(() => {});
-          actionSummary = `Payment Received: ${parsed.customerName} · ₹${parsed.amount.toLocaleString('en-IN')}`;
+          actionSummary = `Payment Received: ${payInput.customerName} · ₹${parsed.amount.toLocaleString('en-IN')}`;
         } else {
-          actionSummary = 'Customer name and amount are needed for payment.';
+          res.status(400).json({ error: 'Customer name and a positive Rupee amount are needed for payment.' });
+          return;
         }
       } else if (parsed.intent === 'UPDATE_INVENTORY') {
-        if (parsed.itemName && parsed.quantity !== undefined) {
+        if (parsed.itemName?.trim() && parsed.quantity !== undefined && parsed.quantity > 0) {
           const op =
             parsed.stockOperation === 'set' || parsed.stockOperation === 'subtract' ? parsed.stockOperation : 'add';
           const prodInput = {
-            name: parsed.itemName,
+            name: parsed.itemName.trim(),
             availableStock: Math.abs(parsed.quantity),
             unit: parsed.unit,
             sellingPrice: parsed.unitPrice,
@@ -3419,13 +3234,19 @@ export function createApp(options: CreateAppOptions = {}) {
               fallbackUserId: ctx.mode === 'supabase' ? ctx.user.id : undefined,
             })
             .catch(() => {});
-          actionSummary = `Updated Inventory: ${parsed.itemName} (${op} ${parsed.quantity})`;
+          actionSummary = `Updated Inventory: ${prodInput.name} (${op} ${parsed.quantity})`;
         } else {
-          actionSummary = 'Product name and quantity are needed to update inventory.';
+          res.status(400).json({ error: 'Product name and a positive quantity are needed to update inventory.' });
+          return;
         }
       } else if (parsed.intent === 'CREATE_REMINDER') {
+        const remTitle = (parsed.title || cleanTranscript).trim();
+        if (!remTitle) {
+          res.status(400).json({ error: 'Reminder title is required.' });
+          return;
+        }
         const remInput = {
-          title: parsed.title || transcript.trim(),
+          title: remTitle,
           category: parsed.reminderCategory || 'General',
           dueDate: parsed.reminderDate || new Date().toISOString().slice(0, 10),
           dueTime: parsed.reminderTime,
@@ -3458,7 +3279,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
       const result: VoiceActionResult = {
         intent: parsed.intent,
-        transcript: transcript.trim(),
+        transcript: cleanTranscript || parsed.replyText,
         replyText: parsed.replyText,
         language: parsed.detectedLanguage || prefLang,
         actionSummary,
@@ -3469,12 +3290,20 @@ export function createApp(options: CreateAppOptions = {}) {
       res.json({ result, snapshot: updatedSnap });
     } catch (err) {
       if (err instanceof GeminiApiError) {
+        console.error('[voice/command] Gemini error', {
+          status: err.statusCode,
+          code: err.code || null,
+          mode: req.headers['x-demo-mode'] === 'true' ? 'demo' : 'auth',
+        });
         res.status(err.statusCode).json({
           ...(err.code ? { code: err.code } : {}),
           error: err.message,
         });
         return;
       }
+      console.error('[voice/command] Route error', {
+        message: err instanceof Error ? err.message : 'Unknown error',
+      });
       sendRouteError(res, err, 500, 'Failed to process voice command.');
     }
   });

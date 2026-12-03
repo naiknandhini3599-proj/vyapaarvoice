@@ -1162,7 +1162,30 @@ export interface CreateSaleInput {
   }[];
 }
 
+const DEMO_SALE_IDEMPOTENCY = new Map<string, string>();
+const DEMO_EXPENSE_IDEMPOTENCY = new Map<string, string>();
+const DEMO_CREDIT_IDEMPOTENCY = new Map<string, string>();
+const DEMO_PAYMENT_IDEMPOTENCY = new Map<string, string>();
+
+function rememberDemoIdempotency(map: Map<string, string>, key: string | undefined, id: string) {
+  const clean = typeof key === 'string' ? key.trim() : '';
+  if (!clean) return;
+  map.set(clean, id);
+  if (map.size > 500) {
+    const oldest = map.keys().next().value;
+    if (oldest) map.delete(oldest);
+  }
+}
+
 export function demoCreateSale(input: CreateSaleInput) {
+  const cleanIdemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+  if (cleanIdemKey) {
+    const dupId = DEMO_SALE_IDEMPOTENCY.get(cleanIdemKey);
+    const dupSale = dupId ? demoState.sales.find((s) => s.id === dupId) : undefined;
+    if (dupSale) {
+      return { sale: dupSale, snapshot: getDemoWorkspaceSnapshot() };
+    }
+  }
   const now = new Date().toISOString();
   const saleDate = input.saleDate || now.slice(0, 10);
   const saleId = makeId('sale');
@@ -1322,6 +1345,7 @@ export function demoCreateSale(input: CreateSaleInput) {
     createdAt: now,
   });
 
+  rememberDemoIdempotency(DEMO_SALE_IDEMPOTENCY, cleanIdemKey, sale.id);
   persistDemoStateToDisk();
   return { sale, snapshot: getDemoWorkspaceSnapshot() };
 }
@@ -1563,7 +1587,16 @@ export function demoCreateExpense(input: {
   expenseDate?: string;
   notes?: string;
   source?: 'voice' | 'manual';
+  idempotencyKey?: string;
 }) {
+  const cleanIdemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+  if (cleanIdemKey) {
+    const dupId = DEMO_EXPENSE_IDEMPOTENCY.get(cleanIdemKey);
+    const dupExpense = dupId ? demoState.expenses.find((e) => e.id === dupId) : undefined;
+    if (dupExpense) {
+      return { expense: dupExpense, snapshot: getDemoWorkspaceSnapshot() };
+    }
+  }
   const now = new Date().toISOString();
   const expense: ExpenseRecord = {
     id: makeId('exp'),
@@ -1588,6 +1621,7 @@ export function demoCreateExpense(input: {
     afterData: expense,
     createdAt: now,
   });
+  rememberDemoIdempotency(DEMO_EXPENSE_IDEMPOTENCY, cleanIdemKey, expense.id);
   persistDemoStateToDisk();
   return { expense, snapshot: getDemoWorkspaceSnapshot() };
 }
@@ -1655,7 +1689,9 @@ export function demoRecordCredit(input: {
   note?: string;
   source?: 'voice' | 'manual';
   createSale?: boolean;
+  idempotencyKey?: string;
 }) {
+  const cleanIdemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
   const cust = input.customerId
     ? demoState.customers.find((c) => c.id === input.customerId) || demoFindOrCreateCustomer(input.customerName, input.phone)
     : demoFindOrCreateCustomer(input.customerName, input.phone);
@@ -1670,6 +1706,7 @@ export function demoRecordCredit(input: {
       paymentMode: 'Udhaar',
       source: input.source || 'manual',
       notes: input.note || 'Customer Udhaar sale',
+      ...(cleanIdemKey ? { idempotencyKey: cleanIdemKey } : {}),
       items: [
         {
           productName: input.note?.trim() || 'Credit Goods',
@@ -1679,6 +1716,14 @@ export function demoRecordCredit(input: {
         },
       ],
     });
+  }
+
+  if (cleanIdemKey) {
+    const dupId = DEMO_CREDIT_IDEMPOTENCY.get(cleanIdemKey);
+    const dupCredit = dupId ? demoState.creditTransactions.find((ct) => ct.id === dupId) : undefined;
+    if (dupCredit) {
+      return { customer: cust, snapshot: getDemoWorkspaceSnapshot() };
+    }
   }
 
   if (entryType === 'credit_given') {
@@ -1693,8 +1738,9 @@ export function demoRecordCredit(input: {
   });
   cust.updatedAt = now;
 
+  const creditTxId = makeId('ct');
   demoState.creditTransactions.unshift({
-    id: makeId('ct'),
+    id: creditTxId,
     businessId: DEMO_BIZ_ID,
     customerId: cust.id,
     customerName: cust.name,
@@ -1706,6 +1752,7 @@ export function demoRecordCredit(input: {
     createdAt: now,
   });
 
+  rememberDemoIdempotency(DEMO_CREDIT_IDEMPOTENCY, cleanIdemKey, creditTxId);
   persistDemoStateToDisk();
   return { customer: cust, snapshot: getDemoWorkspaceSnapshot() };
 }
@@ -1720,7 +1767,16 @@ export function demoRecordPayment(input: {
   referenceNumber?: string;
   note?: string;
   source?: 'voice' | 'manual';
+  idempotencyKey?: string;
 }) {
+  const cleanIdemKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+  if (cleanIdemKey) {
+    const dupId = DEMO_PAYMENT_IDEMPOTENCY.get(cleanIdemKey);
+    const dupPay = dupId ? demoState.payments.find((p) => p.id === dupId) : undefined;
+    if (dupPay) {
+      return { payment: dupPay, snapshot: getDemoWorkspaceSnapshot() };
+    }
+  }
   const now = new Date().toISOString();
   const amount = roundCurrency(Number(input.amount));
   const cust = input.customerId
@@ -1756,6 +1812,7 @@ export function demoRecordPayment(input: {
   };
 
   demoState.payments.unshift(payment);
+  rememberDemoIdempotency(DEMO_PAYMENT_IDEMPOTENCY, cleanIdemKey, payment.id);
   demoState.auditLogs.unshift({
     id: makeId('aud'),
     businessId: DEMO_BIZ_ID,
