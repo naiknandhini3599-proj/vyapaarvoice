@@ -521,3 +521,160 @@ test('apiFetchJson enforces request timeouts cleanly without retrying non-idempo
     await new Promise<void>((resolve) => hangingServer.close(() => resolve()));
   }
 });
+
+test('server.ts configures ipv4first DNS before app initialization and safe Gemini error logging redacts secrets', async () => {
+  const dns = await import('node:dns');
+  const prevOrder = dns.getDefaultResultOrder();
+  try {
+    dns.setDefaultResultOrder('ipv4first');
+    assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
+  } finally {
+    dns.setDefaultResultOrder(prevOrder);
+  }
+
+  const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  const dnsCallIdx = serverSrc.indexOf("dns.setDefaultResultOrder?.('ipv4first')");
+  const createAppIdx = serverSrc.indexOf('const app = createApp(');
+  assert.ok(dnsCallIdx > 0 && createAppIdx > dnsCallIdx);
+  assert.ok(serverSrc.includes('dnsOrder=${dns.getDefaultResultOrder()}'));
+
+  const { buildSafeGeminiLogEntry } = await import('../server/gemini.ts');
+
+  // 1. Captures HTTP status from SDK error.status, Google error status, message, and model without secrets
+  const sdkStyleErr = Object.assign(
+    new Error(
+      'Request failed for ?key=AIzaSyDummySecretValue1234567890 with Bearer secret.jwt.token and x-goog-api-key: AIzaSyAnotherSecret9876543210 {"error":{"status":"FAILED_PRECONDITION","message":"User location is not supported for the API use. key=AIzaSyEmbeddedKey1234567890"}}'
+    ),
+    { status: 400 }
+  );
+  const info = formatGeminiError(sdkStyleErr);
+  const safeLog = buildSafeGeminiLogEntry('parseVoiceCommand', 'gemini-3.1-flash-lite', sdkStyleErr, info);
+  const serialized = JSON.stringify(safeLog);
+
+  assert.equal(safeLog.httpStatus, 400);
+  assert.equal(safeLog.googleStatus, 'FAILED_PRECONDITION');
+  assert.equal(safeLog.model, 'gemini-3.1-flash-lite');
+  assert.ok(safeLog.upstreamMessage.includes('User location is not supported for the API use.'));
+  assert.equal(/AIzaSy|DummySecretValue|AnotherSecret|secret\.jwt\.token/i.test(serialized), false);
+  assert.ok(serialized.includes('[REDACTED'));
+
+  // 2. Verify live call path emits safe [gemini] upstream request failed log on console.error
+  const capturedLogs: unknown[][] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    capturedLogs.push(args);
+  };
+  try {
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContent: async () => {
+          throw sdkStyleErr;
+        },
+      },
+    } as unknown as GoogleGenAI));
+
+    await assert.rejects(
+      () => parseVoiceCommandWithGemini('Sold 2 kg sugar', 'en', getDemoWorkspaceSnapshot()),
+      (err: unknown) => err instanceof GeminiApiError && err.code === 'GEMINI_LOCATION_UNSUPPORTED'
+    );
+
+    const geminiLogs = capturedLogs.filter((entry) => entry[0] === '[gemini] upstream request failed');
+    assert.ok(geminiLogs.length >= 1);
+    const firstPayload = geminiLogs[0]?.[1] as Record<string, unknown>;
+    assert.equal(firstPayload?.httpStatus, 400);
+    assert.equal(firstPayload?.googleStatus, 'FAILED_PRECONDITION');
+    assert.ok(typeof firstPayload?.model === 'string' && firstPayload.model.length > 0);
+    assert.equal(/AIzaSy|DummySecretValue|secret\.jwt\.token/i.test(JSON.stringify(geminiLogs)), false);
+  } finally {
+    console.error = origConsoleError;
+    setGeminiClientFactoryForTests(null);
+  }
+});
+
+test('parseVoiceCommandWithGemini skips 429 rate-limited primary model immediately and preserves 429 quota error if fallback hits location restriction', async () => {
+  const snap = getDemoWorkspaceSnapshot();
+  const seenModels: string[] = [];
+
+  const rateLimitErr = Object.assign(
+    new Error(
+      JSON.stringify({
+        error: {
+          code: 429,
+          message: 'Quota exceeded for quota metric "Generate Content API requests per day" (limit: 20).',
+          status: 'RESOURCE_EXHAUSTED',
+        },
+      })
+    ),
+    { status: 429 }
+  );
+  const locationErr = Object.assign(
+    new Error(
+      JSON.stringify({
+        error: {
+          code: 400,
+          message: 'User location is not supported for the API use.',
+          status: 'FAILED_PRECONDITION',
+        },
+      })
+    ),
+    { status: 400 }
+  );
+
+  try {
+    // 1. Primary hits 429 -> skips duplicate retry on primary and succeeds immediately on fallback
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContent: async (params: { model: string }) => {
+          seenModels.push(params.model);
+          if (params.model === 'gemini-4-hydrogen') {
+            throw rateLimitErr;
+          }
+          return {
+            text: JSON.stringify({
+              intent: 'RECORD_SALE',
+              itemName: 'Sugar',
+              quantity: 2,
+              unit: 'kg',
+              amount: 92,
+              paymentMode: 'Cash',
+              detectedLanguage: 'en',
+              replyText: 'Preview ready: 2 kg Sugar sale of ₹92 in Cash.',
+            }),
+          };
+        },
+      },
+    } as unknown as GoogleGenAI));
+
+    const recovered = await parseVoiceCommandWithGemini('Sold 2 kg sugar for 92 cash', 'en', snap);
+    assert.deepEqual(seenModels, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+    assert.equal(recovered.intent, 'RECORD_SALE');
+    assert.equal(recovered.amount, 92);
+
+    // 2. Primary hits 429 and fallback hits location error -> skips primary retry AND preserves 429 GEMINI_RATE_LIMITED
+    seenModels.length = 0;
+    setGeminiClientFactoryForTests(() => ({
+      models: {
+        generateContent: async (params: { model: string }) => {
+          seenModels.push(params.model);
+          if (params.model === 'gemini-4-hydrogen') {
+            throw rateLimitErr;
+          }
+          throw locationErr;
+        },
+      },
+    } as unknown as GoogleGenAI));
+
+    await assert.rejects(
+      () => parseVoiceCommandWithGemini('Sold 2 kg sugar for 92 cash', 'en', snap),
+      (err: unknown) => {
+        assert.ok(err instanceof GeminiApiError);
+        assert.equal(err.statusCode, 429);
+        assert.equal(err.code, 'GEMINI_RATE_LIMITED');
+        return true;
+      }
+    );
+    assert.deepEqual(seenModels, ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+  } finally {
+    setGeminiClientFactoryForTests(null);
+  }
+});

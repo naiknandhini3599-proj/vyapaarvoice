@@ -86,7 +86,10 @@ const VALID_PAYMENT_MODES: readonly PaymentMode[] = ['Cash', 'UPI', 'Udhaar', 'M
 function sanitizeErrorSnippet(text: string): string {
   return text
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
-    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:key|api_key|token|access_token|secret)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[0-9A-Za-z._-]+/gi, '$1[REDACTED]')
+    .replace(/((?:x-goog-api-key|authorization|x-admin-token)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]')
+    .replace(/\beyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\b/g, '[REDACTED_JWT]')
     .slice(0, 400);
 }
 
@@ -116,11 +119,16 @@ function getAiClient(apiVersion?: 'v1beta'): GoogleGenAI {
 
 function parseRawGeminiErrorDetails(err: unknown): {
   raw: string;
+  httpStatus?: number;
   parsedCode?: number;
   parsedStatus?: string;
   parsedMessage?: string;
 } {
   const raw = err instanceof Error ? err.message : String(err || 'Gemini request failed');
+  const sdkStatus =
+    err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
   let parsedCode: number | undefined;
   let parsedStatus: string | undefined;
   let parsedMessage: string | undefined;
@@ -135,15 +143,36 @@ function parseRawGeminiErrorDetails(err: unknown): {
         status?: string;
       };
       const inner = obj.error || obj;
-      parsedCode = inner.code;
-      parsedStatus = inner.status;
-      parsedMessage = inner.message;
+      if (typeof inner.code === 'number') parsedCode = inner.code;
+      if (typeof inner.status === 'string') parsedStatus = inner.status;
+      if (typeof inner.message === 'string') parsedMessage = inner.message;
     }
   } catch {
     // Keep raw message if not JSON
   }
 
-  return { raw, parsedCode, parsedStatus, parsedMessage };
+  const httpStatus = sdkStatus ?? parsedCode;
+  return { raw, httpStatus, parsedCode: parsedCode ?? sdkStatus, parsedStatus, parsedMessage };
+}
+
+export function buildSafeGeminiLogEntry(
+  operation: string,
+  model: string,
+  err: unknown,
+  info: ReturnType<typeof formatGeminiError>
+) {
+  const details = parseRawGeminiErrorDetails(err);
+  const errName = err instanceof Error ? err.name : 'UnknownError';
+  return {
+    operation,
+    model,
+    errName,
+    httpStatus: details.httpStatus ?? null,
+    googleStatus: details.parsedStatus ?? null,
+    upstreamMessage: sanitizeErrorSnippet(details.parsedMessage || details.raw),
+    mappedStatus: info.status,
+    mappedCode: info.code || null,
+  };
 }
 
 function logGeminiErrorSafe(
@@ -152,18 +181,7 @@ function logGeminiErrorSafe(
   err: unknown,
   info: ReturnType<typeof formatGeminiError>
 ) {
-  const details = parseRawGeminiErrorDetails(err);
-  const errName = err instanceof Error ? err.name : 'UnknownError';
-  console.error('[gemini] request failed', {
-    operation,
-    model,
-    errName,
-    mappedStatus: info.status,
-    mappedCode: info.code || null,
-    upstreamCode: details.parsedCode ?? null,
-    upstreamStatus: details.parsedStatus ?? null,
-    upstreamMessage: sanitizeErrorSnippet(details.parsedMessage || details.raw),
-  });
+  console.error('[gemini] upstream request failed', buildSafeGeminiLogEntry(operation, model, err, info));
 }
 
 export function formatGeminiError(err: unknown): {
@@ -290,6 +308,7 @@ async function generateTextWithResilience(
   ];
 
   let lastError: unknown;
+  let primaryRateLimitInfo: ReturnType<typeof formatGeminiError> | null = null;
   const skippedModels = new Set<string>();
   for (const attempt of attempts) {
     if (skippedModels.has(attempt.model)) {
@@ -311,6 +330,13 @@ async function generateTextWithResilience(
       lastError = err;
       const info = formatGeminiError(err);
       logGeminiErrorSafe(operation, attempt.model, err, info);
+      if (info.code === 'GEMINI_RATE_LIMITED') {
+        if (attempt.model === PRIMARY_TEXT_MODEL && !primaryRateLimitInfo) {
+          primaryRateLimitInfo = info;
+        }
+        skippedModels.add(attempt.model);
+        continue;
+      }
       if (!info.retryable) {
         if (info.modelUnavailable) {
           skippedModels.add(attempt.model);
@@ -321,7 +347,11 @@ async function generateTextWithResilience(
     }
   }
 
-  const finalInfo = formatGeminiError(lastError);
+  const lastInfo = formatGeminiError(lastError);
+  const finalInfo =
+    primaryRateLimitInfo && lastInfo.code === 'GEMINI_LOCATION_UNSUPPORTED'
+      ? primaryRateLimitInfo
+      : lastInfo;
   throw new GeminiApiError(finalInfo.message, finalInfo.status, finalInfo.code);
 }
 
@@ -1080,7 +1110,9 @@ export async function generateProductIllustrationWithGemini(
       }
     }
     return null;
-  } catch {
+  } catch (err) {
+    const info = formatGeminiError(err);
+    logGeminiErrorSafe('generateProductIllustration', 'gemini-3.1-flash-lite-image', err, info);
     return null;
   }
 }
